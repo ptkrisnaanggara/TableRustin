@@ -1,0 +1,31 @@
+[package]
+name = "tablerustin"
+version = "0.1.0"
+edition = "2021"
+description = "A fast, native database client written in Rust"
+
+[lib]
+name = "tablerustin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tablerustin"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+either = "1"
+futures-util = { version = "0.3", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "sqlite", "chrono", "uuid", "rust_decimal", "json"] }
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+rust_decimal = "1"
+eframe = "0.38"
+egui_extras = "0.38"
+
+[dev-dependencies]
+tempfile = "3"
