@@ -1365,10 +1365,9 @@ impl TableTab {
                         ui.label(RichText::new(&i.name).monospace());
                         ui.label(RichText::new(&i.definition).monospace().weak());
                         // Indexes behind a primary key or constraint are dropped with it.
-                        let constraint = i.definition.contains("PRIMARY")
-                            || i.definition.contains("constraint")
-                            || i.name == "PRIMARY";
-                        if editable && !constraint && ui.small_button("Drop").clicked() {
+                        if i.constraint {
+                            ui.label(RichText::new("(constraint)").small().weak());
+                        } else if editable && ui.small_button("Drop").clicked() {
                             request = Some(Dialog::Sql {
                                 title: format!("Drop index {}?", i.name),
                                 statements: tablerustin::ddl::change_sql(

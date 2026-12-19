@@ -633,8 +633,10 @@ impl QueryTab {
                     .hint_text("Name")
                     .desired_width(320.0),
             );
-            r.request_focus();
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            if !r.has_focus() && !r.lost_focus() {
+                r.request_focus();
+            }
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
                 save = true;
             }
             if log.saved().iter().any(|q| q.name == name.trim()) {

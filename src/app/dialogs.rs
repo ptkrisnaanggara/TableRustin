@@ -309,11 +309,12 @@ impl Dialog {
                         state.running = true;
                         state.error = None;
                         let (db, stmts) = (db.clone(), statements.clone());
+                        let msg = format!("{} — done.", title.trim_end_matches('?'));
                         worker.spawn(async move {
                             Event::DialogDone(
                                 db.run_transaction(stmts)
                                     .await
-                                    .map(|_| "Done.".to_string())
+                                    .map(|_| msg)
                                     .map_err(err_text),
                             )
                         });
@@ -335,8 +336,19 @@ impl Dialog {
                         );
                     }
                     if buttons(ui, state, "Review SQL", read_only) {
+                        state.error = None;
+                        let mut renamed = ed.old.clone().unwrap_or_default();
+                        renamed.name = ed.def.name.clone();
+                        let title = if ed.old.is_some() { "Change column" } else { "Add column" };
                         let changes = match &ed.old {
                             None => vec![Change::AddColumn(ed.def.clone())],
+                            Some(_) if kind == DbKind::Sqlite && renamed != ed.def => {
+                                state.error = Some(
+                                    "SQLite can only rename a column. Put the type, default and NULL back as they were."
+                                        .into(),
+                                );
+                                vec![]
+                            }
                             Some(old) if kind == DbKind::Sqlite || *old == ed.def => {
                                 if old.name == ed.def.name {
                                     vec![]
@@ -352,7 +364,9 @@ impl Dialog {
                                 new: ed.def.clone(),
                             }],
                         };
-                        next = review(kind, &ed.table, "Change column", changes, state);
+                        if state.error.is_none() || !changes.is_empty() {
+                            next = review(kind, &ed.table, title, changes, state);
+                        }
                     }
                 }
                 Dialog::Index(ed) => {
@@ -413,9 +427,9 @@ impl Dialog {
                                     }
                                     ui.end_row();
                                     for (i, c) in ct.columns.iter_mut().enumerate() {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut c.name)
-                                                .desired_width(150.0),
+                                        ui.add_sized(
+                                            [150.0, 20.0],
+                                            egui::TextEdit::singleline(&mut c.name),
                                         );
                                         ui.horizontal(|ui| {
                                             ui.add(
@@ -436,9 +450,9 @@ impl Dialog {
                                                     }
                                                 });
                                         });
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut c.default)
-                                                .desired_width(110.0),
+                                        ui.add_sized(
+                                            [110.0, 20.0],
+                                            egui::TextEdit::singleline(&mut c.default),
                                         );
                                         ui.checkbox(&mut c.nullable, "");
                                         ui.checkbox(&mut c.primary_key, "");
