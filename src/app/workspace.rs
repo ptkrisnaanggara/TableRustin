@@ -524,7 +524,9 @@ impl Workspace {
                 {
                     self.load_tables(worker);
                 }
-                if ui.button("＋").on_hover_text("New table").clicked() {
+                if self.cfg.safe_mode != SafeMode::ReadOnly
+                    && ui.button("＋").on_hover_text("New table").clicked()
+                {
                     self.open_dialog(Dialog::CreateTable(CreateTable::new(self.db.kind)));
                 }
                 ui.add(
@@ -564,6 +566,7 @@ impl Workspace {
         let mut query: Option<String> = None;
         let mut dialog: Option<Dialog> = None;
         let kind = self.db.kind;
+        let read_only = self.cfg.safe_mode == SafeMode::ReadOnly;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -615,7 +618,7 @@ impl Workspace {
                             )));
                             ui.close();
                         }
-                        if !t.is_view {
+                        if !t.is_view && !read_only {
                             if ui.button("Import CSV…").clicked() {
                                 dialog = Some(Dialog::Import(ImportDialog {
                                     table: t.table_ref(),
@@ -645,7 +648,7 @@ impl Workspace {
                             }
                         }
                         let what = if t.is_view { "view" } else { "table" };
-                        if ui.button(format!("Drop {what}…")).clicked() {
+                        if !read_only && ui.button(format!("Drop {what}…")).clicked() {
                             dialog = Some(Dialog::Sql {
                                 title: format!("Drop {what} {}?", t.name),
                                 statements: vec![tablerustin::ddl::drop_sql(

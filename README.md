@@ -17,6 +17,11 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI and
 - Safe mode per connection:
   - *Confirm writes*: asks before a query that changes data runs.
   - *Read-only*: refuses queries that change data and locks the grid.
+- SSH tunnel for PostgreSQL and MySQL, with a password or a private key
+  (OpenSSH, PEM or PuTTY; with or without a passphrase). Host keys are
+  checked against `~/.ssh/known_hosts` and TableRustin's own list; a host
+  seen for the first time is remembered, and a changed key is refused.
+- Switch to another database on the same server from the top bar.
 - `tablerustin path/to/file.sqlite` opens a SQLite file straight away.
 
 **Browsing data**
@@ -27,8 +32,22 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI and
   (`=`, `<>`, `<`, `>`, `contains`, `LIKE`, `IN`, `IS NULL`, …) plus a raw
   `WHERE` clause. Right-click a cell → *Filter: column = this value*.
 - Row details panel showing the selected row as a form.
-- Structure view: columns (type, nullable, default, primary key), indexes and DDL.
 - Copy a value, a row or the whole page as CSV.
+
+**Structure and tables**
+- Structure view: columns (type, nullable, default, primary key), indexes and DDL.
+- Add, edit (rename, type, NULL, default) and drop columns; add and drop
+  indexes. SQLite can only rename a column, which the editor says.
+- Create a table (columns, types, defaults, primary key), rename, truncate
+  or drop a table from the table list's right-click menu.
+- Every structure change shows its SQL first and runs only when you apply it.
+  Read-only connections hide these actions.
+
+**Import and export**
+- Export a whole table, the rows matching the current filter, or a query
+  result to CSV, JSON or SQL `INSERT` statements.
+- Import a CSV file into a table. The header row names the columns; all rows
+  are inserted in one transaction, so a bad row leaves the table unchanged.
 
 **Editing**
 - Double-click or press Enter to edit a cell; Escape cancels.
@@ -43,6 +62,13 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI and
 - Syntax highlighting; Ctrl+Enter runs the script, or only the selection.
 - Scripts are split into statements correctly (quotes, comments,
   PostgreSQL `$$` bodies); each statement gets its own result tab.
+- Autocomplete for keywords, tables and columns, including `alias.column`
+  and `schema.table`. It opens as you type (Ctrl+Space to open it by hand);
+  arrows choose, Tab or Enter accepts, Escape closes.
+- *Format* (Ctrl+Shift+F) pretty-prints the SQL.
+- *History* keeps the last 500 queries you ran; *Save…* keeps a query under
+  a name, listed under *Saved*. Both live in `queries.json` next to the
+  connections file.
 
 ## Keyboard shortcuts
 
@@ -53,6 +79,8 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI and
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+R or F5 | Reload |
 | Ctrl+Enter | Run query (or the selection) |
+| Ctrl+Space | Autocomplete |
+| Ctrl+Shift+F | Format SQL |
 | Ctrl+S | Commit changes |
 | Ctrl+F | Toggle the filter bar |
 | Arrows, Tab | Move between cells |
@@ -77,7 +105,8 @@ On Linux the window needs the usual desktop libraries (X11 or Wayland,
 
 Saved connections live in a JSON file in your platform's config directory
 (for example `~/.config/tablerustin/connections.json` on Linux). The file is
-written with owner-only permissions because it contains passwords. Set
+written with owner-only permissions because it contains passwords (SSH
+passwords and key passphrases included; nothing is encrypted). Set
 `TABLERUSTIN_CONFIG_DIR` to use another directory.
 
 ## Tests
@@ -87,11 +116,13 @@ cargo test
 ```
 
 The PostgreSQL and MySQL tests run only when a server is given, as
-`host:port:user:password:database`:
+`host:port:user:password:database`; the SSH tunnel tests need an SSH server,
+as `host:port:user:password` or `host:port:user:@/path/to/key`:
 
 ```bash
 TABLERUSTIN_TEST_PG=127.0.0.1:5432:postgres:secret:postgres \
 TABLERUSTIN_TEST_MYSQL=127.0.0.1:3306:root:secret:test \
+TABLERUSTIN_TEST_SSH=127.0.0.1:22:me:@/home/me/.ssh/id_ed25519 \
 cargo test
 ```
 
@@ -102,6 +133,11 @@ cargo test
 | `src/config.rs` | Saved connections, tags, safe mode |
 | `src/sql.rs` | Quoting, filters, generated edit SQL, statement splitting |
 | `src/db.rs` | The three database drivers: queries, schema, transactions |
+| `src/ssh.rs` | SSH tunnels and host key checks |
+| `src/ddl.rs` | SQL for structure changes and table management |
+| `src/export.rs` | CSV / JSON / SQL export, CSV import |
+| `src/complete.rs` | Autocomplete for the SQL editor |
+| `src/history.rs` | Query history and saved queries |
 | `src/app/` | The GUI: welcome screen, workspace, table and query tabs |
 
 ## How values are handled

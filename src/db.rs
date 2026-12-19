@@ -64,6 +64,9 @@ pub struct ColumnInfo {
 pub struct IndexInfo {
     pub name: String,
     pub definition: String,
+    /// Backs a primary key or unique constraint: dropped with the constraint,
+    /// not on its own.
+    pub constraint: bool,
 }
 
 /// The outcome of one statement from a script.
@@ -449,19 +452,21 @@ impl Database {
             DbKind::Postgres => {
                 let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("public")));
                 format!(
-                    "SELECT indexname, indexdef FROM pg_indexes \
-                     WHERE schemaname = {schema} AND tablename = {name} ORDER BY indexname"
+                    "SELECT i.indexname, i.indexdef, EXISTS (SELECT 1 FROM pg_constraint c \
+                     WHERE c.conindid = format('%I.%I', i.schemaname, i.indexname)::regclass) \
+                     FROM pg_indexes i \
+                     WHERE i.schemaname = {schema} AND i.tablename = {name} ORDER BY i.indexname"
                 )
             }
             DbKind::MySql => format!(
                 "SELECT index_name, CONCAT(IF(MIN(non_unique) = 0, 'UNIQUE ', ''), index_type, ' (', \
-                 GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', '), ')') \
+                 GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', '), ')'), index_name = 'PRIMARY' \
                  FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = {name} \
                  GROUP BY index_name, index_type ORDER BY index_name"
             ),
             DbKind::Sqlite => format!(
                 "SELECT il.name, COALESCE(m.sql, CASE il.origin WHEN 'pk' THEN 'PRIMARY KEY' \
-                 WHEN 'u' THEN 'UNIQUE constraint' ELSE 'automatic' END) \
+                 WHEN 'u' THEN 'UNIQUE constraint' ELSE 'automatic' END), il.origin <> 'c' \
                  FROM pragma_index_list({name}) il \
                  LEFT JOIN sqlite_master m ON m.type = 'index' AND m.name = il.name ORDER BY il.name"
             ),
@@ -473,6 +478,7 @@ impl Database {
             .map(|r| IndexInfo {
                 name: r[0].clone().unwrap_or_default(),
                 definition: r[1].clone().unwrap_or_default(),
+                constraint: matches!(r[2].as_deref(), Some("t" | "1" | "true")),
             })
             .collect())
     }
@@ -699,6 +705,11 @@ mod tests {
         }
         let idx = db.indexes(&t).await.unwrap();
         assert!(idx.iter().any(|i| i.name == "tr_ddl_age_idx"), "{idx:?}");
+        assert!(idx.iter().any(|i| i.name == "tr_ddl_age_idx" && !i.constraint));
+        if k != DbKind::Sqlite {
+            // The primary key's index belongs to its constraint.
+            assert!(idx.iter().any(|i| i.constraint), "{idx:?}");
+        }
         let all = db.all_columns().await.unwrap();
         assert!(all
             .iter()
