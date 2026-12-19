@@ -1,4 +1,5 @@
-//! Database access for PostgreSQL, MySQL/MariaDB and SQLite.
+//! Database access for PostgreSQL, MySQL/MariaDB and SQLite (and the
+//! engines that speak their protocols), DuckDB and LibSQL.
 //!
 //! Statements run through `sqlx::raw_sql`, which uses the text protocol on
 //! PostgreSQL and MySQL. Every value then arrives as the server's own text
@@ -15,7 +16,7 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
-use crate::config::{ConnectionConfig, DbKind};
+use crate::config::{ConnectionConfig, DbKind, Engine};
 use crate::sql::{quote_literal, Cell, TableRef};
 
 /// The rows and columns a statement returned, or how many rows it changed.
@@ -80,11 +81,14 @@ enum Pool {
     Postgres(PgPool),
     MySql(MySqlPool),
     Sqlite(SqlitePool),
+    DuckDb(crate::duck::Duck),
+    LibSql(crate::libsql::LibSql),
 }
 
 /// An open connection pool to one database.
 pub struct Database {
     pub kind: DbKind,
+    pub engine: Engine,
     pool: Pool,
     /// Kept alive for as long as the pool uses it.
     tunnel: Option<crate::ssh::Tunnel>,
@@ -335,11 +339,36 @@ fn decode_sqlite(row: &SqliteRow, i: usize) -> Cell {
     value.ok().or(Some(String::from("<unreadable>")))
 }
 
+/// "PostgreSQL 16.4", "CockroachDB v25.2.2", "11.4.2-MariaDB"...
+fn version_label(engine: Engine, v: &str) -> String {
+    // The word after `name` in `v`, e.g. the version after "CockroachDB CCL".
+    let after = |name: &str| {
+        let rest = &v[v.find(name)? + name.len()..];
+        rest.split_whitespace()
+            .find(|w| w.starts_with(|c: char| c.is_ascii_digit() || c == 'v'))
+            .map(|w| w.trim_end_matches([',', ')']).to_string())
+    };
+    match engine {
+        Engine::Postgres => format!("PostgreSQL {v}"),
+        Engine::CockroachDb => format!("CockroachDB {}", after("CockroachDB").unwrap_or_default()),
+        Engine::Redshift => format!("Redshift {}", after("Redshift").unwrap_or_default()),
+        Engine::Greenplum => match after("Greenplum Database") {
+            Some(n) => format!("Greenplum {n}"),
+            None => format!("Greenplum ({})", after("PostgreSQL").unwrap_or_default()),
+        },
+        Engine::Sqlite => format!("SQLite {v}"),
+        Engine::LibSql => format!("LibSQL · SQLite {v}"),
+        Engine::DuckDb => format!("DuckDB {v}"),
+        Engine::MySql | Engine::MariaDb | Engine::SingleStore => v.to_string(),
+    }
+}
+
 impl Database {
     pub async fn connect(cfg: &ConnectionConfig) -> Result<Arc<Self>> {
         cfg.validate().map_err(|e| anyhow!(e))?;
         let timeout = Duration::from_secs(10);
-        let tunnel = if cfg.ssh.enabled && !cfg.kind.is_file_based() {
+        let engine = cfg.engine();
+        let tunnel = if cfg.ssh.enabled && engine.is_server() {
             let known_hosts = crate::config::ConnectionStore::known_hosts_path();
             Some(crate::ssh::open(&cfg.ssh, cfg.host.trim(), cfg.port, &known_hosts).await?)
         } else {
@@ -351,6 +380,15 @@ impl Database {
             None => (cfg.host.trim().to_string(), cfg.port),
         };
         let pool = match cfg.kind {
+            _ if engine == Engine::LibSql => {
+                Pool::LibSql(crate::libsql::LibSql::new(&cfg.host, &cfg.password)?)
+            }
+            DbKind::DuckDb => {
+                let path = cfg.database.clone();
+                Pool::DuckDb(
+                    tokio::task::spawn_blocking(move || crate::duck::Duck::open(&path)).await??,
+                )
+            }
             DbKind::Postgres => {
                 let mut opts = PgConnectOptions::new()
                     .host(&host)
@@ -363,13 +401,25 @@ impl Database {
                 if !cfg.database.is_empty() {
                     opts = opts.database(&cfg.database);
                 }
-                Pool::Postgres(
-                    PgPoolOptions::new()
-                        .max_connections(4)
-                        .acquire_timeout(timeout)
-                        .connect_with(opts)
-                        .await?,
-                )
+                let mut pool = PgPoolOptions::new()
+                    .max_connections(4)
+                    .acquire_timeout(timeout);
+                if engine == Engine::CockroachDb {
+                    // Keep DDL inside transactions, so a failed commit or
+                    // restore changes nothing (older versions lack the
+                    // setting and always behave this way).
+                    pool = pool.after_connect(|conn, _| {
+                        Box::pin(async move {
+                            let _ = sqlx::Executor::execute(
+                                &mut *conn,
+                                "SET autocommit_before_ddl = false",
+                            )
+                            .await;
+                            Ok(())
+                        })
+                    });
+                }
+                Pool::Postgres(pool.connect_with(opts).await?)
             }
             DbKind::MySql => {
                 let mut opts = MySqlConnectOptions::new()
@@ -411,6 +461,7 @@ impl Database {
         };
         Ok(Arc::new(Self {
             kind: cfg.kind,
+            engine,
             pool,
             tunnel,
             endpoint: (host, port),
@@ -423,6 +474,8 @@ impl Database {
             Pool::Postgres(p) => fetch_raw!(p, sql, decode_pg),
             Pool::MySql(p) => fetch_raw!(p, sql, decode_mysql),
             Pool::Sqlite(p) => fetch_raw!(p, sql, decode_sqlite),
+            Pool::DuckDb(d) => d.run(sql).await,
+            Pool::LibSql(l) => l.run(sql).await,
         }
     }
 
@@ -436,6 +489,8 @@ impl Database {
             Pool::Postgres(p) => stream_rows!(p, sql, decode_pg, &mut f),
             Pool::MySql(p) => stream_rows!(p, sql, decode_mysql, &mut f),
             Pool::Sqlite(p) => stream_rows!(p, sql, decode_sqlite, &mut f),
+            Pool::DuckDb(d) => d.for_each_row(sql, f).await,
+            Pool::LibSql(l) => l.for_each_row(sql, f).await,
         }
     }
 
@@ -450,6 +505,8 @@ impl Database {
             Pool::Postgres(p) => stream_rows!(p, sql, literal_pg, &mut f),
             Pool::MySql(p) => stream_rows!(p, sql, literal_mysql, &mut f),
             Pool::Sqlite(p) => stream_rows!(p, sql, literal_sqlite, &mut f),
+            Pool::DuckDb(d) => d.for_each_row_literal(sql, f).await,
+            Pool::LibSql(l) => l.for_each_row_literal(sql, f).await,
         }
     }
 
@@ -465,6 +522,8 @@ impl Database {
             Pool::Postgres(p) => run_script_on!(p, statements, decode_pg),
             Pool::MySql(p) => run_script_on!(p, statements, decode_mysql),
             Pool::Sqlite(p) => run_script_on!(p, statements, decode_sqlite),
+            Pool::DuckDb(d) => d.run_script(statements).await,
+            Pool::LibSql(l) => l.run_script(statements).await,
         }
     }
 
@@ -474,31 +533,44 @@ impl Database {
             Pool::Postgres(p) => transaction_on!(p, statements, decode_pg),
             Pool::MySql(p) => transaction_on!(p, statements, decode_mysql),
             Pool::Sqlite(p) => transaction_on!(p, statements, decode_sqlite),
+            Pool::DuckDb(d) => d.run_transaction(statements).await,
+            Pool::LibSql(l) => l.run_transaction(statements).await,
         }
     }
 
     pub async fn server_version(&self) -> Result<String> {
-        let sql = match self.kind {
-            DbKind::Postgres => "SHOW server_version",
-            DbKind::MySql => "SELECT VERSION()",
-            DbKind::Sqlite => "SELECT sqlite_version()",
+        let sql = match (self.engine, self.kind) {
+            (Engine::Postgres, _) => "SHOW server_version",
+            (_, DbKind::Postgres) => "SELECT version()",
+            (_, DbKind::MySql) => "SELECT VERSION()",
+            (_, DbKind::Sqlite) => "SELECT sqlite_version()",
+            (_, DbKind::DuckDb) => "SELECT version()",
         };
         let rs = self.run(sql).await?;
         let v = rs.cell(0, 0).unwrap_or("?").to_string();
-        Ok(match self.kind {
-            DbKind::Sqlite => format!("SQLite {v}"),
-            DbKind::Postgres => format!("PostgreSQL {v}"),
-            DbKind::MySql => v,
-        })
+        Ok(version_label(self.engine, &v))
     }
 
     pub async fn tables(&self) -> Result<Vec<TableInfo>> {
         let sql = match self.kind {
+            DbKind::Postgres if self.engine == Engine::CockroachDb => {
+                "SELECT table_schema, table_name, table_type FROM information_schema.tables \
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
+                 AND table_type NOT LIKE 'SYSTEM%' \
+                 ORDER BY table_schema = 'public' DESC, table_schema, table_name"
+            }
             DbKind::Postgres => {
                 "SELECT table_schema, table_name, table_type FROM information_schema.tables \
                  WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
                  AND table_schema NOT LIKE 'pg_toast%' AND table_schema NOT LIKE 'pg_temp%' \
                  ORDER BY table_schema = 'public' DESC, table_schema, table_name"
+            }
+            DbKind::DuckDb => {
+                "SELECT schema_name, table_name, 'TABLE' AS t FROM duckdb_tables() \
+                 WHERE database_name = current_database() AND NOT internal AND NOT temporary \
+                 UNION ALL SELECT schema_name, view_name, 'VIEW' FROM duckdb_views() \
+                 WHERE database_name = current_database() AND NOT internal AND NOT temporary \
+                 ORDER BY schema_name = 'main' DESC, schema_name, table_name"
             }
             DbKind::MySql => {
                 "SELECT NULL, table_name, table_type FROM information_schema.tables \
@@ -527,6 +599,15 @@ impl Database {
         let k = self.kind;
         let name = quote_literal(k, Some(&table.name));
         let sql = match k {
+            DbKind::Postgres if self.engine == Engine::Redshift => {
+                // Redshift has no usable pg_index; keys are informational.
+                let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("public")));
+                format!(
+                    "SELECT column_name, data_type, is_nullable = 'YES', column_default, false \
+                     FROM information_schema.columns WHERE table_schema = {schema} AND table_name = {name} \
+                     ORDER BY ordinal_position"
+                )
+            }
             DbKind::Postgres => {
                 let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("public")));
                 format!(
@@ -540,6 +621,18 @@ impl Database {
                      LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary \
                      WHERE n.nspname = {schema} AND c.relname = {name} \
                      AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+                )
+            }
+            DbKind::DuckDb => {
+                let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("main")));
+                format!(
+                    "SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, \
+                     list_contains(COALESCE((SELECT flatten(list(k.constraint_column_names)) \
+                     FROM duckdb_constraints() k WHERE k.database_name = c.database_name \
+                     AND k.schema_name = c.schema_name AND k.table_name = c.table_name \
+                     AND k.constraint_type = 'PRIMARY KEY'), []), c.column_name) \
+                     FROM duckdb_columns() c WHERE c.database_name = current_database() \
+                     AND c.schema_name = {schema} AND c.table_name = {name} ORDER BY c.column_index"
                 )
             }
             DbKind::MySql => format!(
@@ -570,6 +663,7 @@ impl Database {
         let k = self.kind;
         let name = quote_literal(k, Some(&table.name));
         let sql = match k {
+            DbKind::Postgres if self.engine == Engine::Redshift => return Ok(Vec::new()),
             DbKind::Postgres => {
                 let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("public")));
                 format!(
@@ -577,6 +671,17 @@ impl Database {
                      WHERE c.conindid = format('%I.%I', i.schemaname, i.indexname)::regclass) \
                      FROM pg_indexes i \
                      WHERE i.schemaname = {schema} AND i.tablename = {name} ORDER BY i.indexname"
+                )
+            }
+            DbKind::DuckDb => {
+                let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("main")));
+                format!(
+                    "SELECT index_name, sql, false FROM duckdb_indexes() \
+                     WHERE database_name = current_database() AND schema_name = {schema} AND table_name = {name} \
+                     UNION ALL SELECT COALESCE(constraint_name, lower(constraint_type)), constraint_text, true \
+                     FROM duckdb_constraints() WHERE database_name = current_database() \
+                     AND schema_name = {schema} AND table_name = {name} \
+                     AND constraint_type IN ('PRIMARY KEY', 'UNIQUE') ORDER BY 1"
                 )
             }
             DbKind::MySql => format!(
@@ -608,6 +713,18 @@ impl Database {
     pub async fn ddl(&self, table: &TableRef, columns: &[ColumnInfo]) -> Result<String> {
         let k = self.kind;
         match k {
+            DbKind::DuckDb => {
+                let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("main")));
+                let name = quote_literal(k, Some(&table.name));
+                let sql = format!(
+                    "SELECT sql FROM duckdb_tables() WHERE database_name = current_database() \
+                     AND schema_name = {schema} AND table_name = {name} \
+                     UNION ALL SELECT sql FROM duckdb_views() WHERE database_name = current_database() \
+                     AND schema_name = {schema} AND view_name = {name}"
+                );
+                let rs = self.run(&sql).await?;
+                Ok(rs.cell(0, 0).unwrap_or_default().to_string())
+            }
             DbKind::Sqlite => {
                 let sql = format!(
                     "SELECT sql FROM sqlite_master WHERE name = {}",
@@ -663,6 +780,11 @@ impl Database {
                  WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
                  ORDER BY table_schema, table_name, ordinal_position"
             }
+            DbKind::DuckDb => {
+                "SELECT schema_name, table_name, column_name FROM duckdb_columns() \
+                 WHERE database_name = current_database() AND NOT internal \
+                 ORDER BY schema_name, table_name, column_index"
+            }
             DbKind::MySql => {
                 "SELECT NULL, table_name, column_name FROM information_schema.columns \
                  WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position"
@@ -688,7 +810,11 @@ impl Database {
     /// The databases on the server, and the current one. Empty for SQLite.
     pub async fn databases(&self) -> Result<(Vec<String>, String)> {
         let (list, current) = match self.kind {
-            DbKind::Sqlite => return Ok((Vec::new(), String::new())),
+            DbKind::Sqlite | DbKind::DuckDb => return Ok((Vec::new(), String::new())),
+            DbKind::Postgres if self.engine == Engine::CockroachDb => (
+                "SELECT datname FROM pg_database WHERE datname <> 'system' ORDER BY datname",
+                "SELECT current_database()",
+            ),
             DbKind::Postgres => (
                 "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname",
                 "SELECT current_database()",
@@ -711,6 +837,25 @@ impl Database {
         Ok((names, current))
     }
 
+    /// Wraps an open DuckDB database.
+    pub fn from_duck(duck: crate::duck::Duck) -> Self {
+        Self {
+            kind: DbKind::DuckDb,
+            engine: Engine::DuckDb,
+            pool: Pool::DuckDb(duck),
+            tunnel: None,
+            endpoint: (String::new(), 0),
+        }
+    }
+
+    /// The DuckDB connection, for DuckDB-only operations.
+    pub fn duck(&self) -> Option<&crate::duck::Duck> {
+        match &self.pool {
+            Pool::DuckDb(d) => Some(d),
+            _ => None,
+        }
+    }
+
     /// Whether the SSH tunnel, if any, has dropped.
     pub fn tunnel_closed(&self) -> bool {
         self.tunnel.as_ref().is_some_and(|t| t.is_closed())
@@ -721,6 +866,7 @@ impl Database {
             Pool::Postgres(p) => p.close().await,
             Pool::MySql(p) => p.close().await,
             Pool::Sqlite(p) => p.close().await,
+            Pool::DuckDb(_) | Pool::LibSql(_) => {}
         }
     }
 }
@@ -788,17 +934,16 @@ mod tests {
                 from: "name".into(),
                 to: "full_name".into(),
             },
-            Change::AddIndex {
-                name: String::new(),
-                columns: vec!["age".into()],
-                unique: false,
-            },
         ] {
             stmts.extend(change_sql(k, &t, &c).unwrap());
         }
         if k != DbKind::Sqlite {
             let mut bigger = age.clone();
-            bigger.data_type = "bigint".into();
+            // CockroachDB cannot rewrite a column's type inside a
+            // transaction (its integer is already 64-bit).
+            if db.engine != Engine::CockroachDb {
+                bigger.data_type = "bigint".into();
+            }
             bigger.nullable = false;
             bigger.default = "0".into();
             stmts.extend(
@@ -813,6 +958,19 @@ mod tests {
                 .unwrap(),
             );
         }
+        // After the type change: DuckDB cannot change an indexed column.
+        stmts.extend(
+            change_sql(
+                k,
+                &t,
+                &Change::AddIndex {
+                    name: String::new(),
+                    columns: vec!["age".into()],
+                    unique: false,
+                },
+            )
+            .unwrap(),
+        );
         db.run_transaction(stmts).await.unwrap();
         db.run("INSERT INTO tr_ddl (id, age) VALUES (1, 5)")
             .await
@@ -822,7 +980,11 @@ mod tests {
         assert_eq!(names, ["id", "full_name", "age"]);
         if k != DbKind::Sqlite {
             assert!(!cols[2].nullable, "{:?}", cols[2]);
-            assert!(cols[2].data_type.starts_with("bigint"), "{:?}", cols[2]);
+            assert!(
+                cols[2].data_type.to_lowercase().starts_with("bigint"),
+                "{:?}",
+                cols[2]
+            );
         }
         let idx = db.indexes(&t).await.unwrap();
         assert!(idx.iter().any(|i| i.name == "tr_ddl_age_idx"), "{idx:?}");
@@ -837,13 +999,16 @@ mod tests {
         assert!(all
             .iter()
             .any(|(_, tb, c)| tb == "tr_ddl" && c == "full_name"));
-        let more = [
-            change_sql(k, &t, &Change::DropIndex("tr_ddl_age_idx".into())).unwrap(),
-            change_sql(k, &t, &Change::DropColumn("age".into())).unwrap(),
-            change_sql(k, &t, &Change::RenameTable("tr_ddl2".into())).unwrap(),
-        ]
-        .concat();
-        db.run_transaction(more).await.unwrap();
+        // One commit each: DuckDB still sees a dropped index until commit.
+        for c in [
+            Change::DropIndex("tr_ddl_age_idx".into()),
+            Change::DropColumn("age".into()),
+            Change::RenameTable("tr_ddl2".into()),
+        ] {
+            db.run_transaction(change_sql(k, &t, &c).unwrap())
+                .await
+                .unwrap();
+        }
         let t2 = TableRef::new(schema, "tr_ddl2");
         db.run(&truncate_sql(k, &t2)).await.unwrap();
         let rs = db
@@ -854,7 +1019,7 @@ mod tests {
         assert_eq!(db.columns(&t2).await.unwrap().len(), 2);
         db.run(&drop_sql(k, &t2, false)).await.unwrap();
         let (dbs, current) = db.databases().await.unwrap();
-        if k != DbKind::Sqlite {
+        if !matches!(k, DbKind::Sqlite | DbKind::DuckDb) {
             assert!(dbs.contains(&current), "{dbs:?} {current}");
         }
     }
@@ -871,18 +1036,98 @@ mod tests {
             let db = Database::connect(&cfg).await.unwrap();
             structure_round_trip(&db, None).await;
         }
+        let duck = ConnectionConfig {
+            database: ":memory:".into(),
+            ..ConnectionConfig::for_engine(Engine::DuckDb)
+        };
+        let db = Database::connect(&duck).await.unwrap();
+        structure_round_trip(&db, Some("main")).await;
+        if let Some(cfg) = cockroach_from_env() {
+            let db = Database::connect(&cfg).await.unwrap();
+            structure_round_trip(&db, Some("public")).await;
+        }
+        if let Some(cfg) = libsql_from_env() {
+            let db = Database::connect(&cfg).await.unwrap();
+            structure_round_trip(&db, None).await;
+        }
+    }
+
+    /// `TABLERUSTIN_TEST_COCKROACH`, written like the PostgreSQL variable.
+    fn cockroach_from_env() -> Option<ConnectionConfig> {
+        let mut cfg = server_from_env("TABLERUSTIN_TEST_COCKROACH", DbKind::Postgres)?;
+        cfg.set_engine(Engine::CockroachDb);
+        Some(cfg)
+    }
+
+    /// `TABLERUSTIN_TEST_LIBSQL`: the server's URL, optionally followed by
+    /// a space and an auth token.
+    fn libsql_from_env() -> Option<ConnectionConfig> {
+        let spec = std::env::var("TABLERUSTIN_TEST_LIBSQL").ok()?;
+        let mut cfg = ConnectionConfig::for_engine(Engine::LibSql);
+        let (url, token) = spec.split_once(' ').unwrap_or((spec.as_str(), ""));
+        cfg.host = url.into();
+        cfg.password = token.into();
+        Some(cfg)
     }
 
     #[tokio::test]
     async fn sqlite_end_to_end() {
         let db = Database::connect(&sqlite_cfg(":memory:")).await.unwrap();
-        db.run(
-            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, avatar BLOB, note TEXT DEFAULT 'hi');
-             CREATE INDEX users_name ON users(name);
-             CREATE VIEW v AS SELECT name FROM users;",
-        )
+        sqlite_suite(&db).await;
+    }
+
+    #[tokio::test]
+    async fn libsql_end_to_end() {
+        let Some(cfg) = libsql_from_env() else {
+            return;
+        };
+        let db = Database::connect(&cfg).await.unwrap();
+        assert!(db.server_version().await.unwrap().starts_with("LibSQL"));
+        sqlite_suite(&db).await;
+        // A failed transaction changes nothing, and a script stops at
+        // its first error.
+        let err = db
+            .run_transaction(vec![
+                "DELETE FROM users".into(),
+                "INSERT INTO nope VALUES (1)".into(),
+            ])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no such table"), "{err}");
+        let rs = db.run("SELECT COUNT(*) FROM users").await.unwrap();
+        assert_eq!(rs.cell(0, 0), Some("2"));
+        let out = db
+            .run_script(vec![
+                "SELECT 1".into(),
+                "SELECT * FROM nope".into(),
+                "SELECT 3".into(),
+            ])
+            .await;
+        assert_eq!(out.len(), 2);
+        assert!(out[1].result.is_err());
+        // Literals read back exactly, blobs included.
+        let mut lits = Vec::new();
+        db.for_each_row_literal("SELECT avatar, score FROM users ORDER BY id", |_, l| {
+            lits.push(l.join(" "));
+            Ok(())
+        })
         .await
         .unwrap();
+        assert_eq!(lits, ["NULL 1.5", "X'FF00' NULL"]);
+    }
+
+    /// Checks the SQLite dialect on `db` (SQLite or LibSQL).
+    async fn sqlite_suite(db: &Database) {
+        let setup = crate::sql::split_statements(
+            DbKind::Sqlite,
+            "DROP VIEW IF EXISTS v; DROP TABLE IF EXISTS users;
+             CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, avatar BLOB, note TEXT DEFAULT 'hi');
+             CREATE INDEX users_name ON users(name);
+             CREATE VIEW v AS SELECT name FROM users;",
+        );
+        for o in db.run_script(setup).await {
+            o.result.unwrap();
+        }
         let t = TableRef::new(None, "users");
         let stmts = vec![
             edit_sql(
@@ -914,7 +1159,7 @@ mod tests {
         assert_eq!(rs.rows[1][3].as_deref(), Some("0xFF00"));
 
         let tables = db.tables().await.unwrap();
-        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().any(|t| t.name == "users" && !t.is_view));
         assert!(tables.iter().any(|t| t.name == "v" && t.is_view));
 
         let cols = db.columns(&t).await.unwrap();
@@ -1162,5 +1407,87 @@ mod tests {
         let empty = db.run("SELECT * FROM tr_test WHERE false").await.unwrap();
         assert!(empty.rows.is_empty());
         db.run("DROP TABLE tr_test").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cockroach_end_to_end() {
+        let Some(cfg) = cockroach_from_env() else {
+            return;
+        };
+        let db = Database::connect(&cfg).await.unwrap();
+        let v = db.server_version().await.unwrap();
+        assert!(v.starts_with("CockroachDB v"), "{v}");
+        db.run("DROP TABLE IF EXISTS tr_crdb").await.unwrap();
+        db.run(
+            "CREATE TABLE tr_crdb (id INT PRIMARY KEY, name STRING NOT NULL, born DATE, \
+             meta JSONB, n DECIMAL(10,2), ok BOOL DEFAULT true, b BYTES)",
+        )
+        .await
+        .unwrap();
+        let t = TableRef::new(Some("public"), "tr_crdb");
+        let insert = edit_sql(
+            db.kind,
+            &t,
+            &RowEdit::Insert {
+                values: vec![
+                    ("id".into(), Some("1".into())),
+                    ("name".into(), Some("Zoë".into())),
+                    ("born".into(), Some("1990-02-03".into())),
+                    ("meta".into(), Some("{\"a\": 1}".into())),
+                    ("n".into(), Some("12.5".into())),
+                    ("b".into(), Some("\\xdead".into())),
+                ],
+            },
+        );
+        db.run_transaction(vec![insert]).await.unwrap();
+        let rs = db.run("SELECT * FROM tr_crdb").await.unwrap();
+        assert_eq!(rs.rows[0][1].as_deref(), Some("Zoë"));
+        assert_eq!(rs.rows[0][4].as_deref(), Some("12.50"));
+        assert_eq!(rs.rows[0][6].as_deref(), Some("\\xdead"));
+        let key = vec![("id".to_string(), rs.rows[0][0].clone())];
+        let changes = rs
+            .columns
+            .iter()
+            .cloned()
+            .zip(rs.rows[0].iter().cloned())
+            .skip(1)
+            .collect();
+        db.run_transaction(vec![edit_sql(
+            db.kind,
+            &t,
+            &RowEdit::Update { key, changes },
+        )])
+        .await
+        .unwrap();
+
+        // DDL stays inside the transaction: a failure undoes it.
+        let err = db
+            .run_transaction(vec![
+                "CREATE TABLE tr_crdb_tmp (id INT PRIMARY KEY)".into(),
+                "INSERT INTO tr_crdb (id, name) VALUES (1, 'dup')".into(),
+            ])
+            .await;
+        assert!(err.is_err());
+        let tables = db.tables().await.unwrap();
+        assert!(
+            !tables.iter().any(|x| x.name == "tr_crdb_tmp"),
+            "{tables:?}"
+        );
+        assert!(tables.iter().any(|x| x.name == "tr_crdb"));
+        assert!(tables
+            .iter()
+            .all(|x| !matches!(x.schema.as_deref(), Some("crdb_internal" | "pg_extension"))));
+
+        let cols = db.columns(&t).await.unwrap();
+        assert!(cols[0].primary_key && !cols[1].primary_key);
+        assert!(db.indexes(&t).await.unwrap().iter().any(|i| i.constraint));
+        assert!(db
+            .ddl(&t, &cols)
+            .await
+            .unwrap()
+            .contains("PRIMARY KEY (\"id\")"));
+        let (dbs, current) = db.databases().await.unwrap();
+        assert!(dbs.contains(&current) && !dbs.iter().any(|d| d == "system"));
+        db.run("DROP TABLE tr_crdb").await.unwrap();
     }
 }

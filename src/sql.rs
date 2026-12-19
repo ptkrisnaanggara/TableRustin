@@ -38,7 +38,9 @@ impl TableRef {
 pub fn quote_ident(kind: DbKind, ident: &str) -> String {
     match kind {
         DbKind::MySql => format!("`{}`", ident.replace('`', "``")),
-        DbKind::Postgres | DbKind::Sqlite => format!("\"{}\"", ident.replace('"', "\"\"")),
+        DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb => {
+            format!("\"{}\"", ident.replace('"', "\"\""))
+        }
     }
 }
 
@@ -125,16 +127,13 @@ impl Filter {
     pub fn to_sql(&self, kind: DbKind) -> String {
         let col = quote_ident(kind, &self.column);
         // Pattern operators on PostgreSQL need text, whatever the column type.
-        let text_col = if kind == DbKind::Postgres {
+        let pg_like = matches!(kind, DbKind::Postgres | DbKind::DuckDb);
+        let text_col = if pg_like {
             format!("CAST({col} AS TEXT)")
         } else {
             col.clone()
         };
-        let like = if kind == DbKind::Postgres {
-            "ILIKE"
-        } else {
-            "LIKE"
-        };
+        let like = if pg_like { "ILIKE" } else { "LIKE" };
         let lit = |v: &str| quote_literal(kind, Some(v));
         let list = || {
             self.value

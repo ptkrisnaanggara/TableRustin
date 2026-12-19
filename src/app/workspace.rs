@@ -746,7 +746,7 @@ impl Workspace {
                     for schema in &schemas {
                         let name = schema.clone().unwrap_or_default();
                         let id = ui.make_persistent_id(("schema", &name));
-                        let default_open = name == "public" || !needle.is_empty();
+                        let default_open = name == "public" || name == "main" || !needle.is_empty();
                         let mut state =
                             egui::collapsing_header::CollapsingState::load_with_default_open(
                                 ui.ctx(),

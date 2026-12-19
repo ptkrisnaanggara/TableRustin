@@ -108,7 +108,7 @@ pub fn change_sql(kind: DbKind, table: &TableRef, change: &Change) -> Result<Vec
                         new.sql(kind, false)
                     )]
                 }
-                DbKind::Postgres => {
+                DbKind::Postgres | DbKind::DuckDb => {
                     let mut out = Vec::new();
                     let col = q(&old.name);
                     if old.data_type.trim() != new.data_type.trim() {

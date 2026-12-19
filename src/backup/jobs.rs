@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::dump::{backup_to_file, current_database, BackupFormat};
 use super::storage::{DestKind, Destination};
-use crate::config::{ConnectionConfig, ConnectionStore, DbKind};
+use crate::config::{ConnectionConfig, ConnectionStore};
 use crate::db::Database;
 
 /// After a failed run, wait this long before trying again.
@@ -499,12 +499,20 @@ async fn run_job_inner(
     progress("Connecting…");
     let db = Database::connect(&cfg).await?;
     let result = async {
-        let database = match db.kind {
-            DbKind::Sqlite => Path::new(&cfg.database)
+        let engine = cfg.engine();
+        let database = if engine.is_file_based() {
+            Path::new(&cfg.database)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "sqlite".into()),
-            _ => current_database(&db).await?,
+                .unwrap_or_else(|| "database".into())
+        } else if engine.is_url_based() {
+            crate::config::libsql_host(&cfg.host)
+                .split('.')
+                .next()
+                .unwrap_or("libsql")
+                .to_string()
+        } else {
+            current_database(&db).await?
         };
         let name = format!(
             "{}{}-{}.{}",
@@ -562,7 +570,7 @@ pub fn job_connection(job: &BackupJob, connections: &ConnectionStore) -> Result<
         .get(&job.connection_id)
         .cloned()
         .ok_or_else(|| anyhow!("The connection for this backup was deleted."))?;
-    if !job.database.trim().is_empty() && cfg.kind != DbKind::Sqlite {
+    if !job.database.trim().is_empty() && cfg.engine().is_server() {
         cfg.database = job.database.trim().to_string();
     }
     Ok(cfg)
@@ -577,9 +585,13 @@ pub async fn reachable(job: &BackupJob, connections: &ConnectionStore) -> bool {
         return true;
     };
     let mut targets: Vec<(String, u16)> = Vec::new();
-    if cfg.ssh.enabled {
+    let engine = cfg.engine();
+    if engine.is_url_based() {
+        targets.push(host_port(&crate::libsql::http_url(&cfg.host)));
+    } else if !engine.is_server() {
+    } else if cfg.ssh.enabled {
         targets.push((cfg.ssh.host.clone(), cfg.ssh.port));
-    } else if cfg.kind != DbKind::Sqlite {
+    } else {
         targets.push((cfg.host.clone(), cfg.port));
     }
     match &job.destination {

@@ -13,7 +13,7 @@ use tablerustin::backup::jobs::{
 };
 use tablerustin::backup::service::{self, ServiceStatus};
 use tablerustin::backup::storage::{DestKind, Destination};
-use tablerustin::config::{ConnectionStore, DbKind, SafeMode};
+use tablerustin::config::{ConnectionStore, Engine, SafeMode};
 use tablerustin::db::Database;
 
 use super::icons::{self, Icon};
@@ -663,10 +663,11 @@ impl BackupsPage {
             ));
             ui.add_space(12.0);
             let job = &mut ed.job;
-            let kind = connections
+            let engine = connections
                 .get(&job.connection_id)
-                .map(|c| c.kind)
-                .unwrap_or(DbKind::Postgres);
+                .map(|c| c.engine())
+                .unwrap_or(Engine::Postgres);
+            let kind = engine.kind();
             egui::Grid::new("job-grid")
                 .num_columns(2)
                 .min_col_width(96.0)
@@ -708,7 +709,7 @@ impl BackupsPage {
                     }
                     ui.end_row();
 
-                    if kind != DbKind::Sqlite {
+                    if engine.is_server() {
                         form_label(ui, "Database");
                         ui.add(
                             egui::TextEdit::singleline(&mut job.database)
@@ -720,13 +721,19 @@ impl BackupsPage {
 
                     form_label(ui, "Format");
                     ui.vertical(|ui| {
-                        let opts: Vec<(BackupFormat, &str)> = BackupFormat::ALL
-                            .iter()
-                            .map(|f| (*f, f.label(kind)))
-                            .collect();
-                        theme::segmented(ui, &mut job.format, &opts);
+                        let available = BackupFormat::available(engine);
+                        if !available.contains(&job.format) {
+                            job.format = BackupFormat::Sql;
+                        }
+                        let opts: Vec<(BackupFormat, &str)> =
+                            available.iter().map(|f| (*f, f.label(kind))).collect();
+                        if opts.len() > 1 {
+                            theme::segmented(ui, &mut job.format, &opts);
+                        } else {
+                            ui.label(opts[0].1);
+                        }
                         ui.label(
-                            RichText::new(job.format.describe(kind))
+                            RichText::new(job.format.describe_for(engine))
                                 .size(11.5)
                                 .color(theme::pal(ui).tertiary),
                         );
@@ -918,7 +925,7 @@ impl BackupsPage {
                             }
                         });
                     ui.end_row();
-                    if target.as_ref().is_some_and(|c| c.kind != DbKind::Sqlite) {
+                    if target.as_ref().is_some_and(|c| c.engine().is_server()) {
                         form_label(ui, "Database");
                         ui.add(
                             egui::TextEdit::singleline(&mut rs.database)
@@ -949,7 +956,7 @@ impl BackupsPage {
                     rs.running = true;
                     rs.error = None;
                     let mut cfg = target.clone().unwrap();
-                    if !rs.database.trim().is_empty() && cfg.kind != DbKind::Sqlite {
+                    if !rs.database.trim().is_empty() && cfg.engine().is_server() {
                         cfg.database = rs.database.trim().to_string();
                     }
                     let dest = rs.destination.clone();

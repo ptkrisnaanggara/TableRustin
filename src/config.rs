@@ -5,42 +5,225 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// The SQL dialect a connection speaks. Several engines share one: the
+/// query builders, quoting and backups follow the dialect, while the
+/// [`Engine`] adds what differs between products on the same wire protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DbKind {
     Postgres,
     MySql,
     Sqlite,
+    DuckDb,
 }
 
 impl DbKind {
-    pub const ALL: [DbKind; 3] = [DbKind::Postgres, DbKind::MySql, DbKind::Sqlite];
-
     pub fn label(self) -> &'static str {
         match self {
             DbKind::Postgres => "PostgreSQL",
-            DbKind::MySql => "MySQL / MariaDB",
+            DbKind::MySql => "MySQL",
             DbKind::Sqlite => "SQLite",
+            DbKind::DuckDb => "DuckDB",
+        }
+    }
+}
+
+/// The product a connection points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Engine {
+    Postgres,
+    Redshift,
+    CockroachDb,
+    Greenplum,
+    MySql,
+    MariaDb,
+    SingleStore,
+    Sqlite,
+    LibSql,
+    DuckDb,
+}
+
+impl Engine {
+    /// In the order the picker shows them.
+    pub const ALL: [Engine; 10] = [
+        Engine::Postgres,
+        Engine::MySql,
+        Engine::MariaDb,
+        Engine::Sqlite,
+        Engine::DuckDb,
+        Engine::LibSql,
+        Engine::CockroachDb,
+        Engine::Redshift,
+        Engine::Greenplum,
+        Engine::SingleStore,
+    ];
+
+    pub fn kind(self) -> DbKind {
+        match self {
+            Engine::Postgres | Engine::Redshift | Engine::CockroachDb | Engine::Greenplum => {
+                DbKind::Postgres
+            }
+            Engine::MySql | Engine::MariaDb | Engine::SingleStore => DbKind::MySql,
+            Engine::Sqlite | Engine::LibSql => DbKind::Sqlite,
+            Engine::DuckDb => DbKind::DuckDb,
         }
     }
 
-    pub fn short(self) -> &'static str {
+    /// The engine a connection saved before engines existed stands for.
+    pub fn from_kind(kind: DbKind) -> Engine {
+        match kind {
+            DbKind::Postgres => Engine::Postgres,
+            DbKind::MySql => Engine::MySql,
+            DbKind::Sqlite => Engine::Sqlite,
+            DbKind::DuckDb => Engine::DuckDb,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
         match self {
-            DbKind::Postgres => "Pg",
-            DbKind::MySql => "My",
-            DbKind::Sqlite => "Lt",
+            Engine::Postgres => "PostgreSQL",
+            Engine::Redshift => "Amazon Redshift",
+            Engine::CockroachDb => "CockroachDB",
+            Engine::Greenplum => "Greenplum",
+            Engine::MySql => "MySQL",
+            Engine::MariaDb => "MariaDB",
+            Engine::SingleStore => "SingleStore",
+            Engine::Sqlite => "SQLite",
+            Engine::LibSql => "LibSQL",
+            Engine::DuckDb => "DuckDB",
+        }
+    }
+
+    /// Short text shown in the engine's badge.
+    pub fn badge(self) -> &'static str {
+        match self {
+            Engine::Postgres => "Pg",
+            Engine::Redshift => "Rs",
+            Engine::CockroachDb => "Cr",
+            Engine::Greenplum => "Gp",
+            Engine::MySql => "My",
+            Engine::MariaDb => "Ma",
+            Engine::SingleStore => "S2",
+            Engine::Sqlite => "Lt",
+            Engine::LibSql => "Ls",
+            Engine::DuckDb => "Dk",
+        }
+    }
+
+    /// Badge colour.
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Engine::Postgres => [51, 103, 145],
+            Engine::Redshift => [140, 79, 255],
+            Engine::CockroachDb => [97, 80, 230],
+            Engine::Greenplum => [0, 140, 110],
+            Engine::MySql => [0, 117, 143],
+            Engine::MariaDb => [192, 118, 94],
+            Engine::SingleStore => [170, 0, 255],
+            Engine::Sqlite => [15, 128, 204],
+            Engine::LibSql => [20, 160, 140],
+            Engine::DuckDb => [214, 170, 0],
+        }
+    }
+
+    /// One line under the name in the picker.
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Engine::Postgres => "Server",
+            Engine::Redshift => "PostgreSQL protocol · experimental",
+            Engine::CockroachDb => "PostgreSQL protocol",
+            Engine::Greenplum => "PostgreSQL protocol",
+            Engine::MySql => "Server",
+            Engine::MariaDb => "Server",
+            Engine::SingleStore => "MySQL protocol · experimental",
+            Engine::Sqlite => "Local file",
+            Engine::LibSql => "Turso or sqld over HTTP",
+            Engine::DuckDb => "Local file",
+        }
+    }
+
+    /// What connecting needs, shown under the picker's grid.
+    pub fn description(self) -> &'static str {
+        match self {
+            Engine::Redshift | Engine::SingleStore => {
+                "Experimental: works over its wire protocol, but has not been tested against a live server."
+            }
+            Engine::CockroachDb | Engine::Greenplum => {
+                "Speaks the PostgreSQL protocol. Host, port, user and password, optionally over SSH."
+            }
+            Engine::Sqlite | Engine::DuckDb => "Opens a database file on this computer.",
+            Engine::LibSql => "A Turso database or your own sqld server, by URL and auth token.",
+            Engine::Postgres | Engine::MySql | Engine::MariaDb => {
+                "Host, port, user and password, optionally over an SSH tunnel."
+            }
         }
     }
 
     pub fn default_port(self) -> u16 {
         match self {
-            DbKind::Postgres => 5432,
-            DbKind::MySql => 3306,
-            DbKind::Sqlite => 0,
+            Engine::Postgres | Engine::Greenplum => 5432,
+            Engine::Redshift => 5439,
+            Engine::CockroachDb => 26257,
+            Engine::MySql | Engine::MariaDb | Engine::SingleStore => 3306,
+            Engine::Sqlite | Engine::LibSql | Engine::DuckDb => 0,
         }
     }
 
+    fn default_user_and_database(self) -> (&'static str, &'static str) {
+        match self {
+            Engine::Postgres => ("postgres", "postgres"),
+            Engine::Greenplum => ("gpadmin", "postgres"),
+            Engine::Redshift => ("awsuser", "dev"),
+            Engine::CockroachDb => ("root", "defaultdb"),
+            Engine::MySql | Engine::MariaDb | Engine::SingleStore => ("root", ""),
+            Engine::Sqlite | Engine::LibSql | Engine::DuckDb => ("", ""),
+        }
+    }
+
+    /// The database lives in a local file named by `database`.
     pub fn is_file_based(self) -> bool {
-        matches!(self, DbKind::Sqlite)
+        matches!(self, Engine::Sqlite | Engine::DuckDb)
+    }
+
+    /// Reached by URL over HTTP rather than host and port.
+    pub fn is_url_based(self) -> bool {
+        matches!(self, Engine::LibSql)
+    }
+
+    /// Whether a host, port and optional SSH tunnel apply.
+    pub fn is_server(self) -> bool {
+        !self.is_file_based() && !self.is_url_based()
+    }
+
+    /// SQLite or DuckDB, by the file's first bytes, else its extension.
+    pub fn for_file(path: &str) -> Engine {
+        use std::io::Read;
+        let mut head = [0u8; 16];
+        let n = std::fs::File::open(path.trim())
+            .and_then(|mut f| f.read(&mut head))
+            .unwrap_or(0);
+        if crate::duck::is_duckdb_file(&head[..n]) {
+            return Engine::DuckDb;
+        }
+        if head[..n].starts_with(b"SQLite format 3") {
+            return Engine::Sqlite;
+        }
+        let ext = Path::new(path.trim())
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "duckdb" | "ddb") {
+            Engine::DuckDb
+        } else {
+            Engine::Sqlite
+        }
+    }
+
+    /// Whether the engine's own backup tool (or file copy) is available.
+    pub fn native_backup(self) -> bool {
+        !matches!(
+            self,
+            Engine::Redshift | Engine::CockroachDb | Engine::LibSql
+        )
     }
 }
 
@@ -117,12 +300,18 @@ pub struct ConnectionConfig {
     pub id: String,
     pub name: String,
     pub kind: DbKind,
+    /// The product, for engines that share a dialect. Missing in files
+    /// saved before engines existed: see [`ConnectionConfig::engine`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<Engine>,
+    /// Server host, or the URL for LibSQL.
     pub host: String,
     pub port: u16,
     pub user: String,
+    /// Password, or the auth token for LibSQL.
     #[serde(with = "crate::secret::serde_secret")]
     pub password: String,
-    /// Database name, or the file path for SQLite.
+    /// Database name, or the file path for SQLite and DuckDB.
     pub database: String,
     pub tag: Tag,
     pub safe_mode: SafeMode,
@@ -138,21 +327,22 @@ impl Default for ConnectionConfig {
 
 impl ConnectionConfig {
     pub fn new(kind: DbKind) -> Self {
-        let (user, database) = match kind {
-            DbKind::Postgres => ("postgres", "postgres"),
-            DbKind::MySql => ("root", ""),
-            DbKind::Sqlite => ("", ""),
-        };
+        Self::for_engine(Engine::from_kind(kind))
+    }
+
+    pub fn for_engine(engine: Engine) -> Self {
+        let (user, database) = engine.default_user_and_database();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: String::new(),
-            kind,
-            host: if kind.is_file_based() {
-                String::new()
-            } else {
+            kind: engine.kind(),
+            engine: Some(engine),
+            host: if engine.is_server() {
                 "127.0.0.1".into()
+            } else {
+                String::new()
             },
-            port: kind.default_port(),
+            port: engine.default_port(),
             user: user.into(),
             password: String::new(),
             database: database.into(),
@@ -162,24 +352,64 @@ impl ConnectionConfig {
         }
     }
 
+    pub fn engine(&self) -> Engine {
+        self.engine
+            .filter(|e| e.kind() == self.kind)
+            .unwrap_or_else(|| Engine::from_kind(self.kind))
+    }
+
+    /// Switches to another engine, resetting the fields whose defaults
+    /// differ, but keeping what the user typed where it still applies.
+    pub fn set_engine(&mut self, engine: Engine) {
+        let old = self.engine();
+        if old == engine {
+            return;
+        }
+        let fresh = Self::for_engine(engine);
+        let (old_user, old_db) = old.default_user_and_database();
+        if self.port == old.default_port() || !engine.is_server() {
+            self.port = fresh.port;
+        }
+        if self.user.is_empty() || self.user == old_user {
+            self.user = fresh.user;
+        }
+        if old.is_server() != engine.is_server()
+            || old.is_file_based() != engine.is_file_based()
+            || self.database == old_db
+        {
+            self.database = fresh.database;
+        }
+        if old.is_server() != engine.is_server() {
+            self.host = fresh.host;
+        }
+        self.kind = engine.kind();
+        self.engine = Some(engine);
+    }
+
     /// The name shown in lists: the saved name, else something derived.
     pub fn display_name(&self) -> String {
         if !self.name.trim().is_empty() {
             return self.name.trim().to_string();
         }
-        match self.kind {
-            DbKind::Sqlite => Path::new(&self.database)
+        let engine = self.engine();
+        if engine.is_file_based() {
+            Path::new(&self.database)
                 .file_name()
                 .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "SQLite".into()),
-            _ => format!("{}@{}", self.user, self.host),
+                .unwrap_or_else(|| engine.label().into())
+        } else if engine.is_url_based() {
+            libsql_host(&self.host).to_string()
+        } else {
+            format!("{}@{}", self.user, self.host)
         }
     }
 
     /// One line describing where the connection points.
     pub fn summary(&self) -> String {
-        let base = match self.kind {
-            DbKind::Sqlite => return self.database.clone(),
+        let engine = self.engine();
+        let base = match engine {
+            _ if engine.is_file_based() => return self.database.clone(),
+            _ if engine.is_url_based() => return self.host.trim().to_string(),
             _ if self.database.is_empty() => format!("{}:{}", self.host, self.port),
             _ => format!("{}:{}/{}", self.host, self.port, self.database),
         };
@@ -192,16 +422,28 @@ impl ConnectionConfig {
 
     /// Checks the fields that must be filled in before connecting.
     pub fn validate(&self) -> Result<(), String> {
-        match self.kind {
-            DbKind::Sqlite if self.database.trim().is_empty() => {
+        let engine = self.engine();
+        match engine {
+            _ if engine.is_file_based() && self.database.trim().is_empty() => {
                 Err("Choose a database file.".into())
             }
-            DbKind::Sqlite => Ok(()),
+            _ if engine.is_file_based() => Ok(()),
+            _ if engine.is_url_based() && self.host.trim().is_empty() => {
+                Err("URL is required.".into())
+            }
+            _ if engine.is_url_based() => Ok(()),
             _ if self.host.trim().is_empty() => Err("Host is required.".into()),
             _ if self.port == 0 => Err("Port is required.".into()),
             _ => self.ssh.validate(),
         }
     }
+}
+
+/// "libsql://db-org.turso.io/" -> "db-org.turso.io".
+pub fn libsql_host(url: &str) -> &str {
+    let url = url.trim();
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    rest.split('/').next().unwrap_or(rest)
 }
 
 /// The list of saved connections, kept as JSON on disk.
@@ -305,6 +547,43 @@ fn restrict_permissions(_path: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engines_load_from_old_files_and_switch() {
+        // Saved before engines existed: the engine follows the kind.
+        let old: ConnectionConfig =
+            serde_json::from_str(r#"{"kind": "MySql", "host": "db", "port": 3306}"#).unwrap();
+        assert_eq!(old.engine(), Engine::MySql);
+        let crdb = ConnectionConfig::for_engine(Engine::CockroachDb);
+        assert_eq!(
+            (crdb.kind, crdb.port, crdb.user.as_str()),
+            (DbKind::Postgres, 26257, "root")
+        );
+        let back: ConnectionConfig =
+            serde_json::from_str(&serde_json::to_string(&crdb).unwrap()).unwrap();
+        assert_eq!(back.engine(), Engine::CockroachDb);
+
+        // Switching keeps what the user typed, resets defaults.
+        let mut cfg = ConnectionConfig::for_engine(Engine::Postgres);
+        cfg.host = "db.internal".into();
+        cfg.set_engine(Engine::Redshift);
+        assert_eq!((cfg.host.as_str(), cfg.port), ("db.internal", 5439));
+        cfg.set_engine(Engine::DuckDb);
+        assert!(cfg.host.is_empty() && cfg.database.is_empty() && cfg.port == 0);
+        assert_eq!(cfg.kind, DbKind::DuckDb);
+        cfg.database = "/data/x.duckdb".into();
+        assert_eq!(cfg.display_name(), "x.duckdb");
+        assert!(cfg.validate().is_ok());
+
+        let mut lib = ConnectionConfig::for_engine(Engine::LibSql);
+        assert!(lib.validate().is_err());
+        lib.host = "libsql://shop-me.turso.io".into();
+        assert_eq!(lib.display_name(), "shop-me.turso.io");
+        assert_eq!(lib.kind, DbKind::Sqlite);
+        assert!(!lib.engine().is_server() && !lib.engine().is_file_based());
+        assert_eq!(Engine::for_file("notes.ddb"), Engine::DuckDb);
+        assert_eq!(Engine::for_file("notes.db"), Engine::Sqlite);
+    }
 
     #[test]
     fn store_round_trips_and_upserts() {

@@ -6,13 +6,15 @@
 //! - `TABLERUSTIN_TEST_S3` = `endpoint:bucket` (path-style, any key works, e.g. moto)
 //! - `TABLERUSTIN_TEST_SSH` = `host:port:user:password` (needs the sftp subsystem)
 //! - `TABLERUSTIN_TEST_FTP` = `host:port:user:password`
+//! - `TABLERUSTIN_TEST_COCKROACH` = like PostgreSQL
+//! - `TABLERUSTIN_TEST_LIBSQL` = the sqld URL (the database is wiped)
 
 use std::path::Path;
 
 use tablerustin::backup::dump::{backup_to_file, BackupFormat};
 use tablerustin::backup::restore::{detect, restore_file, SourceKind};
 use tablerustin::backup::storage::Destination;
-use tablerustin::config::{ConnectionConfig, DbKind};
+use tablerustin::config::{ConnectionConfig, DbKind, Engine};
 use tablerustin::db::Database;
 
 fn server(var: &str, kind: DbKind) -> Option<ConnectionConfig> {
@@ -33,12 +35,7 @@ fn sqlite(path: &Path) -> ConnectionConfig {
     cfg
 }
 
-/// Builds a small shop: two tables with a foreign key, an index, a view,
-/// awkward values and an auto-increment counter part-way through.
-async fn seed(db: &Database) {
-    let script = match db.kind {
-        DbKind::Postgres => {
-            "DROP VIEW IF EXISTS big_orders; DROP TABLE IF EXISTS orders; DROP TABLE IF EXISTS customers;
+const PG_SEED: &str = "DROP VIEW IF EXISTS big_orders; DROP TABLE IF EXISTS orders; DROP TABLE IF EXISTS customers;
              CREATE TABLE customers (id serial PRIMARY KEY, name text NOT NULL, email text UNIQUE,
                born date, meta jsonb, balance numeric(10,2) DEFAULT 0, vip boolean DEFAULT false, photo bytea);
              CREATE TABLE orders (id bigserial PRIMARY KEY, customer_id int NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
@@ -49,6 +46,39 @@ async fn seed(db: &Database) {
                ('Zoë O''Brien', 'zoe@example.com', '1990-02-03', '{\"tier\": \"gold\"}', 12.50, true, '\\x00ff10'),
                ('Bob \"Tables\"; DROP', NULL, NULL, NULL, 0, false, NULL),
                (E'line\\nbreak\\ttab \\\\ slash', 'c@example.com', NULL, '[1,2]', -3.25, false, '\\x');
+             INSERT INTO orders (customer_id, total, note) VALUES (1, 150.00, 'first'), (1, 20, NULL), (3, 101, '✓ unicode');
+             DELETE FROM orders WHERE id = 2;";
+
+/// Builds a small shop: two tables with a foreign key, an index, a view,
+/// awkward values and an auto-increment counter part-way through.
+async fn seed(db: &Database) {
+    let cockroach;
+    let script = match db.kind {
+        // Plain sequences for serial columns, as in PostgreSQL.
+        DbKind::Postgres if db.engine == Engine::CockroachDb => {
+            cockroach = format!(
+                "SET serial_normalization = 'sql_sequence'; {}",
+                PG_SEED.replace("DROP TABLE IF EXISTS customers;", "DROP TABLE IF EXISTS customers; DROP SEQUENCE IF EXISTS customers_id_seq; DROP SEQUENCE IF EXISTS orders_id_seq;")
+            );
+            cockroach.as_str()
+        }
+        DbKind::Postgres => PG_SEED,
+        DbKind::DuckDb => {
+            "DROP VIEW IF EXISTS big_orders; DROP TABLE IF EXISTS orders; DROP TABLE IF EXISTS customers;
+             DROP SEQUENCE IF EXISTS customers_id_seq; DROP SEQUENCE IF EXISTS orders_id_seq;
+             CREATE SEQUENCE customers_id_seq; CREATE SEQUENCE orders_id_seq;
+             CREATE TABLE customers (id INTEGER PRIMARY KEY DEFAULT nextval('customers_id_seq'), name VARCHAR NOT NULL,
+               email VARCHAR UNIQUE, born DATE, meta VARCHAR, balance DECIMAL(10,2) DEFAULT 0, vip BOOLEAN DEFAULT false,
+               photo BLOB, tags VARCHAR[]);
+             CREATE TABLE orders (id BIGINT PRIMARY KEY DEFAULT nextval('orders_id_seq'),
+               customer_id INTEGER NOT NULL REFERENCES customers(id),
+               total DECIMAL(10,2) CHECK (total >= 0), note VARCHAR, placed TIMESTAMP DEFAULT current_timestamp);
+             CREATE INDEX orders_customer_idx ON orders(customer_id);
+             CREATE VIEW big_orders AS SELECT * FROM orders WHERE total > 100;
+             INSERT INTO customers (name, email, born, meta, balance, vip, photo, tags) VALUES
+               ('Zoë O''Brien', 'zoe@example.com', '1990-02-03', '{\"tier\": \"gold\"}', 12.50, true, '\\x00\\xFF\\x10'::BLOB, ['a', 'b,c']),
+               ('Bob \"Tables\"; DROP', NULL, NULL, NULL, 0, false, NULL, NULL),
+               ('line' || chr(10) || 'break' || chr(9) || 'tab \\ slash', 'c@example.com', NULL, '[1,2]', -3.25, false, ''::BLOB, []);
              INSERT INTO orders (customer_id, total, note) VALUES (1, 150.00, 'first'), (1, 20, NULL), (3, 101, '✓ unicode');
              DELETE FROM orders WHERE id = 2;"
         }
@@ -98,6 +128,7 @@ async fn snapshot(db: &Database) -> String {
     let q = |sql: &str| sql.to_string();
     let photo = match db.kind {
         DbKind::Postgres => "encode(photo, 'hex')",
+        DbKind::DuckDb => "hex(photo), tags",
         _ => "hex(photo)",
     };
     let queries = [
@@ -133,12 +164,16 @@ async fn check_constraints(db: &Database) {
     if db.kind == DbKind::Sqlite {
         db.run("PRAGMA foreign_keys = ON").await.unwrap();
     }
-    assert!(
-        db.run("INSERT INTO orders (customer_id, total) VALUES (999, 1)")
-            .await
-            .is_err(),
-        "foreign key was not restored"
-    );
+    // Each LibSQL request runs on a fresh connection, where the pragma
+    // above is off again.
+    if db.engine != Engine::LibSql {
+        assert!(
+            db.run("INSERT INTO orders (customer_id, total) VALUES (999, 1)")
+                .await
+                .is_err(),
+            "foreign key was not restored"
+        );
+    }
     assert!(
         db.run("INSERT INTO customers (name, email) VALUES ('dup', 'zoe@example.com')")
             .await
@@ -147,7 +182,11 @@ async fn check_constraints(db: &Database) {
     );
     let idx = db
         .indexes(&tablerustin::sql::TableRef::new(
-            (db.kind == DbKind::Postgres).then_some("public"),
+            match db.kind {
+                DbKind::Postgres => Some("public"),
+                DbKind::DuckDb => Some("main"),
+                _ => None,
+            },
             "orders",
         ))
         .await
@@ -255,6 +294,78 @@ async fn postgres_round_trips() {
             SourceKind::PgCustom
         );
     }
+}
+
+#[tokio::test]
+async fn duckdb_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = ConnectionConfig::for_engine(Engine::DuckDb);
+    cfg.database = dir.path().join("shop.duckdb").display().to_string();
+    round_trip(&cfg, BackupFormat::Sql, dir.path()).await;
+    round_trip(&cfg, BackupFormat::Native, dir.path()).await;
+    assert_eq!(
+        detect(&dir.path().join("backup.duckdb")).unwrap(),
+        SourceKind::DuckDbFile
+    );
+    // A DuckDB file restores into a different DuckDB database.
+    let mut copy = ConnectionConfig::for_engine(Engine::DuckDb);
+    copy.database = dir.path().join("backup.duckdb").display().to_string();
+    let src = Database::connect(&copy).await.unwrap();
+    let before = snapshot(&src).await;
+    drop(src);
+    let mut other = ConnectionConfig::for_engine(Engine::DuckDb);
+    other.database = dir.path().join("other.duckdb").display().to_string();
+    let dst = Database::connect(&other).await.unwrap();
+    restore_file(&dst, &other, &dir.path().join("backup.duckdb"))
+        .await
+        .unwrap();
+    assert_eq!(snapshot(&dst).await, before);
+    // ...but not into SQLite.
+    let lite = sqlite(&dir.path().join("x.sqlite"));
+    let lite_db = Database::connect(&lite).await.unwrap();
+    assert!(
+        restore_file(&lite_db, &lite, &dir.path().join("backup.duckdb"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn cockroach_round_trips() {
+    let Some(mut cfg) = server("TABLERUSTIN_TEST_COCKROACH", DbKind::Postgres) else {
+        return;
+    };
+    cfg.set_engine(Engine::CockroachDb);
+    let dir = tempfile::tempdir().unwrap();
+    round_trip(&cfg, BackupFormat::Sql, dir.path()).await;
+    // No native tool for CockroachDB here.
+    let db = Database::connect(&cfg).await.unwrap();
+    assert!(
+        backup_to_file(&db, &cfg, BackupFormat::Native, &dir.path().join("x.dump"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn libsql_round_trips() {
+    let Ok(url) = std::env::var("TABLERUSTIN_TEST_LIBSQL") else {
+        return;
+    };
+    let mut cfg = ConnectionConfig::for_engine(Engine::LibSql);
+    cfg.host = url;
+    let dir = tempfile::tempdir().unwrap();
+    round_trip(&cfg, BackupFormat::Sql, dir.path()).await;
+    // A SQLite file restores into LibSQL.
+    let file = dir.path().join("shop.sqlite");
+    let lite = sqlite(&file);
+    let lite_db = Database::connect(&lite).await.unwrap();
+    seed(&lite_db).await;
+    let before = snapshot(&lite_db).await;
+    lite_db.close().await;
+    let db = Database::connect(&cfg).await.unwrap();
+    restore_file(&db, &cfg, &file).await.unwrap();
+    assert_eq!(snapshot(&db).await, before);
 }
 
 #[tokio::test]

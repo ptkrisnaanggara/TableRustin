@@ -168,9 +168,10 @@ impl TableRustinApp {
             yield_at: std::time::Instant::now(),
             ticking: false,
         };
-        // `tablerustin path/to/file.sqlite` opens that file straight away.
+        // `tablerustin path/to/file.sqlite` (or .duckdb) opens it straight away.
         if let Some(path) = std::env::args().nth(1).filter(|a| !a.starts_with('-')) {
-            let mut cfg = ConnectionConfig::new(tablerustin::config::DbKind::Sqlite);
+            let mut cfg =
+                ConnectionConfig::for_engine(tablerustin::config::Engine::for_file(&path));
             cfg.database = path;
             app.connect(cfg);
         }
