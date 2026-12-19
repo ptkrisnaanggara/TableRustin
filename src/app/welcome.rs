@@ -403,6 +403,10 @@ impl Welcome {
                             }
                         });
                     ui.end_row();
+
+                    if !form.cfg.kind.is_file_based() {
+                        ssh_rows(ui, &mut form.cfg.ssh);
+                    }
                 });
 
             ui.add_space(4.0);
@@ -529,6 +533,64 @@ impl Welcome {
         });
         if close || modal.should_close() {
             self.confirm_delete = None;
+        }
+    }
+}
+
+/// The "Over SSH" part of the connection form.
+fn ssh_rows(ui: &mut egui::Ui, ssh: &mut tablerustin::ssh::SshConfig) {
+    use tablerustin::ssh::SshAuth;
+    ui.label("SSH tunnel");
+    ui.checkbox(&mut ssh.enabled, "Connect through an SSH server");
+    ui.end_row();
+    if !ssh.enabled {
+        return;
+    }
+    ui.label("SSH host");
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut ssh.host).desired_width(200.0));
+        ui.label("Port");
+        ui.add(egui::DragValue::new(&mut ssh.port).range(1..=65535));
+    });
+    ui.end_row();
+
+    ui.label("SSH user");
+    ui.add(egui::TextEdit::singleline(&mut ssh.user).desired_width(280.0));
+    ui.end_row();
+
+    ui.label("SSH auth");
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut ssh.auth, SshAuth::Password, "Password");
+        ui.selectable_value(&mut ssh.auth, SshAuth::PrivateKey, "Private key");
+    });
+    ui.end_row();
+
+    match ssh.auth {
+        SshAuth::Password => {
+            ui.label("SSH password");
+            ui.add(
+                egui::TextEdit::singleline(&mut ssh.password)
+                    .password(true)
+                    .desired_width(280.0),
+            );
+            ui.end_row();
+        }
+        SshAuth::PrivateKey => {
+            ui.label("Key file");
+            ui.add(
+                egui::TextEdit::singleline(&mut ssh.key_path)
+                    .hint_text("~/.ssh/id_ed25519")
+                    .desired_width(280.0),
+            );
+            ui.end_row();
+            ui.label("Passphrase");
+            ui.add(
+                egui::TextEdit::singleline(&mut ssh.key_passphrase)
+                    .password(true)
+                    .hint_text("if the key has one")
+                    .desired_width(280.0),
+            );
+            ui.end_row();
         }
     }
 }

@@ -125,6 +125,8 @@ pub struct ConnectionConfig {
     pub database: String,
     pub tag: Tag,
     pub safe_mode: SafeMode,
+    /// Optional SSH tunnel to reach the server (not used for SQLite).
+    pub ssh: crate::ssh::SshConfig,
 }
 
 impl Default for ConnectionConfig {
@@ -155,6 +157,7 @@ impl ConnectionConfig {
             database: database.into(),
             tag: Tag::Local,
             safe_mode: SafeMode::Off,
+            ssh: crate::ssh::SshConfig::default(),
         }
     }
 
@@ -174,10 +177,15 @@ impl ConnectionConfig {
 
     /// One line describing where the connection points.
     pub fn summary(&self) -> String {
-        match self.kind {
-            DbKind::Sqlite => self.database.clone(),
+        let base = match self.kind {
+            DbKind::Sqlite => return self.database.clone(),
             _ if self.database.is_empty() => format!("{}:{}", self.host, self.port),
             _ => format!("{}:{}/{}", self.host, self.port, self.database),
+        };
+        if self.ssh.enabled {
+            format!("{base} via SSH {}@{}", self.ssh.user, self.ssh.host)
+        } else {
+            base
         }
     }
 
@@ -190,7 +198,7 @@ impl ConnectionConfig {
             DbKind::Sqlite => Ok(()),
             _ if self.host.trim().is_empty() => Err("Host is required.".into()),
             _ if self.port == 0 => Err("Port is required.".into()),
-            _ => Ok(()),
+            _ => self.ssh.validate(),
         }
     }
 }
@@ -211,6 +219,11 @@ impl ConnectionStore {
             .map(|d| d.config_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."))
             .join("connections.json")
+    }
+
+    /// SSH host keys TableRustin has accepted, next to the connections file.
+    pub fn known_hosts_path() -> PathBuf {
+        Self::default_path().with_file_name("known_hosts")
     }
 
     pub fn load_default() -> Result<Self> {

@@ -83,6 +83,8 @@ enum Pool {
 pub struct Database {
     pub kind: DbKind,
     pool: Pool,
+    /// Kept alive for as long as the pool uses it.
+    tunnel: Option<crate::ssh::Tunnel>,
 }
 
 /// Fetches every result of one raw statement through `$exec`, decoding
@@ -247,11 +249,22 @@ impl Database {
     pub async fn connect(cfg: &ConnectionConfig) -> Result<Arc<Self>> {
         cfg.validate().map_err(|e| anyhow!(e))?;
         let timeout = Duration::from_secs(10);
+        let tunnel = if cfg.ssh.enabled && !cfg.kind.is_file_based() {
+            let known_hosts = crate::config::ConnectionStore::known_hosts_path();
+            Some(crate::ssh::open(&cfg.ssh, cfg.host.trim(), cfg.port, &known_hosts).await?)
+        } else {
+            None
+        };
+        // Through a tunnel, the database is reached on a local port.
+        let (host, port) = match &tunnel {
+            Some(t) => ("127.0.0.1".to_string(), t.local_port),
+            None => (cfg.host.trim().to_string(), cfg.port),
+        };
         let pool = match cfg.kind {
             DbKind::Postgres => {
                 let mut opts = PgConnectOptions::new()
-                    .host(&cfg.host)
-                    .port(cfg.port)
+                    .host(&host)
+                    .port(port)
                     .username(&cfg.user)
                     .application_name("TableRustin");
                 if !cfg.password.is_empty() {
@@ -270,8 +283,8 @@ impl Database {
             }
             DbKind::MySql => {
                 let mut opts = MySqlConnectOptions::new()
-                    .host(&cfg.host)
-                    .port(cfg.port)
+                    .host(&host)
+                    .port(port)
                     .username(&cfg.user);
                 if !cfg.password.is_empty() {
                     opts = opts.password(&cfg.password);
@@ -309,6 +322,7 @@ impl Database {
         Ok(Arc::new(Self {
             kind: cfg.kind,
             pool,
+            tunnel,
         }))
     }
 
@@ -512,6 +526,11 @@ impl Database {
                 ))
             }
         }
+    }
+
+    /// Whether the SSH tunnel, if any, has dropped.
+    pub fn tunnel_closed(&self) -> bool {
+        self.tunnel.as_ref().is_some_and(|t| t.is_closed())
     }
 
     pub async fn close(&self) {
@@ -721,6 +740,41 @@ mod tests {
             .iter()
             .any(|x| x.name == "tr_test"));
         db.run("DROP TABLE tr_test").await.unwrap();
+    }
+
+    /// Postgres through an SSH tunnel: needs both `TABLERUSTIN_TEST_PG` and
+    /// `TABLERUSTIN_TEST_SSH` (see `ssh::tests`).
+    #[tokio::test]
+    async fn postgres_over_ssh() {
+        let Some(mut cfg) = server_from_env("TABLERUSTIN_TEST_PG", DbKind::Postgres) else {
+            return;
+        };
+        let Ok(spec) = std::env::var("TABLERUSTIN_TEST_SSH") else {
+            return;
+        };
+        let p: Vec<&str> = spec.splitn(4, ':').collect();
+        cfg.ssh = crate::ssh::SshConfig {
+            enabled: true,
+            host: p[0].into(),
+            port: p[1].parse().unwrap(),
+            user: p[2].into(),
+            ..Default::default()
+        };
+        match p[3].strip_prefix('@') {
+            Some(key) => {
+                cfg.ssh.auth = crate::ssh::SshAuth::PrivateKey;
+                cfg.ssh.key_path = key.into();
+            }
+            None => cfg.ssh.password = p[3].into(),
+        }
+        let db = Database::connect(&cfg).await.unwrap();
+        let rs = db.run("SELECT inet_server_port()::text").await.unwrap();
+        assert_eq!(
+            rs.rows[0][0].as_deref(),
+            Some(cfg.port.to_string().as_str())
+        );
+        assert!(!db.tunnel_closed());
+        db.close().await;
     }
 
     #[tokio::test]
