@@ -15,10 +15,16 @@ PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, DuckDB, ClickHouse, LibSQL
 
 ## Installing
 
-**macOS.** Open the `.dmg` and drag TableRustin to Applications. The app is
-not notarized by Apple yet, so the first time, right-click it and choose
-*Open*, then *Open* again. If macOS says the app is damaged, run
-`xattr -dr com.apple.quarantine /Applications/TableRustin.app` once.
+**macOS.** Open the `.dmg` and drag TableRustin to Applications.
+
+If macOS says *"TableRustin" Not Opened* or *Apple could not verify…*, the
+build was not notarized by Apple. Choose *Done* (not *Move to Trash*), then
+either:
+
+- open *System Settings → Privacy & Security*, scroll down to
+  *"TableRustin" was blocked*, click *Open Anyway* and confirm; or
+- run this once in Terminal, then open the app normally:
+  `xattr -dr com.apple.quarantine /Applications/TableRustin.app`
 
 **Windows.** Unzip and run `TableRustin.exe`. The app is not code-signed
 yet, so SmartScreen may warn the first time: choose *More info*, then

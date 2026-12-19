@@ -20,8 +20,10 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
 Get the latest build for macOS, Windows or Linux from the
 [Releases page](https://github.com/ptkrisnaanggara/TableRustin/releases/latest):
 
-- **macOS** (Apple silicon and Intel): `…-macos-universal.dmg`. The app is
-  not notarized yet: the first time, right-click it and choose *Open*.
+- **macOS** (Apple silicon and Intel): `…-macos-universal.dmg`. If macOS
+  says the app could not be verified, choose *Done*, then *System Settings →
+  Privacy & Security → Open Anyway*, or run
+  `xattr -dr com.apple.quarantine /Applications/TableRustin.app` once.
 - **Windows** (64-bit): `…-windows-x86_64.zip`, then run `TableRustin.exe`.
 - **Linux** (x86_64 or arm64): `…-linux-<arch>.tar.gz`, then run
   `./tablerustin` or `./install.sh` for a menu entry.
@@ -249,6 +251,22 @@ git tag v0.2.0 && git push origin v0.2.0
 
 The workflow refuses a tag that is not on `main` or that does not match
 `Cargo.toml`.
+
+### Signing the macOS app
+
+Without signing, macOS shows *"TableRustin" Not Opened* the first time.
+To ship a build that opens without a warning, the app must be signed with
+a Developer ID and notarized by Apple, which needs a paid Apple Developer
+account. Add these repository secrets (*Settings → Secrets and variables →
+Actions*) and the release workflow signs and notarizes automatically:
+
+| Secret | What it holds |
+|---|---|
+| `APPLE_CERTIFICATE` | Your *Developer ID Application* certificate with its private key, exported from Keychain Access as `.p12`, then base64-encoded (`base64 -i cert.p12 \| pbcopy`) |
+| `APPLE_CERTIFICATE_PASSWORD` | The password you gave the `.p12` export |
+| `APPLE_ID` | The Apple ID email of the developer account |
+| `APPLE_TEAM_ID` | The 10-character Team ID (developer.apple.com → Membership) |
+| `APPLE_APP_PASSWORD` | An app-specific password for that Apple ID (account.apple.com → Sign-In and Security) |
 
 ## Where settings are stored
 
