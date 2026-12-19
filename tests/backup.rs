@@ -151,6 +151,7 @@ async fn seed(db: &Database) {
              INSERT INTO orders (customer_id, total, note) VALUES (1, 150.0, 'first'), (1, 20, NULL), (3, 101, '✓ unicode');
              DELETE FROM orders WHERE id = 2;"
         }
+        DbKind::Redis | DbKind::MongoDb => unreachable!("not a SQL database"),
     };
     let statements = tablerustin::sql::split_statements(db.kind, script);
     for o in db.run_script(statements).await {

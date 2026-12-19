@@ -148,6 +148,7 @@ pub fn change_sql(kind: DbKind, table: &TableRef, change: &Change) -> Result<Vec
         Change::AlterColumn { old, new } => {
             new.check()?;
             match kind {
+                DbKind::Redis | DbKind::MongoDb => bail!("Not a SQL database."),
                 DbKind::Sqlite => bail!(
                     "SQLite cannot change a column's type, NULL rule or default. \
                      Create a new table and copy the rows instead."

@@ -16,6 +16,10 @@ pub enum DbKind {
     DuckDb,
     MsSql,
     ClickHouse,
+    /// Not SQL: a key-value store with its own workspace.
+    Redis,
+    /// Not SQL: documents in collections, with its own workspace.
+    MongoDb,
 }
 
 impl DbKind {
@@ -27,7 +31,14 @@ impl DbKind {
             DbKind::DuckDb => "DuckDB",
             DbKind::MsSql => "SQL Server",
             DbKind::ClickHouse => "ClickHouse",
+            DbKind::Redis => "Redis",
+            DbKind::MongoDb => "MongoDB",
         }
+    }
+
+    /// Whether the connection speaks SQL (tables, the SQL editor, backups).
+    pub fn is_sql(self) -> bool {
+        !matches!(self, DbKind::Redis | DbKind::MongoDb)
     }
 }
 
@@ -46,11 +57,13 @@ pub enum Engine {
     DuckDb,
     SqlServer,
     ClickHouse,
+    Redis,
+    MongoDb,
 }
 
 impl Engine {
     /// In the order the picker shows them.
-    pub const ALL: [Engine; 12] = [
+    pub const ALL: [Engine; 14] = [
         Engine::Postgres,
         Engine::MySql,
         Engine::MariaDb,
@@ -58,6 +71,8 @@ impl Engine {
         Engine::Sqlite,
         Engine::DuckDb,
         Engine::ClickHouse,
+        Engine::Redis,
+        Engine::MongoDb,
         Engine::LibSql,
         Engine::CockroachDb,
         Engine::Redshift,
@@ -75,6 +90,8 @@ impl Engine {
             Engine::DuckDb => DbKind::DuckDb,
             Engine::SqlServer => DbKind::MsSql,
             Engine::ClickHouse => DbKind::ClickHouse,
+            Engine::Redis => DbKind::Redis,
+            Engine::MongoDb => DbKind::MongoDb,
         }
     }
 
@@ -87,6 +104,8 @@ impl Engine {
             DbKind::DuckDb => Engine::DuckDb,
             DbKind::MsSql => Engine::SqlServer,
             DbKind::ClickHouse => Engine::ClickHouse,
+            DbKind::Redis => Engine::Redis,
+            DbKind::MongoDb => Engine::MongoDb,
         }
     }
 
@@ -104,6 +123,8 @@ impl Engine {
             Engine::DuckDb => "DuckDB",
             Engine::SqlServer => "SQL Server",
             Engine::ClickHouse => "ClickHouse",
+            Engine::Redis => "Redis",
+            Engine::MongoDb => "MongoDB",
         }
     }
 
@@ -122,6 +143,8 @@ impl Engine {
             Engine::DuckDb => "Dk",
             Engine::SqlServer => "Ms",
             Engine::ClickHouse => "Ch",
+            Engine::Redis => "Rd",
+            Engine::MongoDb => "Mg",
         }
     }
 
@@ -140,6 +163,8 @@ impl Engine {
             Engine::DuckDb => [214, 170, 0],
             Engine::SqlServer => [196, 44, 44],
             Engine::ClickHouse => [250, 204, 21],
+            Engine::Redis => [214, 50, 40],
+            Engine::MongoDb => [0, 132, 80],
         }
     }
 
@@ -158,6 +183,8 @@ impl Engine {
             Engine::DuckDb => "Local file",
             Engine::SqlServer => "Server",
             Engine::ClickHouse => "HTTP interface",
+            Engine::Redis => "Keys and values",
+            Engine::MongoDb => "Documents",
         }
     }
 
@@ -181,6 +208,12 @@ impl Engine {
             Engine::Postgres | Engine::MySql | Engine::MariaDb => {
                 "Host, port, user and password, optionally over an SSH tunnel."
             }
+            Engine::Redis => {
+                "Redis 6 or newer, or Valkey: browse keys and run commands. Optionally TLS or SSH."
+            }
+            Engine::MongoDb => {
+                "A host and port, or a full mongodb:// or mongodb+srv:// URI. Optionally TLS or SSH."
+            }
         }
     }
 
@@ -192,6 +225,8 @@ impl Engine {
             Engine::MySql | Engine::MariaDb | Engine::SingleStore => 3306,
             Engine::SqlServer => 1433,
             Engine::ClickHouse => 8123,
+            Engine::Redis => 6379,
+            Engine::MongoDb => 27017,
             Engine::Sqlite | Engine::LibSql | Engine::DuckDb => 0,
         }
     }
@@ -205,6 +240,8 @@ impl Engine {
             Engine::MySql | Engine::MariaDb | Engine::SingleStore => ("root", ""),
             Engine::SqlServer => ("sa", "master"),
             Engine::ClickHouse => ("default", "default"),
+            Engine::Redis => ("", "0"),
+            Engine::MongoDb => ("", "test"),
             Engine::Sqlite | Engine::LibSql | Engine::DuckDb => ("", ""),
         }
     }
@@ -257,6 +294,8 @@ impl Engine {
                 | Engine::LibSql
                 | Engine::SqlServer
                 | Engine::ClickHouse
+                | Engine::Redis
+                | Engine::MongoDb
         )
     }
 }
@@ -355,7 +394,7 @@ pub struct ConnectionConfig {
     /// (servers that only have a self-signed one).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub trust_server_cert: bool,
-    /// ClickHouse: talk HTTPS instead of HTTP.
+    /// ClickHouse: talk HTTPS instead of HTTP. Redis and MongoDB: use TLS.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub https: bool,
 }
@@ -442,8 +481,12 @@ impl ConnectionConfig {
                 .unwrap_or_else(|| engine.label().into())
         } else if engine.is_url_based() {
             libsql_host(&self.host).to_string()
+        } else if is_mongo_uri(&self.host) {
+            engine.label().into()
+        } else if self.user.trim().is_empty() {
+            self.host.trim().to_string()
         } else {
-            format!("{}@{}", self.user, self.host)
+            format!("{}@{}", self.user.trim(), self.host.trim())
         }
     }
 
@@ -475,11 +518,27 @@ impl ConnectionConfig {
                 Err("URL is required.".into())
             }
             _ if engine.is_url_based() => Ok(()),
+            Engine::MongoDb if is_mongo_uri(&self.host) => {
+                if self.ssh.enabled && self.host.trim().starts_with("mongodb+srv:") {
+                    Err("An SSH tunnel cannot be used with a mongodb+srv:// URI: use the host and port instead.".into())
+                } else {
+                    self.ssh.validate()
+                }
+            }
+            Engine::Redis if self.database.trim().parse::<u32>().is_err() => {
+                Err("Database must be a number, such as 0.".into())
+            }
             _ if self.host.trim().is_empty() => Err("Host is required.".into()),
             _ if self.port == 0 => Err("Port is required.".into()),
             _ => self.ssh.validate(),
         }
     }
+}
+
+/// Whether a MongoDB host field holds a whole connection string.
+pub fn is_mongo_uri(host: &str) -> bool {
+    let h = host.trim();
+    h.starts_with("mongodb://") || h.starts_with("mongodb+srv://")
 }
 
 /// "libsql://db-org.turso.io/" -> "db-org.turso.io".

@@ -3,14 +3,17 @@
 A fast, native database client written in Rust, in the spirit of TablePlus.
 It connects to **PostgreSQL**, **MySQL**, **MariaDB**, **SQL Server**,
 **SQLite**, **DuckDB**, **ClickHouse**, **LibSQL (Turso)**, **CockroachDB**,
-**Amazon Redshift**, **Greenplum** and **SingleStore**, and lets you
-browse, filter and edit data, review every change as SQL before it is
-committed, and run queries in a highlighted SQL editor.
+**Amazon Redshift**, **Greenplum**, **SingleStore**, **Redis** and
+**MongoDB**. Browse, filter and edit data, review every change before it is
+committed, run queries in a highlighted editor, and back up on a schedule to
+a folder, S3, SFTP or FTP.
 
 Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
 [sqlx](https://github.com/launchbadge/sqlx) for the server databases,
 [tiberius](https://github.com/prisma/tiberius) for SQL Server and
-[duckdb-rs](https://github.com/duckdb/duckdb-rs) for DuckDB.
+[duckdb-rs](https://github.com/duckdb/duckdb-rs) for DuckDB,
+[redis-rs](https://github.com/redis-rs/redis-rs) for Redis and the official
+[MongoDB Rust driver](https://github.com/mongodb/mongo-rust-driver).
 
 ## Supported databases
 
@@ -27,8 +30,11 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
 | Greenplum | PostgreSQL protocol | pg_dump | no |
 | Amazon Redshift | PostgreSQL protocol | – | no (experimental) |
 | SingleStore | MySQL protocol | mysqldump | no (experimental) |
+| Redis, Valkey | RESP (redis-rs), TLS with rustls | – (no backups) | Redis 7.4 |
+| MongoDB | official driver; host or `mongodb://` / `mongodb+srv://` URI | – (no backups) | MongoDB 7.0 |
 
-Every engine has the built-in *SQL script* backup. Engines on another
+Every SQL engine has the built-in *SQL script* backup; Redis and MongoDB
+have none in TableRustin (use `redis-cli --rdb` or `mongodump`). Engines on another
 engine's protocol use its SQL dialect, with their own catalog queries where
 they differ (CockroachDB hides its system views and `system` database;
 Redshift reads columns from `information_schema`).
@@ -52,6 +58,12 @@ Known limits:
   Grid edits become `ALTER TABLE … UPDATE` mutations (waited for) and
   lightweight `DELETE`s; key columns cannot be changed. Each HTTP request
   stands alone, so `SET` does not carry over between queries.
+- Redis shows at most the first 1000 items of a hash, list, set, sorted set
+  or stream, and streams are read-only. Module types (JSON, time series…)
+  are shown as text. Redis Cluster and Sentinel are not supported.
+- MongoDB's shell understands the common `db.collection.method(…)` calls
+  (see below), not arbitrary JavaScript. SSH tunnels do not work with
+  `mongodb+srv://` URIs.
 
 ## Features
 
@@ -119,6 +131,36 @@ Known limits:
 - *History* keeps the last 500 queries you ran; *Save…* keeps a query under
   a name, listed under *Saved*. Both live in `queries.json` next to the
   connections file.
+
+**Redis**
+- Key browser: search by pattern (a plain word matches anywhere in the key),
+  filter by type, and load more keys as you scroll through large databases.
+  Each key shows its type and whether it expires.
+- Strings open in an editor (with *Format JSON*); hashes, lists, sets,
+  sorted sets and streams open as tables where items can be added, edited
+  and removed. Saving a string keeps its time to live.
+- Create, rename, set or remove the time to live of, and delete keys.
+- Switch between numbered databases from the top bar, with key counts.
+- A console that runs any command, with redis-cli quoting and replies, and
+  history on the Up and Down keys.
+- Binary values are shown with `\xHH` escapes and written back the same way.
+
+**MongoDB**
+- Collections in the sidebar; create, rename and drop them.
+- Documents in a grid (one column per field), with a filter and a sort in
+  shell syntax (`{ age: { $gt: 30 } }`) and paging.
+- A document editor in shell syntax that keeps types: `ObjectId(…)`,
+  `ISODate(…)`, `NumberLong(…)`, `NumberDecimal(…)`, `UUID(…)`,
+  `BinData(…)` and the rest. Insert, save, duplicate and delete documents.
+- Indexes: list, create (with *unique*) and drop.
+- A shell: `find` (with `sort`, `limit`, `skip`, `projection`, `count`),
+  `findOne`, `aggregate`, `countDocuments`, `distinct`, `insertOne/Many`,
+  `updateOne/Many`, `replaceOne`, `deleteOne/Many`, `createIndex`,
+  `dropIndex`, `getIndexes`, `drop`, `stats`, `db.runCommand(…)`,
+  `show dbs` and `show collections`. Results show as a table or as JSON.
+
+Safe mode works for both: *Read-only* refuses writes, *Confirm writes* shows
+the commands before they run.
 
 ## Keyboard shortcuts
 
@@ -242,6 +284,16 @@ TABLERUSTIN_TEST_CLICKHOUSE=127.0.0.1:8123:default::default \
 cargo test
 ```
 
+Redis and MongoDB take `host:port:user:password` (the user may be empty).
+The Redis test uses database 3 and the MongoDB test the `trtest` database,
+and both empty them:
+
+```bash
+TABLERUSTIN_TEST_REDIS=127.0.0.1:6379::secret \
+TABLERUSTIN_TEST_MONGO=127.0.0.1:27017:root:secret \
+cargo test
+```
+
 ## Layout
 
 | Path | What it holds |
@@ -253,6 +305,8 @@ cargo test
 | `src/libsql.rs` | LibSQL / Turso over HTTP (Hrana v2 pipelines and batches) |
 | `src/mssql.rs` | SQL Server over TDS: one connection, values as SQL Server prints them |
 | `src/clickhouse.rs` | ClickHouse over HTTP: TabSeparated results, Values literals for backups |
+| `src/redisdb.rs` | Redis: key scanning, values, item edits as commands, the console |
+| `src/mongo.rs` | MongoDB: documents, indexes, the shell syntax parser and printer |
 | `src/ssh.rs` | SSH tunnels and host key checks |
 | `src/ddl.rs` | SQL for structure changes and table management |
 | `src/export.rs` | CSV / JSON / SQL export, CSV import |
@@ -265,6 +319,7 @@ cargo test
 | `src/backup/jobs.rs` | Backup jobs, schedules, the run log and the scheduler |
 | `src/backup/service.rs` | Installing the background service on Linux, macOS and Windows |
 | `src/app/` | The GUI: welcome screen, workspace, table and query tabs |
+| `src/app/redis_ws.rs`, `src/app/mongo_ws.rs` | The Redis and MongoDB workspaces |
 | `src/app/theme.rs` | Light and dark palettes, fonts, and the shared widgets (segmented control, toolbar buttons, sidebar rows, dialogs) |
 | `src/app/icons.rs` | The line icons, drawn with vector strokes (no icon font or emoji) |
 | `assets/fonts/` | Inter and JetBrains Mono, embedded in the binary |

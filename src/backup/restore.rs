@@ -192,6 +192,7 @@ pub async fn run_builtin(db: &Database, script: &str) -> Result<RestoreReport> {
         bail!("The file has no SQL statements.");
     }
     match db.kind {
+        DbKind::Redis | DbKind::MongoDb => bail!("Restore is not available for this database."),
         DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb | DbKind::MsSql => {
             db.run_transaction(statements).await?;
         }

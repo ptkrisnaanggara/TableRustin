@@ -252,7 +252,11 @@ impl Workspace {
                     self.current_db = current;
                 }
             }
-            Event::Connected { .. } | Event::Tested(_) | Event::Backups(_) => {}
+            Event::Connected { .. }
+            | Event::Tested(_)
+            | Event::Backups(_)
+            | Event::Redis(_)
+            | Event::Mongo(_) => {}
         }
     }
 

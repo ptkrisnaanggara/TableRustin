@@ -14,7 +14,9 @@ pub mod duck;
 pub mod export;
 pub mod history;
 pub mod libsql;
+pub mod mongo;
 pub mod mssql;
+pub mod redisdb;
 pub mod secret;
 pub mod sql;
 pub mod ssh;
@@ -27,4 +29,11 @@ pub fn format_sql(sql: &str) -> String {
         ..Default::default()
     };
     sqlformat::format(sql, &sqlformat::QueryParams::None, &options)
+}
+
+/// Picks the TLS crypto backend once. Several crates bring their own, and
+/// rustls refuses to choose between them on its own.
+#[allow(deprecated)] // ring has no post-quantum key exchange; fine for a client.
+pub fn init_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
