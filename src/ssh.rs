@@ -256,7 +256,8 @@ pub async fn open(
     })
 }
 
-fn expand_home(path: &str) -> PathBuf {
+/// Expands a leading `~/` to the home directory.
+pub fn expand_home(path: &str) -> PathBuf {
     match (path.strip_prefix("~/"), directories::BaseDirs::new()) {
         (Some(rest), Some(dirs)) => dirs.home_dir().join(rest),
         _ => PathBuf::from(path),

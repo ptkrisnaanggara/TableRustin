@@ -11,6 +11,9 @@ use tablerustin::config::DbKind;
 use tablerustin::db::{ColumnInfo, Database, ResultSet};
 use tablerustin::sql::{self, Browse, Cell, Filter, FilterOp, RowEdit, TableRef};
 
+use super::dialogs::{
+    After, ColumnEditor, Dialog, ExportDialog, ExportSource, ImportDialog, IndexEditor,
+};
 use super::grid::{self, ROW_HEIGHT};
 use super::{err_text, theme, Event, Structure, TableLoad, Worker};
 
@@ -70,6 +73,8 @@ pub struct TableTab {
     structure: Option<Structure>,
     structure_loading: bool,
     structure_error: Option<String>,
+    /// A dialog the workspace should open.
+    pub request: Option<Dialog>,
 }
 
 impl TableTab {
@@ -108,6 +113,16 @@ impl TableTab {
             structure: None,
             structure_loading: false,
             structure_error: None,
+            request: None,
+        }
+    }
+
+    /// Reloads columns, data and (if it was shown) the structure, after the
+    /// table was changed elsewhere.
+    pub fn reload_all(&mut self, worker: &Worker, db: &Arc<Database>) {
+        self.load(worker, db, true);
+        if self.structure.is_some() || self.view == View::Structure {
+            self.load_structure(worker, db);
         }
     }
 
@@ -483,7 +498,7 @@ impl TableTab {
         self.toolbar(ui, worker, db);
         match self.view {
             View::Data => self.data_view(ui, worker, db),
-            View::Structure => self.structure_view(ui),
+            View::Structure => self.structure_view(ui, db.kind),
         }
         self.review_window(ui.ctx(), worker, db);
     }
@@ -628,6 +643,31 @@ impl TableTab {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.read_only
+                    && ui
+                        .button("Import…")
+                        .on_hover_text("Import rows from a CSV file")
+                        .clicked()
+                {
+                    self.request = Some(Dialog::Import(ImportDialog {
+                        table: self.table.clone(),
+                        path: String::new(),
+                        empty_is_null: true,
+                    }));
+                }
+                if ui
+                    .button("Export…")
+                    .on_hover_text("Export every row that matches the filter to a file")
+                    .clicked()
+                {
+                    self.request = Some(Dialog::Export(ExportDialog::new(
+                        &self.table.name,
+                        ExportSource::Table {
+                            table: self.table.clone(),
+                            where_clause: self.applied_where.clone(),
+                        },
+                    )));
+                }
                 if ui
                     .button("Copy CSV")
                     .on_hover_text("Copy this page as CSV")
@@ -1248,7 +1288,7 @@ impl TableTab {
         }
     }
 
-    fn structure_view(&mut self, ui: &mut egui::Ui) {
+    fn structure_view(&mut self, ui: &mut egui::Ui, kind: DbKind) {
         if self.structure_loading {
             ui.spinner();
         }
@@ -1256,39 +1296,67 @@ impl TableTab {
             ui.colored_label(theme::error_color(ui), e);
         }
         let Some(s) = &self.structure else { return };
+        let editable = !self.read_only;
+        let table = self.table.clone();
+        let mut request = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label(RichText::new("Columns").strong());
-                let col_rows: Vec<Vec<Cell>> = s
-                    .columns
-                    .iter()
-                    .map(|c| {
-                        vec![
-                            Some(c.name.clone()),
-                            Some(c.data_type.clone()),
-                            Some(if c.nullable { "YES" } else { "NO" }.into()),
-                            // Blank, not NULL: "no default" is not "DEFAULT NULL".
-                            Some(c.default.clone().unwrap_or_default()),
-                            Some(if c.primary_key { "PRIMARY KEY" } else { "" }.into()),
-                        ]
-                    })
-                    .collect();
-                let headers: Vec<String> = ["name", "type", "nullable", "default", "key"]
-                    .map(String::from)
-                    .to_vec();
-                ui.push_id("cols", |ui| {
-                    ui.set_height((col_rows.len() as f32 + 1.5) * ROW_HEIGHT + 8.0);
-                    grid::result_grid(
-                        ui,
-                        egui::Id::unique(("structure-cols", self.id)),
-                        &headers,
-                        &col_rows,
-                        &mut None,
-                    );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Columns").strong());
+                    if editable && ui.small_button("＋ Column").clicked() {
+                        request = Some(Dialog::Column(ColumnEditor::new(table.clone(), None)));
+                    }
                 });
+                egui::Grid::new(("structure-cols", self.id))
+                    .striped(true)
+                    .num_columns(6)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        for h in ["name", "type", "nullable", "default", "key", ""] {
+                            ui.label(RichText::new(h).strong());
+                        }
+                        ui.end_row();
+                        for c in &s.columns {
+                            ui.label(RichText::new(&c.name).monospace());
+                            ui.label(RichText::new(&c.data_type).monospace());
+                            ui.label(if c.nullable { "YES" } else { "NO" });
+                            // Blank, not NULL: "no default" is not "DEFAULT NULL".
+                            ui.label(
+                                RichText::new(c.default.clone().unwrap_or_default()).monospace(),
+                            );
+                            ui.label(if c.primary_key { "PRIMARY KEY" } else { "" });
+                            ui.horizontal(|ui| {
+                                if editable && ui.small_button("Edit").clicked() {
+                                    request = Some(Dialog::Column(ColumnEditor::new(
+                                        table.clone(),
+                                        Some(c),
+                                    )));
+                                }
+                                if editable && ui.small_button("Drop").clicked() {
+                                    request = Some(Dialog::Sql {
+                                        title: format!("Drop column {}?", c.name),
+                                        statements: tablerustin::ddl::change_sql(
+                                            kind,
+                                            &table,
+                                            &tablerustin::ddl::Change::DropColumn(c.name.clone()),
+                                        )
+                                        .unwrap_or_default(),
+                                        danger: true,
+                                        after: After::RefreshTable(table.clone()),
+                                    });
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
                 ui.add_space(12.0);
-                ui.label(RichText::new("Indexes").strong());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Indexes").strong());
+                    if editable && ui.small_button("＋ Index").clicked() {
+                        request = Some(Dialog::Index(IndexEditor::new(table.clone(), &s.columns)));
+                    }
+                });
                 if s.indexes.is_empty() {
                     ui.label(RichText::new("None").weak());
                 }
@@ -1296,6 +1364,23 @@ impl TableTab {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&i.name).monospace());
                         ui.label(RichText::new(&i.definition).monospace().weak());
+                        // Indexes behind a primary key or constraint are dropped with it.
+                        let constraint = i.definition.contains("PRIMARY")
+                            || i.definition.contains("constraint")
+                            || i.name == "PRIMARY";
+                        if editable && !constraint && ui.small_button("Drop").clicked() {
+                            request = Some(Dialog::Sql {
+                                title: format!("Drop index {}?", i.name),
+                                statements: tablerustin::ddl::change_sql(
+                                    kind,
+                                    &table,
+                                    &tablerustin::ddl::Change::DropIndex(i.name.clone()),
+                                )
+                                .unwrap_or_default(),
+                                danger: true,
+                                after: After::RefreshTable(table.clone()),
+                            });
+                        }
                     });
                 }
                 ui.add_space(12.0);
@@ -1312,6 +1397,9 @@ impl TableTab {
                         .desired_width(f32::INFINITY),
                 );
             });
+        if request.is_some() {
+            self.request = request;
+        }
     }
 }
 

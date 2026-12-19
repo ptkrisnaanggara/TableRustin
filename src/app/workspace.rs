@@ -7,13 +7,19 @@ use tablerustin::config::{ConnectionConfig, SafeMode};
 use tablerustin::db::{Database, TableInfo};
 use tablerustin::sql::TableRef;
 
+use tablerustin::complete::Catalog;
+use tablerustin::history::QueryLog;
+
+use super::dialogs::{
+    After, CreateTable, Dialog, DialogState, ExportDialog, ExportSource, ImportDialog, Next,
+};
 use super::query_tab::QueryTab;
 use super::table_tab::{TableTab, View};
 use super::{err_text, theme, Event, Worker};
 
 pub enum Tab {
     Table(Box<TableTab>),
-    Query(QueryTab),
+    Query(Box<QueryTab>),
 }
 
 impl Tab {
@@ -61,6 +67,14 @@ pub struct Workspace {
     closing: Option<Closing>,
     pub disconnected: bool,
     status: Option<String>,
+    dialog: Option<Dialog>,
+    dialog_state: DialogState,
+    catalog: Catalog,
+    databases: Vec<String>,
+    current_db: String,
+    /// Set when the user picks another database: the app reconnects.
+    pub switch_db: Option<String>,
+    log: QueryLog,
 }
 
 impl Workspace {
@@ -80,8 +94,17 @@ impl Workspace {
             closing: None,
             disconnected: false,
             status: None,
+            dialog: None,
+            dialog_state: DialogState::default(),
+            catalog: Catalog::default(),
+            databases: Vec::new(),
+            current_db: String::new(),
+            switch_db: None,
+            log: QueryLog::load(QueryLog::default_path()),
         };
         ws.load_tables(worker);
+        let db = ws.db.clone();
+        worker.spawn(async move { Event::Databases(db.databases().await.map_err(err_text)) });
         ws
     }
 
@@ -93,6 +116,62 @@ impl Workspace {
         self.tables_loading = true;
         let db = self.db.clone();
         worker.spawn(async move { Event::Tables(db.tables().await.map_err(err_text)) });
+        let db = self.db.clone();
+        worker.spawn(async move {
+            let result = async {
+                let mut catalog = Catalog::default();
+                for t in db.tables().await? {
+                    catalog.tables.push((t.schema, t.name));
+                }
+                for (_, table, column) in db.all_columns().await? {
+                    catalog
+                        .columns
+                        .entry(table.to_lowercase())
+                        .or_insert_with(Vec::new)
+                        .push(column);
+                }
+                Ok::<_, anyhow::Error>(catalog)
+            }
+            .await
+            .map_err(err_text);
+            Event::Catalog(result)
+        });
+    }
+
+    fn open_dialog(&mut self, dialog: Dialog) {
+        self.dialog = Some(dialog);
+        self.dialog_state = DialogState::default();
+    }
+
+    /// Runs the follow-up of a dialog whose work succeeded.
+    fn after_dialog(&mut self, after: After, worker: &Worker) {
+        self.load_tables(worker);
+        let db = self.db.clone();
+        match after {
+            After::Nothing => {}
+            After::RefreshTable(table) => {
+                for tab in &mut self.tabs {
+                    if let Tab::Table(t) = tab {
+                        if t.table == table {
+                            t.reload_all(worker, &db);
+                        }
+                    }
+                }
+            }
+            After::CloseTable(table) => {
+                let ids: Vec<u64> = self
+                    .tabs
+                    .iter()
+                    .filter_map(|t| match t {
+                        Tab::Table(tt) if tt.table == table => Some(tt.id),
+                        _ => None,
+                    })
+                    .collect();
+                for id in ids {
+                    self.close_tab(id);
+                }
+            }
+        }
     }
 
     fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
@@ -138,6 +217,32 @@ impl Workspace {
                     self.load_tables(worker);
                 }
             }
+            Event::DialogDone(result) => {
+                self.dialog_state.running = false;
+                match result {
+                    Ok(msg) => {
+                        let after = self
+                            .dialog
+                            .take()
+                            .map(|d| d.after())
+                            .unwrap_or(After::Nothing);
+                        self.status = Some(msg);
+                        self.after_dialog(after, worker);
+                    }
+                    Err(e) => self.dialog_state.error = Some(e),
+                }
+            }
+            Event::Catalog(result) => {
+                if let Ok(c) = result {
+                    self.catalog = c;
+                }
+            }
+            Event::Databases(result) => {
+                if let Ok((list, current)) = result {
+                    self.databases = list;
+                    self.current_db = current;
+                }
+            }
             Event::Connected { .. } | Event::Tested(_) => {}
         }
     }
@@ -174,12 +279,12 @@ impl Workspace {
         let id = self.next_id;
         self.next_id += 1;
         self.queries_opened += 1;
-        self.tabs.push(Tab::Query(QueryTab::new(
+        self.tabs.push(Tab::Query(Box::new(QueryTab::new(
             id,
             self.queries_opened,
             self.db.kind,
             sql,
-        )));
+        ))));
         self.active = Some(id);
     }
 
@@ -229,6 +334,7 @@ impl Workspace {
             .show(ui, |ui| {
                 self.sidebar(ui, worker);
             });
+        let mut request: Option<Dialog> = None;
         egui::CentralPanel::default().show(ui, |ui| {
             self.tab_strip(ui);
             ui.separator();
@@ -243,12 +349,46 @@ impl Workspace {
                     if let Some(s) = t.status.take() {
                         self.status = Some(s);
                     }
+                    if let Some(d) = t.request.take() {
+                        request = Some(d);
+                    }
                 }
-                Some(Tab::Query(q)) => q.ui(ui, worker, &db, safe_mode),
+                Some(Tab::Query(q)) => {
+                    let name = self.cfg.display_name();
+                    q.ui(
+                        ui,
+                        worker,
+                        &db,
+                        safe_mode,
+                        &self.catalog,
+                        &mut self.log,
+                        &name,
+                    );
+                    if let Some(d) = q.request.take() {
+                        request = Some(d);
+                    }
+                }
                 None => self.empty_state(ui),
             }
         });
+        if let Some(d) = request {
+            self.open_dialog(d);
+        }
         self.closing_window(ui.ctx());
+        if let Some(dialog) = &mut self.dialog {
+            let read_only = self.cfg.safe_mode == SafeMode::ReadOnly;
+            match dialog.ui(
+                ui.ctx(),
+                &mut self.dialog_state,
+                worker,
+                &self.db,
+                read_only,
+            ) {
+                Next::Stay => {}
+                Next::Close => self.dialog = None,
+                Next::Open(d) => self.open_dialog(*d),
+            }
+        }
     }
 
     fn shortcuts(&mut self, ui: &mut egui::Ui, worker: &Worker) {
@@ -314,6 +454,30 @@ impl Workspace {
                             RichText::new(format!("🔒 {}", self.cfg.safe_mode.label())).weak(),
                         );
                     }
+                    if self.databases.len() > 1 {
+                        let mut picked = None;
+                        egui::ComboBox::from_id_salt("database-switcher")
+                            .selected_text(format!("🗄 {}", self.current_db))
+                            .show_ui(ui, |ui| {
+                                for d in &self.databases {
+                                    if ui.selectable_label(*d == self.current_db, d).clicked() {
+                                        picked = Some(d.clone());
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Switch database");
+                        if let Some(d) = picked.filter(|d| *d != self.current_db) {
+                            if self.tabs.iter().any(|t| t.pending() > 0) {
+                                self.status = Some(
+                                    "Commit or discard your changes before switching databases."
+                                        .into(),
+                                );
+                            } else {
+                                self.switch_db = Some(d);
+                            }
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Disconnect").clicked() {
                             self.request_disconnect();
@@ -337,7 +501,7 @@ impl Workspace {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new("Ctrl+T new query · Ctrl+Enter run · Ctrl+S commit · Ctrl+R reload · Ctrl+W close tab")
+                        RichText::new("Ctrl+T new query · Ctrl+Enter run · Ctrl+Space complete · Ctrl+S commit · Ctrl+R reload · Ctrl+W close tab")
                             .small()
                             .weak(),
                     );
@@ -359,6 +523,9 @@ impl Workspace {
                     .clicked()
                 {
                     self.load_tables(worker);
+                }
+                if ui.button("＋").on_hover_text("New table").clicked() {
+                    self.open_dialog(Dialog::CreateTable(CreateTable::new(self.db.kind)));
                 }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search)
@@ -395,6 +562,8 @@ impl Workspace {
 
         let mut open: Option<(TableInfo, View)> = None;
         let mut query: Option<String> = None;
+        let mut dialog: Option<Dialog> = None;
+        let kind = self.db.kind;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -435,6 +604,60 @@ impl Workspace {
                             ui.ctx().copy_text(t.name.clone());
                             ui.close();
                         }
+                        ui.separator();
+                        if ui.button("Export…").clicked() {
+                            dialog = Some(Dialog::Export(ExportDialog::new(
+                                &t.name,
+                                ExportSource::Table {
+                                    table: t.table_ref(),
+                                    where_clause: None,
+                                },
+                            )));
+                            ui.close();
+                        }
+                        if !t.is_view {
+                            if ui.button("Import CSV…").clicked() {
+                                dialog = Some(Dialog::Import(ImportDialog {
+                                    table: t.table_ref(),
+                                    path: String::new(),
+                                    empty_is_null: true,
+                                }));
+                                ui.close();
+                            }
+                            if ui.button("Rename…").clicked() {
+                                dialog = Some(Dialog::RenameTable {
+                                    table: t.table_ref(),
+                                    name: t.name.clone(),
+                                });
+                                ui.close();
+                            }
+                            if ui.button("Truncate…").clicked() {
+                                dialog = Some(Dialog::Sql {
+                                    title: format!("Delete every row of {}?", t.name),
+                                    statements: vec![tablerustin::ddl::truncate_sql(
+                                        kind,
+                                        &t.table_ref(),
+                                    )],
+                                    danger: true,
+                                    after: After::RefreshTable(t.table_ref()),
+                                });
+                                ui.close();
+                            }
+                        }
+                        let what = if t.is_view { "view" } else { "table" };
+                        if ui.button(format!("Drop {what}…")).clicked() {
+                            dialog = Some(Dialog::Sql {
+                                title: format!("Drop {what} {}?", t.name),
+                                statements: vec![tablerustin::ddl::drop_sql(
+                                    kind,
+                                    &t.table_ref(),
+                                    t.is_view,
+                                )],
+                                danger: true,
+                                after: After::CloseTable(t.table_ref()),
+                            });
+                            ui.close();
+                        }
                     });
                 };
                 if grouped {
@@ -460,6 +683,9 @@ impl Workspace {
         }
         if let Some(sql) = query {
             self.new_query(sql);
+        }
+        if let Some(d) = dialog {
+            self.open_dialog(d);
         }
     }
 

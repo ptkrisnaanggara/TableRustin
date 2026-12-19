@@ -1,6 +1,7 @@
 //! The GUI: a welcome screen with saved connections, and a workspace per
 //! open connection with a table list, table tabs and SQL query tabs.
 
+mod dialogs;
 mod grid;
 mod query_tab;
 mod table_tab;
@@ -44,6 +45,11 @@ pub enum Event {
         tab: u64,
         result: Result<u64, String>,
     },
+    /// Work started by a workspace dialog finished; Ok carries a message.
+    DialogDone(Result<String, String>),
+    Catalog(Result<tablerustin::complete::Catalog, String>),
+    /// The server's databases and the current one.
+    Databases(Result<(Vec<String>, String), String>),
 }
 
 pub struct TableLoad {
@@ -200,6 +206,16 @@ impl eframe::App for TableRustinApp {
 
         if let Some(ws) = &mut self.workspace {
             ws.ui(ui, &self.worker);
+            if let Some(name) = ws.switch_db.take() {
+                // Reconnect to the chosen database with the same settings.
+                let mut cfg = ws.cfg.clone();
+                cfg.database = name;
+                let db = ws.db.clone();
+                self.worker.detach(async move { db.close().await });
+                self.workspace = None;
+                self.connect(cfg);
+                return;
+            }
             if ws.disconnected {
                 let db = ws.db.clone();
                 self.worker.detach(async move { db.close().await });

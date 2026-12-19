@@ -2,12 +2,32 @@
 
 use std::sync::Arc;
 
+use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Key, RichText, TextFormat};
+use tablerustin::complete::{self, Catalog, ItemKind};
 use tablerustin::config::{DbKind, SafeMode};
 use tablerustin::db::{Database, StatementOutcome};
+use tablerustin::history::QueryLog;
 use tablerustin::sql;
 
+use super::dialogs::{Dialog, ExportDialog, ExportSource};
 use super::{grid, theme, Event, Worker};
+
+/// The open autocomplete list.
+struct Completion {
+    items: Vec<complete::Item>,
+    selected: usize,
+    /// Char range of the word being replaced.
+    start: usize,
+    cursor: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SidePanel {
+    None,
+    History,
+    Saved,
+}
 
 pub struct QueryTab {
     pub id: u64,
@@ -23,6 +43,18 @@ pub struct QueryTab {
     selection: Option<String>,
     selected_cell: Option<(usize, usize)>,
     pub status: Option<String>,
+    /// A dialog the workspace should open.
+    pub request: Option<Dialog>,
+    completion: Option<Completion>,
+    editor_id: Option<egui::Id>,
+    /// Where to put the cursor on the next frame, as a char index.
+    move_cursor: Option<usize>,
+    side: SidePanel,
+    history_filter: String,
+    /// Name being typed in the "Save query" box.
+    save_name: Option<String>,
+    /// Text of the last run, recorded in the history when it finishes.
+    last_run: Option<String>,
 }
 
 impl QueryTab {
@@ -39,7 +71,38 @@ impl QueryTab {
             selection: None,
             selected_cell: None,
             status: None,
+            request: None,
+            completion: None,
+            editor_id: None,
+            move_cursor: None,
+            side: SidePanel::None,
+            history_filter: String::new(),
+            save_name: None,
+            last_run: None,
         }
+    }
+
+    /// Replaces the word being completed with the chosen item.
+    fn accept_completion(&mut self) {
+        let Some(c) = self.completion.take() else {
+            return;
+        };
+        let Some(item) = c.items.get(c.selected) else {
+            return;
+        };
+        let chars: Vec<char> = self.sql.chars().collect();
+        let mut text = item.text.clone();
+        let needs_quotes = item.kind != ItemKind::Keyword
+            && !text
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_');
+        if needs_quotes {
+            text = sql::quote_ident(self.kind, &text);
+        }
+        let before: String = chars[..c.start.min(chars.len())].iter().collect();
+        let after: String = chars[c.cursor.min(chars.len())..].iter().collect();
+        self.sql = format!("{before}{text}{after}");
+        self.move_cursor = Some(c.start + text.chars().count());
     }
 
     /// Whether the last run had a statement that may have changed the schema.
@@ -83,6 +146,7 @@ impl QueryTab {
         if statements.is_empty() {
             return;
         }
+        self.last_run = Some(text.trim().to_string());
         let writes: Vec<&String> = statements.iter().filter(|s| sql::is_write(s)).collect();
         match safe_mode {
             SafeMode::ReadOnly if !writes.is_empty() => {
@@ -110,15 +174,57 @@ impl QueryTab {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         worker: &Worker,
         db: &Arc<Database>,
         safe_mode: SafeMode,
+        catalog: &Catalog,
+        log: &mut QueryLog,
+        connection: &str,
     ) {
         use egui::{KeyboardShortcut as Ks, Modifiers as M};
+        // Record a finished run in the history.
+        if !self.running && !self.outcomes.is_empty() {
+            if let Some(text) = self.last_run.take() {
+                log.record(&text, connection);
+                let _ = log.save();
+            }
+        }
         let run_key = ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::COMMAND, Key::Enter)));
+        let format_key =
+            ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::COMMAND | M::SHIFT, Key::F)));
+        let editor_focused = self
+            .editor_id
+            .is_some_and(|id| ui.memory(|m| m.has_focus(id)));
+        let force_complete =
+            editor_focused && ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::CTRL, Key::Space)));
+        if editor_focused && self.completion.is_some() {
+            let (down, up, accept, close) = ui.input_mut(|i| {
+                (
+                    i.consume_key(M::NONE, Key::ArrowDown),
+                    i.consume_key(M::NONE, Key::ArrowUp),
+                    i.consume_key(M::NONE, Key::Tab) || i.consume_key(M::NONE, Key::Enter),
+                    i.consume_key(M::NONE, Key::Escape),
+                )
+            });
+            if let Some(c) = &mut self.completion {
+                let n = c.items.len();
+                if down {
+                    c.selected = (c.selected + 1) % n;
+                }
+                if up {
+                    c.selected = (c.selected + n - 1) % n;
+                }
+            }
+            if accept {
+                self.accept_completion();
+            } else if close {
+                self.completion = None;
+            }
+        }
 
         ui.horizontal(|ui| {
             let label = if self
@@ -143,6 +249,31 @@ impl QueryTab {
                 ui.spinner();
                 ui.label("Running…");
             }
+            if ui.button("Format").on_hover_text("Ctrl+Shift+F").clicked() || format_key {
+                self.sql = tablerustin::format_sql(&self.sql);
+                self.completion = None;
+            }
+            if ui
+                .button("Save…")
+                .on_hover_text("Save this query by name")
+                .clicked()
+            {
+                self.save_name = Some(if self.title.starts_with("Query ") {
+                    String::new()
+                } else {
+                    self.title.clone()
+                });
+            }
+            ui.selectable_value(&mut self.side, SidePanel::History, "History");
+            ui.selectable_value(&mut self.side, SidePanel::Saved, "Saved");
+            if self.side != SidePanel::None
+                && ui
+                    .small_button("✕")
+                    .on_hover_text("Hide the side panel")
+                    .clicked()
+            {
+                self.side = SidePanel::None;
+            }
             if safe_mode != SafeMode::Off {
                 ui.label(RichText::new(format!("🔒 Safe mode: {}", safe_mode.label())).weak());
             }
@@ -153,7 +284,12 @@ impl QueryTab {
             });
         });
 
+        if let Some(sql) = self.side_panel(ui, log) {
+            self.sql = sql;
+            self.completion = None;
+        }
         let kind = self.kind;
+        let mut editor_output = None;
         egui::Panel::top(("editor", self.id))
             .resizable(true)
             .default_size(ui.available_height() * 0.4)
@@ -181,8 +317,97 @@ impl QueryTab {
                             self.sql.chars().skip(range.start.0).take(range.end.0 - range.start.0).collect()
                         });
                     }
+                    editor_output = Some(output);
                 });
             });
+        if let Some(output) = editor_output {
+            let id = output.response.response.id;
+            self.editor_id = Some(id);
+            if let Some(pos) = self.move_cursor.take() {
+                let mut state = output.state.clone();
+                state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::one(CCursor::new(pos))));
+                state.store(ui.ctx(), id);
+                ui.ctx().memory_mut(|m| m.request_focus(id));
+            } else {
+                let cursor = output
+                    .cursor_range
+                    .filter(|r| r.is_empty())
+                    .map(|r| r.primary.index.0);
+                let changed = output.response.response.changed();
+                match cursor {
+                    Some(cur) if changed || force_complete => {
+                        let items = complete::suggest(catalog, &self.sql, cur, force_complete);
+                        let (start, _, _) = complete::word_at(&self.sql, cur);
+                        self.completion = (!items.is_empty()).then_some(Completion {
+                            items,
+                            selected: 0,
+                            start,
+                            cursor: cur,
+                        });
+                    }
+                    Some(cur) if self.completion.as_ref().is_some_and(|c| c.cursor != cur) => {
+                        self.completion = None;
+                    }
+                    None => self.completion = None,
+                    _ => {}
+                }
+            }
+            if output.response.response.lost_focus() {
+                self.completion = None;
+            }
+            if let Some(c) = &self.completion {
+                let rect = output.galley.pos_from_cursor(CCursor::new(c.cursor));
+                let at = output.galley_pos + rect.left_bottom().to_vec2();
+                let mut clicked = None;
+                egui::Area::new(egui::Id::unique(("completion", self.id)))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(at + egui::vec2(0.0, 2.0))
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(220.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    for (i, item) in c.items.iter().enumerate() {
+                                        let tag = match item.kind {
+                                            ItemKind::Column => "col",
+                                            ItemKind::Table => "table",
+                                            ItemKind::Schema => "schema",
+                                            ItemKind::Keyword => "kw",
+                                        };
+                                        let resp = ui.horizontal(|ui| {
+                                            let r = ui.selectable_label(
+                                                i == c.selected,
+                                                RichText::new(&item.text).monospace(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{tag} {}", item.detail))
+                                                    .small()
+                                                    .weak(),
+                                            );
+                                            r
+                                        });
+                                        if i == c.selected {
+                                            resp.inner.scroll_to_me(None);
+                                        }
+                                        if resp.inner.clicked() {
+                                            clicked = Some(i);
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                if let Some(i) = clicked {
+                    if let Some(c) = &mut self.completion {
+                        c.selected = i;
+                    }
+                    self.accept_completion();
+                }
+            }
+        }
+        self.save_window(ui.ctx(), log);
 
         egui::CentralPanel::default().show(ui, |ui| self.results(ui));
         self.confirm_window(ui.ctx(), worker, db);
@@ -232,6 +457,15 @@ impl QueryTab {
                     );
                     if ui.small_button("Copy CSV").clicked() {
                         ui.ctx().copy_text(sql::to_csv(&rs.columns, &rs.rows));
+                    }
+                    if ui.small_button("Export…").clicked() {
+                        self.request = Some(Dialog::Export(ExportDialog::new(
+                            "result",
+                            ExportSource::Rows {
+                                columns: rs.columns.clone(),
+                                rows: rs.rows.clone(),
+                            },
+                        )));
                     }
                 });
                 grid::result_grid(
@@ -290,6 +524,153 @@ impl QueryTab {
     }
 }
 
+impl QueryTab {
+    /// The history or saved-queries panel. Returns SQL to put in the editor.
+    fn side_panel(&mut self, ui: &mut egui::Ui, log: &mut QueryLog) -> Option<String> {
+        if self.side == SidePanel::None {
+            return None;
+        }
+        let mut chosen = None;
+        egui::Panel::right(("query-side", self.id))
+            .resizable(true)
+            .default_size(300.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.history_filter)
+                            .hint_text("Search")
+                            .desired_width(180.0),
+                    );
+                    if self.side == SidePanel::History && ui.small_button("Clear").clicked() {
+                        log.clear_history();
+                        let _ = log.save();
+                    }
+                });
+                ui.label(
+                    RichText::new("Click an entry to put it in the editor.")
+                        .small()
+                        .weak(),
+                );
+                let needle = self.history_filter.to_lowercase();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.side == SidePanel::History {
+                            if log.history().is_empty() {
+                                ui.label(RichText::new("No queries run yet.").weak());
+                            }
+                            for e in log
+                                .history()
+                                .iter()
+                                .filter(|e| e.sql.to_lowercase().contains(&needle))
+                            {
+                                ui.label(
+                                    RichText::new(format!("{} · {}", e.at, e.connection))
+                                        .small()
+                                        .weak(),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Label::new(RichText::new(short(&e.sql)).monospace())
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(&e.sql)
+                                    .clicked()
+                                {
+                                    chosen = Some(e.sql.clone());
+                                }
+                                ui.separator();
+                            }
+                        } else {
+                            if log.saved().is_empty() {
+                                ui.label(
+                                    RichText::new("No saved queries. Use Save… to keep one.")
+                                        .weak(),
+                                );
+                            }
+                            let mut delete = None;
+                            for q in log.saved().iter().filter(|q| {
+                                q.name.to_lowercase().contains(&needle)
+                                    || q.sql.to_lowercase().contains(&needle)
+                            }) {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .link(RichText::new(&q.name).strong())
+                                        .on_hover_text(&q.sql)
+                                        .clicked()
+                                    {
+                                        chosen = Some(q.sql.clone());
+                                        self.title = q.name.clone();
+                                    }
+                                    if ui.small_button("🗑").on_hover_text("Delete").clicked() {
+                                        delete = Some(q.name.clone());
+                                    }
+                                });
+                                ui.label(RichText::new(short(&q.sql)).monospace().small().weak());
+                                ui.separator();
+                            }
+                            if let Some(name) = delete {
+                                log.delete_saved(&name);
+                                let _ = log.save();
+                            }
+                        }
+                    });
+            });
+        chosen
+    }
+
+    fn save_window(&mut self, ctx: &egui::Context, log: &mut QueryLog) {
+        let Some(name) = &mut self.save_name else {
+            return;
+        };
+        let mut save = false;
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique(("save-query", self.id))).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Save query");
+            let r = ui.add(
+                egui::TextEdit::singleline(name)
+                    .hint_text("Name")
+                    .desired_width(320.0),
+            );
+            r.request_focus();
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                save = true;
+            }
+            if log.saved().iter().any(|q| q.name == name.trim()) {
+                ui.label(
+                    RichText::new("A saved query with this name will be replaced.")
+                        .small()
+                        .weak(),
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!name.trim().is_empty(), egui::Button::new("Save"))
+                    .clicked()
+                {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if save && !name.trim().is_empty() {
+            let name = name.trim().to_string();
+            log.save_query(&name, &self.sql);
+            self.status = Some(match log.save() {
+                Ok(()) => format!("Saved as \"{name}\"."),
+                Err(e) => format!("Could not save: {e}"),
+            });
+            self.title = name;
+            self.save_name = None;
+        } else if close || modal.should_close() {
+            self.save_name = None;
+        }
+    }
+}
+
 fn short(sql: &str) -> String {
     let one_line = sql::strip_comments(sql)
         .split_whitespace()
@@ -301,94 +682,6 @@ fn short(sql: &str) -> String {
     }
     s
 }
-
-const KEYWORDS: &[&str] = &[
-    "ADD",
-    "ALL",
-    "ALTER",
-    "AND",
-    "ANY",
-    "AS",
-    "ASC",
-    "BEGIN",
-    "BETWEEN",
-    "BY",
-    "CASCADE",
-    "CASE",
-    "CAST",
-    "CHECK",
-    "COLUMN",
-    "COMMIT",
-    "CONSTRAINT",
-    "CREATE",
-    "CROSS",
-    "DATABASE",
-    "DEFAULT",
-    "DELETE",
-    "DESC",
-    "DISTINCT",
-    "DROP",
-    "ELSE",
-    "END",
-    "EXCEPT",
-    "EXISTS",
-    "EXPLAIN",
-    "FALSE",
-    "FOREIGN",
-    "FROM",
-    "FULL",
-    "FUNCTION",
-    "GRANT",
-    "GROUP",
-    "HAVING",
-    "IF",
-    "ILIKE",
-    "IN",
-    "INDEX",
-    "INNER",
-    "INSERT",
-    "INTERSECT",
-    "INTO",
-    "IS",
-    "JOIN",
-    "KEY",
-    "LEFT",
-    "LIKE",
-    "LIMIT",
-    "NOT",
-    "NULL",
-    "OFFSET",
-    "ON",
-    "OR",
-    "ORDER",
-    "OUTER",
-    "OVER",
-    "PARTITION",
-    "PRIMARY",
-    "REFERENCES",
-    "RETURNING",
-    "RIGHT",
-    "ROLLBACK",
-    "SCHEMA",
-    "SELECT",
-    "SET",
-    "SHOW",
-    "TABLE",
-    "THEN",
-    "TO",
-    "TRANSACTION",
-    "TRUE",
-    "TRUNCATE",
-    "UNION",
-    "UNIQUE",
-    "UPDATE",
-    "USING",
-    "VALUES",
-    "VIEW",
-    "WHEN",
-    "WHERE",
-    "WITH",
-];
 
 /// Colours keywords, strings, numbers and comments.
 fn highlight(dark: bool, text_color: Color32, kind: DbKind, text: &str) -> LayoutJob {
@@ -454,7 +747,7 @@ fn highlight(dark: bool, text_color: Color32, kind: DbKind, text: &str) -> Layou
         } else if is_word(c) {
             let len = rest.find(|ch: char| !is_word(ch)).unwrap_or(rest.len());
             let word = &rest[..len];
-            let is_kw = KEYWORDS
+            let is_kw = tablerustin::complete::KEYWORDS
                 .binary_search(&word.to_ascii_uppercase().as_str())
                 .is_ok();
             (len, if is_kw { &keyword } else { &plain })
@@ -477,9 +770,10 @@ mod tests {
 
     #[test]
     fn keywords_are_sorted_for_binary_search() {
-        let mut sorted = KEYWORDS.to_vec();
+        let kw = tablerustin::complete::KEYWORDS;
+        let mut sorted = kw.to_vec();
         sorted.sort();
-        assert_eq!(sorted, KEYWORDS);
+        assert_eq!(sorted, kw);
     }
 
     #[test]
