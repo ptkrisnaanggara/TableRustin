@@ -15,6 +15,19 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
 [redis-rs](https://github.com/redis-rs/redis-rs) for Redis and the official
 [MongoDB Rust driver](https://github.com/mongodb/mongo-rust-driver).
 
+## Download
+
+Get the latest build for macOS, Windows or Linux from the
+[Releases page](https://github.com/ptkrisnaanggara/TableRustin/releases/latest):
+
+- **macOS** (Apple silicon and Intel): `…-macos-universal.dmg`. The app is
+  not notarized yet: the first time, right-click it and choose *Open*.
+- **Windows** (64-bit): `…-windows-x86_64.zip`, then run `TableRustin.exe`.
+- **Linux** (x86_64 or arm64): `…-linux-<arch>.tar.gz`, then run
+  `./tablerustin` or `./install.sh` for a menu entry.
+
+To build it yourself, see [Build and run](#build-and-run).
+
 ## Supported databases
 
 | Database | How it connects | Native backup | Tested here |
@@ -221,6 +234,21 @@ cargo run --release
 
 On Linux the window needs the usual desktop libraries (X11 or Wayland,
 `libxkbcommon-x11`) and a Vulkan or OpenGL driver; any normal desktop has them.
+
+## Releases
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`) for
+Linux (x86_64, arm64), macOS (one universal app) and Windows (x86_64). To
+make one, merge into `main`, set the version in `Cargo.toml`, then tag
+`main` with the same version:
+
+```bash
+git checkout main && git pull
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The workflow refuses a tag that is not on `main` or that does not match
+`Cargo.toml`.
 
 ## Where settings are stored
 

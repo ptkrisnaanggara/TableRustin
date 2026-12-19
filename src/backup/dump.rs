@@ -1158,8 +1158,14 @@ pub fn pg_command(tool: &Path, db: &Database, cfg: &ConnectionConfig) -> tokio::
         cmd.env("PGPASSWORD", &cfg.password);
     }
     cmd.kill_on_drop(true);
+    // No console window flashing up on Windows.
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn mysql_command(tool: &Path, db: &Database, cfg: &ConnectionConfig) -> std::process::Command {
     let (host, port) = db.endpoint();
@@ -1171,6 +1177,11 @@ pub fn mysql_command(tool: &Path, db: &Database, cfg: &ConnectionConfig) -> std:
     if !cfg.password.is_empty() {
         // Read by the client; keeps the password off the command line.
         cmd.env("MYSQL_PWD", &cfg.password);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
 }

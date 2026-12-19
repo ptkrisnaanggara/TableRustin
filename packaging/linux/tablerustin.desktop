@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=TableRustin
+GenericName=Database Client
+Comment=Browse, edit and back up SQL and NoSQL databases
+Exec=tablerustin %f
+Icon=tablerustin
+Terminal=false
+Categories=Development;Database;
+Keywords=database;sql;postgresql;mysql;sqlite;redis;mongodb;
+MimeType=application/vnd.sqlite3;application/x-sqlite3;
+StartupWMClass=tablerustin

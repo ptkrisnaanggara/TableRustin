@@ -30,14 +30,25 @@ fn config_override() -> Option<String> {
     std::env::var("TABLERUSTIN_CONFIG_DIR").ok()
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn home() -> PathBuf {
     directories::BaseDirs::new()
         .map(|d| d.home_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// No console window flashing up on Windows.
+fn quiet(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 fn run(cmd: &mut Command) -> Result<String> {
-    let out = cmd
+    let out = quiet(cmd)
         .output()
         .with_context(|| format!("could not run {:?}", cmd.get_program()))?;
     if !out.status.success() {
@@ -295,8 +306,7 @@ mod platform {
     const VALUE: &str = "TableRustinBackups";
 
     pub fn installed() -> (bool, String) {
-        let ok = Command::new("reg")
-            .args(["query", KEY, "/v", VALUE])
+        let ok = quiet(Command::new("reg").args(["query", KEY, "/v", VALUE]))
             .output()
             .is_ok_and(|o| o.status.success());
         (ok, "starts when you sign in to Windows".into())
@@ -318,9 +328,13 @@ mod platform {
         let script = format!(
             "Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{SERVICE_ARG}*' }} | Invoke-CimMethod -MethodName Terminate"
         );
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .status();
+        let _ = quiet(Command::new("powershell").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ]))
+        .status();
         Ok("The backup service no longer starts at sign-in.".into())
     }
 }
