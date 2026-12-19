@@ -1,0 +1,800 @@
+//! Database access for PostgreSQL, MySQL/MariaDB and SQLite.
+//!
+//! Statements run through `sqlx::raw_sql`, which uses the text protocol on
+//! PostgreSQL and MySQL. Every value then arrives as the server's own text
+//! form, which is what the grid shows and what an edit writes back.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use either::Either;
+use futures_util::TryStreamExt;
+use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
+use sqlx::{Column, Row, TypeInfo, ValueRef};
+
+use crate::config::{ConnectionConfig, DbKind};
+use crate::sql::{quote_literal, Cell, TableRef};
+
+/// The rows and columns a statement returned, or how many rows it changed.
+#[derive(Clone, Debug, Default)]
+pub struct ResultSet {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Cell>>,
+    pub rows_affected: u64,
+    /// True when the statement produced rows (even zero of them, if known).
+    pub returned_rows: bool,
+    pub elapsed: Duration,
+}
+
+impl ResultSet {
+    fn cell(&self, row: usize, col: usize) -> Option<&str> {
+        self.rows.get(row)?.get(col)?.as_deref()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableInfo {
+    pub schema: Option<String>,
+    pub name: String,
+    pub is_view: bool,
+}
+
+impl TableInfo {
+    pub fn table_ref(&self) -> TableRef {
+        TableRef {
+            schema: self.schema.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub default: Option<String>,
+    pub primary_key: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexInfo {
+    pub name: String,
+    pub definition: String,
+}
+
+/// The outcome of one statement from a script.
+#[derive(Clone, Debug)]
+pub struct StatementOutcome {
+    pub sql: String,
+    pub result: std::result::Result<ResultSet, String>,
+}
+
+enum Pool {
+    Postgres(PgPool),
+    MySql(MySqlPool),
+    Sqlite(SqlitePool),
+}
+
+/// An open connection pool to one database.
+pub struct Database {
+    pub kind: DbKind,
+    pool: Pool,
+}
+
+/// Fetches every result of one raw statement through `$exec`, decoding
+/// each value with `$decode`.
+macro_rules! fetch_raw {
+    ($exec:expr, $sql:expr, $decode:path) => {
+        async {
+            let started = Instant::now();
+            let mut out = ResultSet::default();
+            let mut stream = sqlx::raw_sql($sql).fetch_many($exec);
+            while let Some(item) = stream.try_next().await? {
+                match item {
+                    Either::Left(done) => out.rows_affected += done.rows_affected(),
+                    Either::Right(row) => {
+                        if !out.returned_rows {
+                            out.returned_rows = true;
+                            out.columns =
+                                row.columns().iter().map(|c| c.name().to_string()).collect();
+                        }
+                        out.rows
+                            .push((0..row.len()).map(|i| $decode(&row, i)).collect());
+                    }
+                }
+            }
+            out.elapsed = started.elapsed();
+            Ok::<ResultSet, anyhow::Error>(out)
+        }
+        .await
+    };
+}
+
+/// Runs statements one by one on a single connection, stopping at the
+/// first error.
+macro_rules! run_script_on {
+    ($pool:expr, $stmts:expr, $decode:path) => {{
+        let mut out: Vec<StatementOutcome> = Vec::new();
+        match $pool.acquire().await {
+            Err(e) => out.push(StatementOutcome {
+                sql: String::new(),
+                result: Err(e.to_string()),
+            }),
+            Ok(mut conn) => {
+                for sql in $stmts {
+                    let result =
+                        fetch_raw!(&mut *conn, sql.as_str(), $decode).map_err(|e| e.to_string());
+                    let failed = result.is_err();
+                    out.push(StatementOutcome { sql, result });
+                    if failed {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }};
+}
+
+/// Runs statements inside one transaction on one connection; rolls back
+/// on any error. Uses explicit BEGIN/COMMIT so the same text-protocol path
+/// as everything else runs the statements.
+macro_rules! transaction_on {
+    ($pool:expr, $stmts:expr, $decode:path) => {{
+        let mut conn = $pool.acquire().await?;
+        fetch_raw!(&mut *conn, "BEGIN", $decode)?;
+        let mut affected = 0;
+        for sql in $stmts {
+            let result = fetch_raw!(&mut *conn, sql.as_str(), $decode);
+            match result {
+                Ok(r) => affected += r.rows_affected,
+                Err(e) => {
+                    if fetch_raw!(&mut *conn, "ROLLBACK", $decode).is_err() {
+                        // Never hand a connection with an open transaction
+                        // back to the pool.
+                        drop(conn.detach());
+                    }
+                    bail!(
+                        "{}\n\nWhile running: {sql}\n\nNothing was changed.",
+                        error_text(&e)
+                    );
+                }
+            }
+        }
+        fetch_raw!(&mut *conn, "COMMIT", $decode)?;
+        Ok(affected)
+    }};
+}
+
+/// An error and its causes on one line, skipping causes whose text the
+/// message already contains (sqlx repeats the database error as a cause).
+pub fn error_text(e: &anyhow::Error) -> String {
+    let mut out = e.to_string();
+    for cause in e.chain().skip(1) {
+        let c = cause.to_string();
+        if !out.contains(&c) {
+            out.push_str(": ");
+            out.push_str(&c);
+        }
+    }
+    out
+}
+
+fn text_or_hex(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            let mut s = String::with_capacity(2 + bytes.len() * 2);
+            s.push_str("0x");
+            for b in bytes {
+                s.push_str(&format!("{b:02X}"));
+            }
+            s
+        }
+    }
+}
+
+fn decode_pg(row: &PgRow, i: usize) -> Cell {
+    let raw = row.try_get_raw(i).ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    // Text protocol: the bytes are the server's text form for every type.
+    // Asking for String keeps it as is; Vec<u8> would decode bytea's hex.
+    row.try_get_unchecked::<String, _>(i)
+        .or_else(|_| {
+            row.try_get_unchecked::<Vec<u8>, _>(i)
+                .map(|b| text_or_hex(&b))
+        })
+        .ok()
+        .or(Some(String::from("<unreadable>")))
+}
+
+fn decode_mysql(row: &MySqlRow, i: usize) -> Cell {
+    let raw = row.try_get_raw(i).ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    row.try_get_unchecked::<Vec<u8>, _>(i)
+        .map(|b| text_or_hex(&b))
+        .ok()
+        .or(Some(String::from("<unreadable>")))
+}
+
+fn decode_sqlite(row: &SqliteRow, i: usize) -> Cell {
+    let raw = row.try_get_raw(i).ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    // SQLite values carry their storage class at run time.
+    let class = raw.type_info().name().to_ascii_uppercase();
+    let value = match class.as_str() {
+        "INTEGER" => row.try_get_unchecked::<i64, _>(i).map(|v| v.to_string()),
+        "REAL" => row.try_get_unchecked::<f64, _>(i).map(|v| v.to_string()),
+        "BLOB" => row
+            .try_get_unchecked::<Vec<u8>, _>(i)
+            .map(|b| text_or_hex(&b)),
+        _ => row.try_get_unchecked::<String, _>(i),
+    };
+    value.ok().or(Some(String::from("<unreadable>")))
+}
+
+impl Database {
+    pub async fn connect(cfg: &ConnectionConfig) -> Result<Arc<Self>> {
+        cfg.validate().map_err(|e| anyhow!(e))?;
+        let timeout = Duration::from_secs(10);
+        let pool = match cfg.kind {
+            DbKind::Postgres => {
+                let mut opts = PgConnectOptions::new()
+                    .host(&cfg.host)
+                    .port(cfg.port)
+                    .username(&cfg.user)
+                    .application_name("TableRustin");
+                if !cfg.password.is_empty() {
+                    opts = opts.password(&cfg.password);
+                }
+                if !cfg.database.is_empty() {
+                    opts = opts.database(&cfg.database);
+                }
+                Pool::Postgres(
+                    PgPoolOptions::new()
+                        .max_connections(4)
+                        .acquire_timeout(timeout)
+                        .connect_with(opts)
+                        .await?,
+                )
+            }
+            DbKind::MySql => {
+                let mut opts = MySqlConnectOptions::new()
+                    .host(&cfg.host)
+                    .port(cfg.port)
+                    .username(&cfg.user);
+                if !cfg.password.is_empty() {
+                    opts = opts.password(&cfg.password);
+                }
+                if !cfg.database.is_empty() {
+                    opts = opts.database(&cfg.database);
+                }
+                Pool::MySql(
+                    MySqlPoolOptions::new()
+                        .max_connections(4)
+                        .acquire_timeout(timeout)
+                        .connect_with(opts)
+                        .await?,
+                )
+            }
+            DbKind::Sqlite => {
+                let opts = if cfg.database.trim() == ":memory:" {
+                    SqliteConnectOptions::new().in_memory(true)
+                } else {
+                    SqliteConnectOptions::new()
+                        .filename(cfg.database.trim())
+                        .create_if_missing(true)
+                };
+                // One connection: an in-memory database lives in its connection,
+                // and SQLite allows a single writer anyway.
+                Pool::Sqlite(
+                    SqlitePoolOptions::new()
+                        .max_connections(1)
+                        .acquire_timeout(timeout)
+                        .connect_with(opts)
+                        .await?,
+                )
+            }
+        };
+        Ok(Arc::new(Self {
+            kind: cfg.kind,
+            pool,
+        }))
+    }
+
+    /// Runs one statement (or a script the driver accepts as one).
+    pub async fn run(&self, sql: &str) -> Result<ResultSet> {
+        match &self.pool {
+            Pool::Postgres(p) => fetch_raw!(p, sql, decode_pg),
+            Pool::MySql(p) => fetch_raw!(p, sql, decode_mysql),
+            Pool::Sqlite(p) => fetch_raw!(p, sql, decode_sqlite),
+        }
+    }
+
+    /// Runs statements in order on one connection and reports each.
+    pub async fn run_script(&self, statements: Vec<String>) -> Vec<StatementOutcome> {
+        match &self.pool {
+            Pool::Postgres(p) => run_script_on!(p, statements, decode_pg),
+            Pool::MySql(p) => run_script_on!(p, statements, decode_mysql),
+            Pool::Sqlite(p) => run_script_on!(p, statements, decode_sqlite),
+        }
+    }
+
+    /// Runs statements atomically and returns the rows affected in total.
+    pub async fn run_transaction(&self, statements: Vec<String>) -> Result<u64> {
+        match &self.pool {
+            Pool::Postgres(p) => transaction_on!(p, statements, decode_pg),
+            Pool::MySql(p) => transaction_on!(p, statements, decode_mysql),
+            Pool::Sqlite(p) => transaction_on!(p, statements, decode_sqlite),
+        }
+    }
+
+    pub async fn server_version(&self) -> Result<String> {
+        let sql = match self.kind {
+            DbKind::Postgres => "SHOW server_version",
+            DbKind::MySql => "SELECT VERSION()",
+            DbKind::Sqlite => "SELECT sqlite_version()",
+        };
+        let rs = self.run(sql).await?;
+        let v = rs.cell(0, 0).unwrap_or("?").to_string();
+        Ok(match self.kind {
+            DbKind::Sqlite => format!("SQLite {v}"),
+            DbKind::Postgres => format!("PostgreSQL {v}"),
+            DbKind::MySql => v,
+        })
+    }
+
+    pub async fn tables(&self) -> Result<Vec<TableInfo>> {
+        let sql = match self.kind {
+            DbKind::Postgres => {
+                "SELECT table_schema, table_name, table_type FROM information_schema.tables \
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+                 AND table_schema NOT LIKE 'pg_toast%' AND table_schema NOT LIKE 'pg_temp%' \
+                 ORDER BY table_schema = 'public' DESC, table_schema, table_name"
+            }
+            DbKind::MySql => {
+                "SELECT NULL, table_name, table_type FROM information_schema.tables \
+                 WHERE table_schema = DATABASE() ORDER BY table_name"
+            }
+            DbKind::Sqlite => {
+                "SELECT NULL, name, type FROM sqlite_master \
+                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            }
+        };
+        let rs = self.run(sql).await?;
+        Ok(rs
+            .rows
+            .iter()
+            .map(|r| TableInfo {
+                schema: r[0].clone(),
+                name: r[1].clone().unwrap_or_default(),
+                is_view: r[2]
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_uppercase().contains("VIEW")),
+            })
+            .collect())
+    }
+
+    pub async fn columns(&self, table: &TableRef) -> Result<Vec<ColumnInfo>> {
+        let k = self.kind;
+        let name = quote_literal(k, Some(&table.name));
+        let sql = match k {
+            DbKind::Postgres => {
+                let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("public")));
+                format!(
+                    "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
+                     pg_get_expr(d.adbin, d.adrelid), \
+                     COALESCE(a.attnum = ANY(i.indkey), false) \
+                     FROM pg_attribute a \
+                     JOIN pg_class c ON c.oid = a.attrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                     LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary \
+                     WHERE n.nspname = {schema} AND c.relname = {name} \
+                     AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+                )
+            }
+            DbKind::MySql => format!(
+                "SELECT column_name, column_type, is_nullable = 'YES', column_default, column_key = 'PRI' \
+                 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = {name} \
+                 ORDER BY ordinal_position"
+            ),
+            DbKind::Sqlite => format!(
+                "SELECT name, type, \"notnull\" = 0, dflt_value, pk > 0 FROM pragma_table_info({name}) ORDER BY cid"
+            ),
+        };
+        let rs = self.run(&sql).await?;
+        let truthy = |c: &Cell| matches!(c.as_deref(), Some("t" | "1" | "true"));
+        Ok(rs
+            .rows
+            .iter()
+            .map(|r| ColumnInfo {
+                name: r[0].clone().unwrap_or_default(),
+                data_type: r[1].clone().unwrap_or_default(),
+                nullable: truthy(&r[2]),
+                default: r[3].clone(),
+                primary_key: truthy(&r[4]),
+            })
+            .collect())
+    }
+
+    pub async fn indexes(&self, table: &TableRef) -> Result<Vec<IndexInfo>> {
+        let k = self.kind;
+        let name = quote_literal(k, Some(&table.name));
+        let sql = match k {
+            DbKind::Postgres => {
+                let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("public")));
+                format!(
+                    "SELECT indexname, indexdef FROM pg_indexes \
+                     WHERE schemaname = {schema} AND tablename = {name} ORDER BY indexname"
+                )
+            }
+            DbKind::MySql => format!(
+                "SELECT index_name, CONCAT(IF(MIN(non_unique) = 0, 'UNIQUE ', ''), index_type, ' (', \
+                 GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', '), ')') \
+                 FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = {name} \
+                 GROUP BY index_name, index_type ORDER BY index_name"
+            ),
+            DbKind::Sqlite => format!(
+                "SELECT il.name, COALESCE(m.sql, CASE il.origin WHEN 'pk' THEN 'PRIMARY KEY' \
+                 WHEN 'u' THEN 'UNIQUE constraint' ELSE 'automatic' END) \
+                 FROM pragma_index_list({name}) il \
+                 LEFT JOIN sqlite_master m ON m.type = 'index' AND m.name = il.name ORDER BY il.name"
+            ),
+        };
+        let rs = self.run(&sql).await?;
+        Ok(rs
+            .rows
+            .iter()
+            .map(|r| IndexInfo {
+                name: r[0].clone().unwrap_or_default(),
+                definition: r[1].clone().unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// The statement that creates the table, where the server can say.
+    pub async fn ddl(&self, table: &TableRef, columns: &[ColumnInfo]) -> Result<String> {
+        let k = self.kind;
+        match k {
+            DbKind::Sqlite => {
+                let sql = format!(
+                    "SELECT sql FROM sqlite_master WHERE name = {}",
+                    quote_literal(k, Some(&table.name))
+                );
+                let rs = self.run(&sql).await?;
+                Ok(rs.cell(0, 0).map(|s| format!("{s};")).unwrap_or_default())
+            }
+            DbKind::MySql => {
+                let rs = self
+                    .run(&format!("SHOW CREATE TABLE {}", table.qualified(k)))
+                    .await?;
+                Ok(rs.cell(0, 1).map(|s| format!("{s};")).unwrap_or_default())
+            }
+            DbKind::Postgres => {
+                // PostgreSQL has no SHOW CREATE TABLE; rebuild the column list.
+                let mut lines: Vec<String> = columns
+                    .iter()
+                    .map(|c| {
+                        let mut l =
+                            format!("  {} {}", crate::sql::quote_ident(k, &c.name), c.data_type);
+                        if let Some(d) = &c.default {
+                            l.push_str(&format!(" DEFAULT {d}"));
+                        }
+                        if !c.nullable {
+                            l.push_str(" NOT NULL");
+                        }
+                        l
+                    })
+                    .collect();
+                let pk: Vec<String> = columns
+                    .iter()
+                    .filter(|c| c.primary_key)
+                    .map(|c| crate::sql::quote_ident(k, &c.name))
+                    .collect();
+                if !pk.is_empty() {
+                    lines.push(format!("  PRIMARY KEY ({})", pk.join(", ")));
+                }
+                Ok(format!(
+                    "CREATE TABLE {} (\n{}\n);",
+                    table.qualified(k),
+                    lines.join(",\n")
+                ))
+            }
+        }
+    }
+
+    pub async fn close(&self) {
+        match &self.pool {
+            Pool::Postgres(p) => p.close().await,
+            Pool::MySql(p) => p.close().await,
+            Pool::Sqlite(p) => p.close().await,
+        }
+    }
+}
+
+/// Opens a connection once and closes it: used by the "Test" button.
+pub async fn test_connection(cfg: &ConnectionConfig) -> Result<String> {
+    let db = Database::connect(cfg).await?;
+    let v = db.server_version().await;
+    db.close().await;
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::{edit_sql, RowEdit};
+
+    fn sqlite_cfg(path: &str) -> ConnectionConfig {
+        let mut c = ConnectionConfig::new(DbKind::Sqlite);
+        c.database = path.into();
+        c
+    }
+
+    #[tokio::test]
+    async fn sqlite_end_to_end() {
+        let db = Database::connect(&sqlite_cfg(":memory:")).await.unwrap();
+        db.run(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, avatar BLOB, note TEXT DEFAULT 'hi');
+             CREATE INDEX users_name ON users(name);
+             CREATE VIEW v AS SELECT name FROM users;",
+        )
+        .await
+        .unwrap();
+        let t = TableRef::new(None, "users");
+        let stmts = vec![
+            edit_sql(
+                db.kind,
+                &t,
+                &RowEdit::Insert {
+                    values: vec![
+                        ("name".into(), Some("Ann".into())),
+                        ("score".into(), Some("1.5".into())),
+                    ],
+                },
+            ),
+            "INSERT INTO users (name, avatar) VALUES ('Bob', x'FF00')".to_string(),
+        ];
+        assert_eq!(db.run_transaction(stmts).await.unwrap(), 2);
+
+        let rs = db.run("SELECT * FROM users ORDER BY id").await.unwrap();
+        assert_eq!(rs.columns, vec!["id", "name", "score", "avatar", "note"]);
+        assert_eq!(
+            rs.rows[0],
+            vec![
+                Some("1".into()),
+                Some("Ann".into()),
+                Some("1.5".into()),
+                None,
+                Some("hi".into())
+            ]
+        );
+        assert_eq!(rs.rows[1][3].as_deref(), Some("0xFF00"));
+
+        let tables = db.tables().await.unwrap();
+        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().any(|t| t.name == "v" && t.is_view));
+
+        let cols = db.columns(&t).await.unwrap();
+        assert_eq!(cols.len(), 5);
+        assert!(cols[0].primary_key && !cols[1].primary_key);
+        assert!(!cols[1].nullable && cols[2].nullable);
+        assert_eq!(cols[4].default.as_deref(), Some("'hi'"));
+
+        let idx = db.indexes(&t).await.unwrap();
+        assert!(idx
+            .iter()
+            .any(|i| i.name == "users_name" && i.definition.contains("CREATE INDEX")));
+        assert!(db
+            .ddl(&t, &cols)
+            .await
+            .unwrap()
+            .starts_with("CREATE TABLE users"));
+    }
+
+    #[tokio::test]
+    async fn transaction_rolls_back() {
+        let db = Database::connect(&sqlite_cfg(":memory:")).await.unwrap();
+        db.run("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .await
+            .unwrap();
+        let err = db
+            .run_transaction(vec![
+                "INSERT INTO t VALUES (1)".into(),
+                "INSERT INTO t VALUES (1)".into(),
+            ])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Nothing was changed"));
+        let rs = db.run("SELECT COUNT(*) FROM t").await.unwrap();
+        assert_eq!(rs.rows[0][0].as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn error_text_skips_repeated_causes() {
+        let inner = anyhow::anyhow!("disk full");
+        let e = inner.context("write failed: disk full").context("saving");
+        assert_eq!(error_text(&e), "saving: write failed: disk full");
+    }
+
+    #[tokio::test]
+    async fn script_stops_at_first_error() {
+        let db = Database::connect(&sqlite_cfg(":memory:")).await.unwrap();
+        let out = db
+            .run_script(vec![
+                "CREATE TABLE t (a)".into(),
+                "INSERT INTO t VALUES (1), (2)".into(),
+                "SELECT nope FROM t".into(),
+                "SELECT 1".into(),
+            ])
+            .await;
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].result.as_ref().unwrap().rows_affected, 2);
+        assert!(out[2].result.is_err());
+    }
+
+    /// Reads a server from an environment variable written as
+    /// `host:port:user:password:database`; the test is skipped without it.
+    fn server_from_env(var: &str, kind: DbKind) -> Option<ConnectionConfig> {
+        let spec = std::env::var(var).ok()?;
+        let p: Vec<&str> = spec.split(':').collect();
+        let mut cfg = ConnectionConfig::new(kind);
+        cfg.host = p[0].into();
+        cfg.port = p[1].parse().unwrap();
+        cfg.user = p[2].into();
+        cfg.password = p[3].into();
+        cfg.database = p[4].into();
+        Some(cfg)
+    }
+
+    #[tokio::test]
+    async fn mysql_end_to_end() {
+        let Some(cfg) = server_from_env("TABLERUSTIN_TEST_MYSQL", DbKind::MySql) else {
+            return;
+        };
+        let db = Database::connect(&cfg).await.unwrap();
+        db.run("DROP TABLE IF EXISTS tr_test").await.unwrap();
+        db.run(
+            "CREATE TABLE tr_test (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50) NOT NULL, \
+                born DATE, n DECIMAL(10,2), path VARCHAR(50), b BLOB, UNIQUE KEY uq_name (name))",
+        )
+        .await
+        .unwrap();
+        let t = TableRef::new(None, "tr_test");
+        db.run_transaction(vec![
+            edit_sql(
+                db.kind,
+                &t,
+                &RowEdit::Insert {
+                    values: vec![
+                        ("name".into(), Some("O'Brien".into())),
+                        ("born".into(), Some("1990-02-03".into())),
+                        ("n".into(), Some("3.5".into())),
+                        ("path".into(), Some(r"C:\temp".into())),
+                    ],
+                },
+            ),
+            "INSERT INTO tr_test (name, b) VALUES ('x', X'FF00')".into(),
+        ])
+        .await
+        .unwrap();
+        let rs = db.run("SELECT * FROM tr_test ORDER BY id").await.unwrap();
+        assert_eq!(
+            rs.rows[0],
+            vec![
+                Some("1".into()),
+                Some("O'Brien".into()),
+                Some("1990-02-03".into()),
+                Some("3.50".into()),
+                Some(r"C:\temp".into()),
+                None
+            ]
+        );
+        assert_eq!(rs.rows[1][5].as_deref(), Some("0xFF00"));
+        let cols = db.columns(&t).await.unwrap();
+        assert!(cols[0].primary_key && !cols[1].nullable);
+        assert_eq!(cols[3].data_type, "decimal(10,2)");
+        let idx = db.indexes(&t).await.unwrap();
+        assert!(idx
+            .iter()
+            .any(|i| i.name == "uq_name" && i.definition.starts_with("UNIQUE")));
+        assert!(db
+            .ddl(&t, &cols)
+            .await
+            .unwrap()
+            .starts_with("CREATE TABLE `tr_test`"));
+        assert!(db
+            .tables()
+            .await
+            .unwrap()
+            .iter()
+            .any(|x| x.name == "tr_test"));
+        db.run("DROP TABLE tr_test").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_end_to_end() {
+        let Some(cfg) = server_from_env("TABLERUSTIN_TEST_PG", DbKind::Postgres) else {
+            return;
+        };
+        let db = Database::connect(&cfg).await.unwrap();
+        db.run("DROP TABLE IF EXISTS tr_test; CREATE TABLE tr_test (id serial PRIMARY KEY, name text NOT NULL, \
+                born date, meta jsonb, n numeric(10,2), ok boolean DEFAULT true, b bytea)")
+            .await
+            .unwrap();
+        let t = TableRef::new(Some("public"), "tr_test");
+        db.run_transaction(vec![edit_sql(
+            db.kind,
+            &t,
+            &RowEdit::Insert {
+                values: vec![
+                    ("name".into(), Some("Zoë".into())),
+                    ("born".into(), Some("1990-02-03".into())),
+                    ("meta".into(), Some("{\"a\": 1}".into())),
+                    ("n".into(), Some("12.5".into())),
+                    ("b".into(), Some("\\xdead".into())),
+                ],
+            },
+        )])
+        .await
+        .unwrap();
+        let rs = db.run("SELECT * FROM tr_test").await.unwrap();
+        assert_eq!(
+            rs.rows[0],
+            vec![
+                Some("1".into()),
+                Some("Zoë".into()),
+                Some("1990-02-03".into()),
+                Some("{\"a\": 1}".into()),
+                Some("12.50".into()),
+                Some("t".into()),
+                Some("\\xdead".into())
+            ]
+        );
+        // Values read back can be written back unchanged.
+        let key = vec![("id".to_string(), rs.rows[0][0].clone())];
+        let changes = rs
+            .columns
+            .iter()
+            .cloned()
+            .zip(rs.rows[0].iter().cloned())
+            .skip(1)
+            .collect();
+        db.run_transaction(vec![edit_sql(
+            db.kind,
+            &t,
+            &RowEdit::Update { key, changes },
+        )])
+        .await
+        .unwrap();
+
+        let cols = db.columns(&t).await.unwrap();
+        assert!(cols[0].primary_key);
+        assert_eq!(cols[4].data_type, "numeric(10,2)");
+        assert!(db
+            .tables()
+            .await
+            .unwrap()
+            .iter()
+            .any(|x| x.name == "tr_test"));
+        assert!(db
+            .ddl(&t, &cols)
+            .await
+            .unwrap()
+            .contains("PRIMARY KEY (\"id\")"));
+        let empty = db.run("SELECT * FROM tr_test WHERE false").await.unwrap();
+        assert!(empty.rows.is_empty());
+        db.run("DROP TABLE tr_test").await.unwrap();
+    }
+}
