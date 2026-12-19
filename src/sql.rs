@@ -303,11 +303,47 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
     let chars: Vec<char> = script.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
+    // BEGIN ... END nesting inside a trigger or routine body, whose
+    // statements end in `;` without ending the outer statement.
+    let mut depth = 0usize;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
         match c {
+            c if c.is_alphabetic() || c == '_' => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                let block = || has_body(&cur);
+                match word.as_str() {
+                    "BEGIN" if block() => depth += 1,
+                    "CASE" if depth > 0 => depth += 1,
+                    "END" if depth > 0 => {
+                        // MySQL's END IF / END LOOP / ... close no BEGIN.
+                        let mut j = i;
+                        while j < chars.len() && chars[j].is_whitespace() {
+                            j += 1;
+                        }
+                        let mut k = j;
+                        while k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_') {
+                            k += 1;
+                        }
+                        let after: String =
+                            chars[j..k].iter().collect::<String>().to_ascii_uppercase();
+                        if !matches!(after.as_str(), "IF" | "LOOP" | "WHILE" | "REPEAT") {
+                            depth -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+                cur.extend(&chars[start..i]);
+            }
             '\'' | '"' | '`' => {
                 cur.push(c);
                 i += 1;
@@ -383,6 +419,10 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                     i += 1;
                 }
             }
+            ';' if depth > 0 => {
+                cur.push(c);
+                i += 1;
+            }
             ';' => {
                 push_statement(&mut out, &cur);
                 cur.clear();
@@ -396,6 +436,27 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
     }
     push_statement(&mut out, &cur);
     out
+}
+
+/// Whether the statement so far creates a trigger or routine, whose body
+/// may be a BEGIN ... END block. (PostgreSQL bodies are dollar-quoted, and
+/// its BEGIN starts a transaction.)
+fn has_body(stmt_so_far: &str) -> bool {
+    let head = strip_comments(stmt_so_far).to_ascii_uppercase();
+    let mut words = head.split_whitespace();
+    if words.next() != Some("CREATE") {
+        return false;
+    }
+    for w in words.take(8) {
+        match w {
+            "TRIGGER" | "PROCEDURE" | "FUNCTION" | "EVENT" => return true,
+            "TABLE" | "VIEW" | "INDEX" | "SCHEMA" | "DATABASE" | "SEQUENCE" | "TYPE" => {
+                return false
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn push_statement(out: &mut Vec<String>, stmt: &str) {
@@ -623,5 +684,21 @@ mod tests {
         let cols = vec!["a".to_string(), "b,c".to_string()];
         let rows = vec![vec![Some("x\"y".into()), None]];
         assert_eq!(to_csv(&cols, &rows), "a,\"b,c\"\n\"x\"\"y\",\n");
+    }
+
+    #[test]
+    fn splits_around_trigger_bodies() {
+        let script = "CREATE TABLE t (event text, \"begin\" int);\n\
+            CREATE TRIGGER tg AFTER UPDATE ON t BEGIN UPDATE t SET event = CASE WHEN 1 THEN 'a;' ELSE 'b' END; DELETE FROM t; END;\n\
+            INSERT INTO t VALUES ('x', 1);";
+        let s = split_statements(DbKind::Sqlite, script);
+        assert_eq!(s.len(), 3, "{s:#?}");
+        assert!(s[1].ends_with("DELETE FROM t; END"), "{}", s[1]);
+        let mysql = "CREATE DEFINER=`root`@`%` PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END IF; SELECT 2; END;\nSELECT 3";
+        let m = split_statements(DbKind::MySql, mysql);
+        assert_eq!(m.len(), 2, "{m:#?}");
+        // A PostgreSQL BEGIN is a transaction, not a block.
+        let pg = split_statements(DbKind::Postgres, "BEGIN; SELECT 1; COMMIT;");
+        assert_eq!(pg.len(), 3);
     }
 }

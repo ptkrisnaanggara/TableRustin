@@ -23,6 +23,7 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI and
   seen for the first time is remembered, and a changed key is refused.
 - Switch to another database on the same server from the top bar.
 - `tablerustin path/to/file.sqlite` opens a SQLite file straight away.
+- *Choose…* buttons open the system's file and folder dialogs.
 
 **Browsing data**
 - Table list with search; PostgreSQL schemas are grouped.
@@ -90,6 +91,32 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI and
 
 On macOS, Ctrl is Cmd.
 
+**Backup and restore**
+- *Back Up* in the workspace saves the open database to a file:
+  - *SQL script* (`.sql.gz`), written by TableRustin: tables, data,
+    indexes, constraints, sequences and views; triggers too on SQLite.
+  - *Native*: `pg_dump` custom format, `mysqldump`, or a copy of the SQLite
+    file. Needs the database's command-line tools on the computer.
+- *Restore* reads TableRustin backups, plain `.sql` / `.sql.gz` scripts,
+  `pg_dump` archives (through `pg_restore`), `mysqldump` files and SQLite
+  database files; the kind is detected from the file. PostgreSQL and SQLite
+  restore in one transaction, so a failed restore changes nothing.
+- Backup jobs (welcome screen → *Backups*) keep backups in a local folder,
+  on S3 or any S3-compatible service (MinIO, R2, B2, Spaces…), over SFTP,
+  or on an FTP / FTPS server, and delete all but the latest *N*.
+- Schedules: by hand, every few hours, daily or weekly. A run that was
+  missed while the computer was off or offline runs as soon as the
+  database and the destination can be reached; a failed run is retried
+  after 15 minutes.
+- Desktop notifications when a backup finishes or fails (or only on
+  failure, or never).
+- The background service (*Install* on the Backups page) runs scheduled
+  backups while the app is closed: a systemd user service on Linux (an
+  autostart entry where there is no systemd), a LaunchAgent on macOS, and a
+  sign-in entry on Windows. Without it, the app runs them while it is open.
+- Every run is listed under *Recent Activity*, with *Restore…* to put that
+  backup back into any saved connection.
+
 ## Build and run
 
 Requires a recent stable Rust toolchain.
@@ -101,13 +128,21 @@ cargo run --release
 On Linux the window needs the usual desktop libraries (X11 or Wayland,
 `libxkbcommon-x11`) and a Vulkan or OpenGL driver; any normal desktop has them.
 
-## Where connections are stored
+## Where settings are stored
 
 Saved connections live in a JSON file in your platform's config directory
-(for example `~/.config/tablerustin/connections.json` on Linux). The file is
-written with owner-only permissions because it contains passwords (SSH
-passwords and key passphrases included; nothing is encrypted). Set
+(for example `~/.config/tablerustin/connections.json` on Linux), next to
+`backups.json` (backup jobs) and `backup_log.json` (their runs). Set
 `TABLERUSTIN_CONFIG_DIR` to use another directory.
+
+Passwords, SSH passwords, key passphrases and S3 secret keys are encrypted
+with AES-256-GCM before they are written (`"enc:v1:…"`). The key is kept in
+the system keychain (macOS Keychain, Windows Credential Manager, or the
+Secret Service on Linux). Where there is no keychain, or when
+`TABLERUSTIN_CONFIG_DIR` is set, it is kept in a `secret.key` file readable
+only by you; that protects the files if they are copied or shared, but not
+from someone who can read your whole config directory. Files written by
+older versions are encrypted the first time the app starts.
 
 ## Tests
 
@@ -126,6 +161,14 @@ TABLERUSTIN_TEST_SSH=127.0.0.1:22:me:@/home/me/.ssh/id_ed25519 \
 cargo test
 ```
 
+The backup tests in `tests/backup.rs` also use, when set,
+`TABLERUSTIN_TEST_S3=endpoint:bucket` (any S3-compatible server, such as
+`moto_server` or MinIO, with path-style URLs) and
+`TABLERUSTIN_TEST_FTP=host:port:user:password`. SFTP uses the SSH server
+above, which needs the `sftp` subsystem. The PostgreSQL and MySQL backup
+tests drop and recreate tables in the database you give them: use a
+scratch database.
+
 ## Layout
 
 | Path | What it holds |
@@ -138,10 +181,17 @@ cargo test
 | `src/export.rs` | CSV / JSON / SQL export, CSV import |
 | `src/complete.rs` | Autocomplete for the SQL editor |
 | `src/history.rs` | Query history and saved queries |
+| `src/secret.rs` | Encryption of stored passwords and keys |
+| `src/backup/dump.rs` | Writing backups: SQL scripts, pg_dump, mysqldump, SQLite copies |
+| `src/backup/restore.rs` | Detecting and restoring backup files |
+| `src/backup/storage.rs` | Destinations: local folder, S3, SFTP, FTP |
+| `src/backup/jobs.rs` | Backup jobs, schedules, the run log and the scheduler |
+| `src/backup/service.rs` | Installing the background service on Linux, macOS and Windows |
 | `src/app/` | The GUI: welcome screen, workspace, table and query tabs |
 | `src/app/theme.rs` | Light and dark palettes, fonts, and the shared widgets (segmented control, toolbar buttons, sidebar rows, dialogs) |
 | `src/app/icons.rs` | The line icons, drawn with vector strokes (no icon font or emoji) |
 | `assets/fonts/` | Inter and JetBrains Mono, embedded in the binary |
+| `assets/icon/` | The app icon and logo |
 
 ## Look and feel
 

@@ -21,7 +21,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 directories = "6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "sqlite", "chrono", "uuid", "rust_decimal", "json"] }
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 rust_decimal = "1"
 eframe = "0.38"
@@ -29,6 +29,17 @@ egui_extras = "0.38"
 russh = "0.66"
 sqlformat = "0.5"
 csv = "1"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
+rust-s3 = { version = "0.35", default-features = false, features = ["tokio-rustls-tls"] }
+notify-rust = "4"
+aes-gcm = "0.10"
+base64 = "0.22"
+flate2 = "1"
+russh-sftp = "2"
+suppaftp = { version = "6", features = ["rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3"

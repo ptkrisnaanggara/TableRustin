@@ -4,12 +4,14 @@
 //! saved connections, SQL generation and the database drivers.
 //! The GUI lives in `src/app` and is only compiled into the binary.
 
+pub mod backup;
 pub mod complete;
 pub mod config;
 pub mod db;
 pub mod ddl;
 pub mod export;
 pub mod history;
+pub mod secret;
 pub mod sql;
 pub mod ssh;
 

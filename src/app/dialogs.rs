@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, RichText};
+use tablerustin::backup::dump::BackupFormat;
+use tablerustin::backup::restore::SourceKind;
 use tablerustin::config::DbKind;
 use tablerustin::db::{ColumnInfo, Database};
 use tablerustin::ddl::{self, Change, ColumnDef};
@@ -22,6 +24,8 @@ pub enum After {
     RefreshTable(TableRef),
     /// The table is gone or renamed: close its tab.
     CloseTable(TableRef),
+    /// Everything may have changed: reload every open table.
+    RefreshAll,
 }
 
 pub enum Dialog {
@@ -41,6 +45,8 @@ pub enum Dialog {
     },
     Export(ExportDialog),
     Import(ImportDialog),
+    Backup(BackupDialog),
+    Restore(RestoreDialog),
 }
 
 /// State shared by every dialog: is work running, and its last error.
@@ -160,6 +166,88 @@ impl ExportDialog {
             source,
             format,
         }
+    }
+}
+
+/// Back up the open database to a file.
+pub struct BackupDialog {
+    pub cfg: tablerustin::config::ConnectionConfig,
+    pub database: String,
+    pub format: BackupFormat,
+    pub path: String,
+}
+
+impl BackupDialog {
+    pub fn new(cfg: tablerustin::config::ConnectionConfig, database: &str) -> Self {
+        let database = if database.is_empty() {
+            cfg.display_name()
+        } else {
+            database.to_string()
+        };
+        let format = BackupFormat::Sql;
+        let mut d = Self {
+            path: String::new(),
+            cfg,
+            database,
+            format,
+        };
+        d.path = d.default_path();
+        d
+    }
+
+    fn file_name(&self) -> String {
+        format!(
+            "{}-{}.{}",
+            tablerustin::backup::jobs::slug(&self.database),
+            chrono::Local::now().format("%Y%m%d-%H%M%S"),
+            self.format.extension(self.cfg.kind)
+        )
+    }
+
+    fn default_path(&self) -> String {
+        tablerustin::backup::storage::default_local_folder()
+            .join(self.file_name())
+            .display()
+            .to_string()
+    }
+}
+
+/// Restore a backup file into the open database.
+pub struct RestoreDialog {
+    pub cfg: tablerustin::config::ConnectionConfig,
+    pub database: String,
+    pub path: String,
+    /// What `path` holds, worked out when it changes.
+    detected: Option<(String, Result<SourceKind, String>)>,
+    pub confirmed: bool,
+}
+
+impl RestoreDialog {
+    pub fn new(cfg: tablerustin::config::ConnectionConfig, database: &str) -> Self {
+        Self {
+            cfg,
+            database: database.to_string(),
+            path: String::new(),
+            detected: None,
+            confirmed: false,
+        }
+    }
+
+    fn detect(&mut self) -> Option<&Result<SourceKind, String>> {
+        let path = self.path.trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        if self.detected.as_ref().is_none_or(|(p, _)| *p != path) {
+            let full = tablerustin::ssh::expand_home(&path);
+            let kind = if full.is_file() {
+                tablerustin::backup::restore::detect(&full).map_err(|e| e.to_string())
+            } else {
+                Err("No file at this path.".to_string())
+            };
+            self.detected = Some((path, kind));
+        }
+        self.detected.as_ref().map(|(_, k)| k)
     }
 }
 
@@ -305,7 +393,7 @@ impl Dialog {
                     ui.add_space(8.0);
                     sql_block(ui, statements);
                     let label = if *danger { "Run" } else { "Apply" };
-                    if buttons_with(ui, state, label, read_only, *danger) {
+                    if buttons_with(ui, state, label, read_only, *danger, true) {
                         state.running = true;
                         state.error = None;
                         let (db, stmts) = (db.clone(), statements.clone());
@@ -547,7 +635,15 @@ impl Dialog {
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("File").color(theme::secondary(ui)));
-                        ui.add(egui::TextEdit::singleline(&mut ex.path).desired_width(460.0));
+                        let filter = vec![(ex.format.label(), vec![ex.format.extension()])];
+                        super::pick::path_field(
+                            ui,
+                            "export-path",
+                            &mut ex.path,
+                            "",
+                            460.0,
+                            super::pick::Mode::Save(filter),
+                        );
                     });
                     if buttons(ui, state, "Export", false) {
                         state.running = true;
@@ -616,10 +712,16 @@ impl Dialog {
                     );
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("File").color(theme::secondary(ui)));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut im.path)
-                                .hint_text("/path/to/file.csv")
-                                .desired_width(460.0),
+                        super::pick::path_field(
+                            ui,
+                            "import-path",
+                            &mut im.path,
+                            "/path/to/file.csv",
+                            460.0,
+                            super::pick::Mode::Open(vec![
+                                ("CSV", vec!["csv", "tsv", "txt"]),
+                                ("All files", vec!["*"]),
+                            ]),
                         );
                     });
                     ui.checkbox(&mut im.empty_is_null, "Treat empty fields as NULL");
@@ -654,6 +756,147 @@ impl Dialog {
                         });
                     }
                 }
+                Dialog::Backup(b) => {
+                    dialog_title(ui, format!("Back Up {}", b.database));
+                    ui.label(
+                        RichText::new(
+                            "Saves the tables, their data, indexes and views to a file \
+                             you can restore later.",
+                        )
+                        .color(theme::secondary(ui)),
+                    );
+                    ui.add_space(10.0);
+                    egui::Grid::new("backup-grid")
+                        .num_columns(2)
+                        .spacing([12.0, 10.0])
+                        .show(ui, |ui| {
+                            form_label(ui, "Format");
+                            ui.vertical(|ui| {
+                                let opts: Vec<(BackupFormat, &str)> = BackupFormat::ALL
+                                    .iter()
+                                    .map(|f| (*f, f.label(kind)))
+                                    .collect();
+                                let before = b.format;
+                                theme::segmented(ui, &mut b.format, &opts);
+                                if before != b.format {
+                                    // Keep the folder, swap the extension.
+                                    let p = std::path::Path::new(b.path.trim());
+                                    let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                                    b.path = dir.join(b.file_name()).display().to_string();
+                                }
+                                ui.label(
+                                    RichText::new(b.format.describe(kind))
+                                        .size(11.5)
+                                        .color(theme::pal(ui).tertiary),
+                                );
+                            });
+                            ui.end_row();
+                            form_label(ui, "Save to");
+                            super::pick::path_field(
+                                ui,
+                                "backup-path",
+                                &mut b.path,
+                                "/path/to/backup",
+                                420.0,
+                                super::pick::Mode::Save(vec![(
+                                    b.format.label(kind),
+                                    vec![b.format.extension(kind).rsplit('.').next().unwrap_or("sql")],
+                                )]),
+                            );
+                            ui.end_row();
+                        });
+                    let blocked = b.path.trim().is_empty();
+                    if buttons(ui, state, "Back Up", blocked) {
+                        state.running = true;
+                        state.error = None;
+                        let (db, cfg, format) = (db.clone(), b.cfg.clone(), b.format);
+                        let path = tablerustin::ssh::expand_home(b.path.trim());
+                        worker.spawn(async move {
+                            let result = tablerustin::backup::dump::backup_to_file(
+                                &db, &cfg, format, &path,
+                            )
+                            .await
+                            .map(|stats| {
+                                format!(
+                                    "Backed up {} ({}) to {}.",
+                                    stats.summary(),
+                                    tablerustin::backup::jobs::human_bytes(stats.bytes),
+                                    path.display()
+                                )
+                            })
+                            .map_err(err_text);
+                            Event::DialogDone(result)
+                        });
+                    }
+                }
+                Dialog::Restore(r) => {
+                    let target = if r.database.is_empty() {
+                        r.cfg.display_name()
+                    } else {
+                        r.database.clone()
+                    };
+                    dialog_title(ui, format!("Restore into {target}"));
+                    ui.label(
+                        RichText::new(
+                            "Accepts TableRustin backups, plain .sql scripts (also .sql.gz), \
+                             pg_dump archives, mysqldump files and SQLite database files.",
+                        )
+                        .color(theme::secondary(ui)),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("File").color(theme::secondary(ui)));
+                        super::pick::path_field(
+                            ui,
+                            "restore-path",
+                            &mut r.path,
+                            "/path/to/backup.sql.gz",
+                            480.0,
+                            super::pick::Mode::Open(super::pick::sql_files()),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    let detected = r.detect().cloned();
+                    match &detected {
+                        Some(Ok(k)) => {
+                            ui.label(
+                                RichText::new(format!("Detected: {}", k.label()))
+                                    .color(theme::secondary(ui)),
+                            );
+                        }
+                        Some(Err(e)) => {
+                            theme::status_label(ui, e, false);
+                        }
+                        None => {}
+                    }
+                    ui.add_space(8.0);
+                    theme::card(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Tables in the backup replace the tables of the same name in {target}. \
+                                     Their current data is lost."
+                                ))
+                                .color(theme::pal(ui).red),
+                            );
+                        });
+                        ui.checkbox(&mut r.confirmed, "I understand, replace the data");
+                    });
+                    let blocked = !matches!(detected, Some(Ok(_))) || !r.confirmed;
+                    if buttons_with(ui, state, "Restore", read_only, true, !blocked) {
+                        state.running = true;
+                        state.error = None;
+                        let (db, cfg) = (db.clone(), r.cfg.clone());
+                        let path = tablerustin::ssh::expand_home(r.path.trim());
+                        worker.spawn(async move {
+                            let result = tablerustin::backup::restore::restore_file(&db, &cfg, &path)
+                                .await
+                                .map(|report| format!("Restored {} ({}).", path.display(), report.summary()))
+                                .map_err(err_text);
+                            Event::DialogDone(result)
+                        });
+                    }
+                }
             }
             if let Some(e) = &state.error {
                 ui.add_space(8.0);
@@ -675,6 +918,7 @@ impl Dialog {
         match self {
             Dialog::Sql { after, .. } => after.clone(),
             Dialog::Import(im) => After::RefreshTable(im.table.clone()),
+            Dialog::Restore(_) => After::RefreshAll,
             _ => After::Nothing,
         }
     }
@@ -709,9 +953,16 @@ fn review(
     }))
 }
 
+/// A right-aligned label for the left column of a form.
+fn form_label(ui: &mut egui::Ui, text: &str) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(RichText::new(format!("{text}:")).color(theme::secondary(ui)));
+    });
+}
+
 /// The OK / Cancel row. Returns true when OK was clicked.
 fn buttons(ui: &mut egui::Ui, state: &mut DialogState, ok: &str, blocked: bool) -> bool {
-    buttons_with(ui, state, ok, blocked, false)
+    buttons_with(ui, state, ok, blocked, false, true)
 }
 
 /// The macOS button row: Cancel, then the default action on the right
@@ -722,10 +973,11 @@ fn buttons_with(
     ok: &str,
     blocked: bool,
     danger: bool,
+    ready: bool,
 ) -> bool {
     let mut clicked = false;
     theme::dialog_buttons(ui, |ui| {
-        let enabled = !state.running && !blocked;
+        let enabled = !state.running && !blocked && ready;
         let resp = if danger {
             theme::destructive_button(ui, ok, enabled)
         } else {

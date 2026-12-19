@@ -36,8 +36,16 @@ impl ConnectionForm {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Connections,
+    Backups,
+}
+
 pub struct Welcome {
     pub store: ConnectionStore,
+    pub page: Page,
+    pub backups: super::backups::BackupsPage,
     pub form: Option<ConnectionForm>,
     pub connecting: Option<String>,
     pub error: Option<String>,
@@ -50,6 +58,8 @@ impl Welcome {
     pub fn new(store: ConnectionStore) -> Self {
         Self {
             store,
+            page: Page::Connections,
+            backups: super::backups::BackupsPage::new(),
             form: None,
             connecting: None,
             error: None,
@@ -68,7 +78,12 @@ impl Welcome {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        worker: &super::Worker,
+        scheduling_here: bool,
+    ) -> Option<Action> {
         let mut action = None;
         let p = theme::pal(ui);
 
@@ -88,8 +103,9 @@ impl Welcome {
                     .fill(p.content)
                     .inner_margin(egui::Margin::symmetric(20, 18)),
             )
-            .show(ui, |ui| {
-                action = self.list_ui(ui);
+            .show(ui, |ui| match self.page {
+                Page::Connections => action = self.list_ui(ui),
+                Page::Backups => self.backups.ui(ui, worker, &self.store, scheduling_here),
             });
 
         if let Some(a) = self.form_ui(ui.ctx()) {
@@ -103,7 +119,7 @@ impl Welcome {
         let p = theme::pal(ui);
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
-            theme::app_icon(ui, 72.0);
+            theme::app_icon(ui, 104.0);
             ui.add_space(14.0);
             ui.label(theme::title("TableRustin", 21.0));
             ui.add_space(2.0);
@@ -113,6 +129,28 @@ impl Welcome {
                     .color(p.secondary),
             );
         });
+        ui.add_space(28.0);
+        if theme::sidebar_row(
+            ui,
+            Icon::Database,
+            "Connections",
+            self.page == Page::Connections,
+            0.0,
+        )
+        .clicked()
+        {
+            self.page = Page::Connections;
+        }
+        let n = self.backups.jobs().len();
+        let label = if n == 0 {
+            "Backups".to_string()
+        } else {
+            format!("Backups ({n})")
+        };
+        if theme::sidebar_row(ui, Icon::Download, &label, self.page == Page::Backups, 0.0).clicked()
+        {
+            self.page = Page::Backups;
+        }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             let mut pref = ui.ctx().options(|o| o.theme_preference);
             if theme::segmented(
@@ -132,6 +170,7 @@ impl Welcome {
                 .add_sized([w, 28.0], egui::Button::new("Open SQLite File…"))
                 .clicked()
             {
+                self.page = Page::Connections;
                 self.form = Some(ConnectionForm::new(
                     ConnectionConfig::new(DbKind::Sqlite),
                     true,
@@ -142,6 +181,7 @@ impl Welcome {
                 .add_sized([w, 28.0], egui::Button::new("Create Connection…"))
                 .clicked()
             {
+                self.page = Page::Connections;
                 self.form = Some(ConnectionForm::new(
                     ConnectionConfig::new(DbKind::Postgres),
                     true,
@@ -405,10 +445,16 @@ impl Welcome {
 
                     if form.cfg.kind.is_file_based() {
                         form_label(ui, "File");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut form.cfg.database)
-                                .hint_text("/path/to/database.sqlite  or  :memory:")
-                                .desired_width(280.0),
+                        super::pick::path_field(
+                            ui,
+                            "sqlite-file",
+                            &mut form.cfg.database,
+                            "/path/to/database.sqlite  or  :memory:",
+                            300.0,
+                            super::pick::Mode::Open(vec![
+                                ("SQLite", vec!["sqlite", "sqlite3", "db", "db3"]),
+                                ("All files", vec!["*"]),
+                            ]),
                         );
                         ui.end_row();
                     } else {
@@ -479,11 +525,9 @@ impl Welcome {
             );
             if !form.cfg.kind.is_file_based() {
                 ui.label(
-                    RichText::new(
-                        "Passwords are stored in the connections file, readable only by you.",
-                    )
-                    .size(11.5)
-                    .color(theme::pal(ui).tertiary),
+                    RichText::new("Passwords are stored encrypted.")
+                        .size(11.5)
+                        .color(theme::pal(ui).tertiary),
                 );
             }
 
@@ -622,10 +666,13 @@ fn ssh_rows(ui: &mut egui::Ui, ssh: &mut tablerustin::ssh::SshConfig) {
         }
         SshAuth::PrivateKey => {
             form_label(ui, "Key file");
-            ui.add(
-                egui::TextEdit::singleline(&mut ssh.key_path)
-                    .hint_text("~/.ssh/id_ed25519")
-                    .desired_width(280.0),
+            super::pick::path_field(
+                ui,
+                "ssh-key",
+                &mut ssh.key_path,
+                "~/.ssh/id_ed25519",
+                300.0,
+                super::pick::Mode::Open(vec![]),
             );
             ui.end_row();
             form_label(ui, "Passphrase");

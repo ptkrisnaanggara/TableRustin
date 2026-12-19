@@ -734,36 +734,26 @@ pub fn list_entry(ui: &mut egui::Ui, title: &str, subtitle: &str, mono: bool) ->
     resp
 }
 
-/// The app icon: a rounded square in the accent colour with a database glyph.
+/// The app logo (the fox with a table), drawn `size` points wide.
 pub fn app_icon(ui: &mut egui::Ui, size: f32) {
-    let p = pal(ui);
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let radius = (size * 0.225) as u8;
-    let painter = ui.painter();
-    // A soft shadow, then two layers for a subtle vertical gradient.
-    painter.rect_filled(
-        rect.translate(Vec2::new(0.0, 1.5)),
-        CornerRadius::same(radius),
-        Color32::from_black_alpha(40),
+    let tex = logo_texture(ui.ctx());
+    ui.add(egui::Image::new((tex.id(), Vec2::splat(size))));
+}
+
+fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::unique("tablerustin-logo");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t;
+    }
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon/icon-512.png"))
+        .expect("the bundled logo is a valid PNG");
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
     );
-    painter.rect_filled(rect, CornerRadius::same(radius), p.accent);
-    let top = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.center().y));
-    painter.rect_filled(
-        top,
-        CornerRadius {
-            nw: radius,
-            ne: radius,
-            sw: 0,
-            se: 0,
-        },
-        Color32::from_white_alpha(22),
-    );
-    icons::paint(
-        painter,
-        rect.shrink(size * 0.24),
-        Icon::Database,
-        Color32::WHITE,
-    );
+    let tex = ctx.load_texture("tablerustin-logo", image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
 }
 
 pub struct ConnectionRow {

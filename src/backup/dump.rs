@@ -1,0 +1,737 @@
+//! Writing a database to a backup file.
+//!
+//! Two kinds of backup:
+//!
+//! * **SQL** (built in, works everywhere): a gzip-compressed script of
+//!   `DROP` / `CREATE` / `INSERT` statements written by TableRustin itself,
+//!   restorable by TableRustin or any SQL client.
+//! * **Native**: the engine's own tool. `pg_dump` in its custom format for
+//!   PostgreSQL, `mysqldump` (or `mariadb-dump`) for MySQL, and a copy of
+//!   the database file (`VACUUM INTO`) for SQLite. These keep everything
+//!   the engine knows about (types, functions, permissions...).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{anyhow, bail, Context, Result};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{ConnectionConfig, DbKind};
+use crate::db::Database;
+use crate::sql::{quote_ident, quote_literal, TableRef};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BackupFormat {
+    /// TableRustin's own SQL script, gzip-compressed.
+    #[default]
+    Sql,
+    /// pg_dump custom format / mysqldump / SQLite file copy.
+    Native,
+}
+
+impl BackupFormat {
+    pub const ALL: [BackupFormat; 2] = [BackupFormat::Sql, BackupFormat::Native];
+
+    pub fn label(self, kind: DbKind) -> &'static str {
+        match (self, kind) {
+            (BackupFormat::Sql, _) => "SQL script",
+            (BackupFormat::Native, DbKind::Postgres) => "pg_dump",
+            (BackupFormat::Native, DbKind::MySql) => "mysqldump",
+            (BackupFormat::Native, DbKind::Sqlite) => "Database file",
+        }
+    }
+
+    pub fn extension(self, kind: DbKind) -> &'static str {
+        match (self, kind) {
+            (BackupFormat::Sql, _) => "sql.gz",
+            (BackupFormat::Native, DbKind::Postgres) => "dump",
+            (BackupFormat::Native, DbKind::MySql) => "sql.gz",
+            (BackupFormat::Native, DbKind::Sqlite) => "sqlite",
+        }
+    }
+
+    pub fn describe(self, kind: DbKind) -> &'static str {
+        match (self, kind) {
+            (BackupFormat::Sql, DbKind::Postgres) => {
+                "Tables, data, sequences, indexes, constraints and views, written by TableRustin. \
+                 Custom types and functions are not included: use pg_dump for those."
+            }
+            (BackupFormat::Sql, DbKind::MySql) => {
+                "Tables, data and views, written by TableRustin. Routines and events are not included."
+            }
+            (BackupFormat::Sql, DbKind::Sqlite) => {
+                "Tables, data, indexes, views and triggers as a SQL script."
+            }
+            (BackupFormat::Native, DbKind::Postgres) => {
+                "Runs pg_dump (custom format). Needs the PostgreSQL client tools installed."
+            }
+            (BackupFormat::Native, DbKind::MySql) => {
+                "Runs mysqldump or mariadb-dump. Needs the MySQL or MariaDB client installed."
+            }
+            (BackupFormat::Native, DbKind::Sqlite) => {
+                "A consistent copy of the database file (VACUUM INTO)."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DumpStats {
+    pub tables: usize,
+    pub rows: u64,
+    /// Size of the backup file.
+    pub bytes: u64,
+    /// The external tool used, if any.
+    pub tool: Option<String>,
+}
+
+impl DumpStats {
+    /// E.g. "12 tables, 3,400 rows" or "pg_dump".
+    pub fn summary(&self) -> String {
+        if let Some(tool) = &self.tool {
+            let tool = Path::new(tool)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| tool.clone());
+            return format!("{} {} · {tool}", self.tables, plural(self.tables, "table"));
+        }
+        format!(
+            "{} {}, {} {}",
+            self.tables,
+            plural(self.tables, "table"),
+            group_digits(self.rows),
+            plural(self.rows as usize, "row")
+        )
+    }
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        word.to_string()
+    } else {
+        format!("{word}s")
+    }
+}
+
+fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Backs up the database `db` is connected to into `path`.
+/// `cfg` supplies the credentials an external tool needs.
+pub async fn backup_to_file(
+    db: &Database,
+    cfg: &ConnectionConfig,
+    format: BackupFormat,
+    path: &Path,
+) -> Result<DumpStats> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    let mut stats = match (format, db.kind) {
+        (BackupFormat::Sql, _) => {
+            let file = std::fs::File::create(path)
+                .with_context(|| format!("could not create {}", path.display()))?;
+            let mut gz = GzEncoder::new(std::io::BufWriter::new(file), Compression::default());
+            let stats = write_sql(db, &mut gz).await?;
+            gz.finish()?.flush()?;
+            stats
+        }
+        (BackupFormat::Native, DbKind::Sqlite) => {
+            // VACUUM INTO refuses to overwrite.
+            let _ = std::fs::remove_file(path);
+            let target = path.display().to_string();
+            db.run(&format!(
+                "VACUUM INTO {}",
+                quote_literal(DbKind::Sqlite, Some(&target))
+            ))
+            .await?;
+            DumpStats {
+                tables: db.tables().await?.len(),
+                tool: Some("file copy".into()),
+                ..Default::default()
+            }
+        }
+        (BackupFormat::Native, DbKind::Postgres) => pg_dump(db, cfg, path).await?,
+        (BackupFormat::Native, DbKind::MySql) => mysqldump(db, cfg, path).await?,
+    };
+    stats.bytes = std::fs::metadata(path)?.len();
+    Ok(stats)
+}
+
+/// The name of the database `db` is connected to.
+pub async fn current_database(db: &Database) -> Result<String> {
+    let sql = match db.kind {
+        DbKind::Postgres => "SELECT current_database()",
+        DbKind::MySql => "SELECT DATABASE()",
+        DbKind::Sqlite => return Ok("main".into()),
+    };
+    db.run(sql)
+        .await?
+        .cell(0, 0)
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("no database is selected"))
+}
+
+// ---- built-in SQL --------------------------------------------------------
+
+type Out<'a> = &'a mut (dyn Write + Send);
+
+/// Writes a SQL script that recreates the database `db` is connected to.
+pub async fn write_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
+    let name = current_database(db).await.unwrap_or_default();
+    writeln!(
+        out,
+        "-- TableRustin backup\n-- Engine: {}\n-- Database: {name}\n-- Created: {}\n",
+        db.kind.label(),
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
+    )?;
+    match db.kind {
+        DbKind::Sqlite => sqlite_sql(db, out).await,
+        DbKind::MySql => mysql_sql(db, out).await,
+        DbKind::Postgres => pg_sql(db, out).await,
+    }
+}
+
+/// Appends multi-row INSERTs for every row of `table`.
+async fn insert_rows(
+    db: &Database,
+    table: &TableRef,
+    out: Out<'_>,
+    stats: &mut DumpStats,
+) -> Result<()> {
+    const BATCH: usize = 200;
+    let kind = db.kind;
+    let qualified = table.qualified(kind);
+    let mut header = String::new();
+    let mut batch: Vec<String> = Vec::with_capacity(BATCH);
+    let mut rows = 0u64;
+    let flush = |out: &mut (dyn Write + Send), header: &str, batch: &mut Vec<String>| {
+        if batch.is_empty() {
+            return Ok::<(), anyhow::Error>(());
+        }
+        writeln!(out, "{header}{};", batch.join(",\n"))?;
+        batch.clear();
+        Ok(())
+    };
+    db.for_each_row_literal(
+        &format!("SELECT * FROM {qualified}"),
+        |cols, values: &[String]| {
+            if header.is_empty() {
+                let names: Vec<String> = cols.iter().map(|c| quote_ident(kind, c)).collect();
+                header = format!("INSERT INTO {qualified} ({}) VALUES\n", names.join(", "));
+            }
+            batch.push(format!("({})", values.join(", ")));
+            rows += 1;
+            if batch.len() >= BATCH {
+                flush(&mut *out, &header, &mut batch)?;
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    flush(out, &header, &mut batch)?;
+    stats.rows += rows;
+    Ok(())
+}
+
+async fn sqlite_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
+    let k = DbKind::Sqlite;
+    let mut stats = DumpStats::default();
+    // Checked at COMMIT, so tables can be filled in any order.
+    writeln!(out, "PRAGMA defer_foreign_keys = ON;\n")?;
+    let objects = db
+        .run(
+            "SELECT type, name, sql FROM sqlite_master \
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid",
+        )
+        .await?;
+    for r in objects
+        .rows
+        .iter()
+        .filter(|r| r[0].as_deref() == Some("table"))
+    {
+        let name = r[1].clone().unwrap_or_default();
+        let table = TableRef::new(None, &name);
+        writeln!(out, "-- Table {name}")?;
+        writeln!(out, "DROP TABLE IF EXISTS {};", quote_ident(k, &name))?;
+        writeln!(out, "{};", r[2].clone().unwrap_or_default())?;
+        insert_rows(db, &table, out, &mut stats).await?;
+        writeln!(out)?;
+        stats.tables += 1;
+    }
+    for r in objects
+        .rows
+        .iter()
+        .filter(|r| r[0].as_deref() != Some("table"))
+    {
+        let (ty, name) = (
+            r[0].clone().unwrap_or_default(),
+            r[1].clone().unwrap_or_default(),
+        );
+        let what = match ty.as_str() {
+            "view" => "VIEW",
+            "trigger" => "TRIGGER",
+            _ => "INDEX",
+        };
+        writeln!(out, "DROP {what} IF EXISTS {};", quote_ident(k, &name))?;
+        writeln!(out, "{};", r[2].clone().unwrap_or_default())?;
+    }
+    Ok(stats)
+}
+
+async fn mysql_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
+    let k = DbKind::MySql;
+    let mut stats = DumpStats::default();
+    writeln!(out, "SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;\n")?;
+    let tables = db.tables().await?;
+    for t in tables.iter().filter(|t| !t.is_view) {
+        let table = t.table_ref();
+        let rs = db
+            .run(&format!("SHOW CREATE TABLE {}", table.qualified(k)))
+            .await?;
+        let ddl = rs.cell(0, 1).unwrap_or_default().to_string();
+        writeln!(out, "-- Table {}", t.name)?;
+        writeln!(out, "DROP TABLE IF EXISTS {};", table.qualified(k))?;
+        writeln!(out, "{ddl};")?;
+        insert_rows(db, &table, out, &mut stats).await?;
+        writeln!(out)?;
+        stats.tables += 1;
+    }
+    for t in tables.iter().filter(|t| t.is_view) {
+        let table = t.table_ref();
+        let rs = db
+            .run(&format!("SHOW CREATE VIEW {}", table.qualified(k)))
+            .await?;
+        let ddl = strip_definer(rs.cell(0, 1).unwrap_or_default());
+        writeln!(out, "DROP VIEW IF EXISTS {};", table.qualified(k))?;
+        writeln!(out, "{ddl};")?;
+    }
+    writeln!(out, "\nSET FOREIGN_KEY_CHECKS = 1;")?;
+    Ok(stats)
+}
+
+/// Removes `DEFINER=`user`@`host`` so a view restores under any account.
+fn strip_definer(ddl: &str) -> String {
+    let Some(start) = ddl.find("DEFINER=") else {
+        return ddl.to_string();
+    };
+    let rest = &ddl[start..];
+    let end = rest
+        .find(" SQL SECURITY")
+        .or_else(|| rest.find(" VIEW"))
+        .unwrap_or(0);
+    format!("{}{}", &ddl[..start], rest[end..].trim_start())
+}
+
+const PG_SYSTEM: &str = "('pg_catalog', 'information_schema')";
+
+async fn pg_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
+    let k = DbKind::Postgres;
+    let mut stats = DumpStats::default();
+    let qi = |s: &str| quote_ident(k, s);
+    writeln!(
+        out,
+        "SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\n"
+    )?;
+    let not_system = |col: &str| {
+        format!(
+            "{col} NOT IN {PG_SYSTEM} AND {col} NOT LIKE 'pg_toast%' AND {col} NOT LIKE 'pg_temp%'"
+        )
+    };
+
+    let schemas = db
+        .run(&format!(
+            "SELECT nspname FROM pg_namespace WHERE {} AND nspname <> 'public' ORDER BY 1",
+            not_system("nspname")
+        ))
+        .await?;
+    for r in &schemas.rows {
+        writeln!(
+            out,
+            "CREATE SCHEMA IF NOT EXISTS {};",
+            qi(r[0].as_deref().unwrap_or(""))
+        )?;
+    }
+
+    let views = db
+        .run(&format!(
+            "SELECT schemaname, viewname, definition FROM pg_views WHERE {} ORDER BY 1, 2",
+            not_system("schemaname")
+        ))
+        .await?;
+    let tables: Vec<_> = db
+        .tables()
+        .await?
+        .into_iter()
+        .filter(|t| !t.is_view)
+        .collect();
+    let sequences = db
+        .run(&format!(
+            "SELECT schemaname, sequencename, data_type::text, start_value, increment_by, \
+             last_value FROM pg_sequences WHERE {} ORDER BY 1, 2",
+            not_system("schemaname")
+        ))
+        .await?;
+
+    // Drop what exists first; CASCADE takes dependent objects along.
+    for r in &views.rows {
+        writeln!(
+            out,
+            "DROP VIEW IF EXISTS {}.{} CASCADE;",
+            qi(r[0].as_deref().unwrap_or("")),
+            qi(r[1].as_deref().unwrap_or(""))
+        )?;
+    }
+    for t in &tables {
+        writeln!(
+            out,
+            "DROP TABLE IF EXISTS {} CASCADE;",
+            t.table_ref().qualified(k)
+        )?;
+    }
+    for r in &sequences.rows {
+        writeln!(
+            out,
+            "DROP SEQUENCE IF EXISTS {}.{} CASCADE;",
+            qi(r[0].as_deref().unwrap_or("")),
+            qi(r[1].as_deref().unwrap_or(""))
+        )?;
+    }
+    writeln!(out)?;
+    for r in &sequences.rows {
+        writeln!(
+            out,
+            "CREATE SEQUENCE {}.{} AS {} START WITH {} INCREMENT BY {};",
+            qi(r[0].as_deref().unwrap_or("")),
+            qi(r[1].as_deref().unwrap_or("")),
+            r[2].as_deref().unwrap_or("bigint"),
+            r[3].as_deref().unwrap_or("1"),
+            r[4].as_deref().unwrap_or("1"),
+        )?;
+    }
+
+    for t in &tables {
+        let table = t.table_ref();
+        let columns = db.columns(&table).await?;
+        writeln!(out, "\n-- Table {}", table.qualified(k))?;
+        writeln!(out, "{}", db.ddl(&table, &columns).await?)?;
+        insert_rows(db, &table, out, &mut stats).await?;
+        stats.tables += 1;
+    }
+    writeln!(out)?;
+
+    for r in &sequences.rows {
+        if let Some(last) = r[5].as_deref() {
+            let name = format!(
+                "{}.{}",
+                qi(r[0].as_deref().unwrap_or("")),
+                qi(r[1].as_deref().unwrap_or(""))
+            );
+            writeln!(
+                out,
+                "SELECT setval({}, {last}, true);",
+                quote_literal(k, Some(&name))
+            )?;
+        }
+    }
+    // Sequences that belong to a column go when the table is dropped.
+    let owned = db
+        .run(&format!(
+            "SELECT sn.nspname, s.relname, tn.nspname, t.relname, a.attname \
+             FROM pg_depend d \
+             JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S' \
+             JOIN pg_namespace sn ON sn.oid = s.relnamespace \
+             JOIN pg_class t ON t.oid = d.refobjid \
+             JOIN pg_namespace tn ON tn.oid = t.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid \
+             WHERE d.deptype = 'a' AND {}",
+            not_system("sn.nspname")
+        ))
+        .await?;
+    for r in &owned.rows {
+        let g = |i: usize| qi(r[i].as_deref().unwrap_or(""));
+        writeln!(
+            out,
+            "ALTER SEQUENCE {}.{} OWNED BY {}.{}.{};",
+            g(0),
+            g(1),
+            g(2),
+            g(3),
+            g(4)
+        )?;
+    }
+
+    let constraints = db
+        .run(&format!(
+            "SELECT n.nspname, c.relname, con.conname, pg_get_constraintdef(con.oid) \
+             FROM pg_constraint con \
+             JOIN pg_class c ON c.oid = con.conrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE con.contype IN ('u', 'c', 'x', 'f') AND {} \
+             ORDER BY con.contype = 'f', n.nspname, c.relname, con.conname",
+            not_system("n.nspname")
+        ))
+        .await?;
+    for r in &constraints.rows {
+        let g = |i: usize| r[i].as_deref().unwrap_or("").to_string();
+        writeln!(
+            out,
+            "ALTER TABLE {}.{} ADD CONSTRAINT {} {};",
+            qi(&g(0)),
+            qi(&g(1)),
+            qi(&g(2)),
+            g(3)
+        )?;
+    }
+    let indexes = db
+        .run(&format!(
+            "SELECT i.indexdef FROM pg_indexes i \
+             JOIN pg_class ic ON ic.relname = i.indexname \
+             JOIN pg_namespace n ON n.oid = ic.relnamespace AND n.nspname = i.schemaname \
+             WHERE {} AND NOT EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = ic.oid) \
+             ORDER BY i.schemaname, i.tablename, i.indexname",
+            not_system("i.schemaname")
+        ))
+        .await?;
+    for r in &indexes.rows {
+        writeln!(out, "{};", r[0].as_deref().unwrap_or(""))?;
+    }
+    for r in &views.rows {
+        let def = r[2].as_deref().unwrap_or("").trim().trim_end_matches(';');
+        writeln!(
+            out,
+            "CREATE VIEW {}.{} AS\n{def};",
+            qi(r[0].as_deref().unwrap_or("")),
+            qi(r[1].as_deref().unwrap_or(""))
+        )?;
+    }
+    Ok(stats)
+}
+
+// ---- external tools -------------------------------------------------------
+
+/// Finds a client tool by name: on PATH, or where installers usually put
+/// it. With several versions of a PostgreSQL tool, the newest wins (it can
+/// talk to older servers).
+pub fn find_tool(names: &[&str]) -> Option<PathBuf> {
+    let exe = |n: &str| {
+        if cfg!(windows) {
+            format!("{n}.exe")
+        } else {
+            n.to_string()
+        }
+    };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let mut globbed: Vec<PathBuf> = Vec::new();
+    for parent in [
+        "/usr/lib/postgresql",
+        "/usr/pgsql",
+        "/Library/PostgreSQL",
+        "/Applications/Postgres.app/Contents/Versions",
+        "C:\\Program Files\\PostgreSQL",
+        "C:\\Program Files\\MySQL",
+        "C:\\Program Files\\MariaDB",
+    ] {
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for e in entries.flatten() {
+                globbed.push(e.path().join("bin"));
+            }
+        }
+    }
+    // Highest version directory first.
+    globbed.sort_by_key(|p| std::cmp::Reverse(version_key(p)));
+    dirs.splice(0..0, globbed);
+    dirs.extend(
+        [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/opt/libpq/bin",
+            "/usr/local/opt/libpq/bin",
+            "/opt/homebrew/opt/mysql-client/bin",
+            "/usr/local/opt/mysql-client/bin",
+        ]
+        .map(PathBuf::from),
+    );
+    for name in names {
+        for d in &dirs {
+            let p = d.join(exe(name));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn version_key(p: &Path) -> Vec<u32> {
+    p.parent()
+        .and_then(|d| d.file_name())
+        .map(|n| {
+            n.to_string_lossy()
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|s| s.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn run_tool(mut cmd: tokio::process::Command, what: &str) -> Result<()> {
+    let out = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .with_context(|| format!("could not start {what}"))?;
+    if !out.status.success() {
+        bail!(
+            "{what} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+pub fn pg_command(tool: &Path, db: &Database, cfg: &ConnectionConfig) -> tokio::process::Command {
+    let (host, port) = db.endpoint();
+    let mut cmd = tokio::process::Command::new(tool);
+    cmd.arg("-h")
+        .arg(host)
+        .arg("-p")
+        .arg(port.to_string())
+        .arg("-U")
+        .arg(&cfg.user)
+        .env("PGAPPNAME", "TableRustin")
+        .env("PGCONNECT_TIMEOUT", "15");
+    if !cfg.password.is_empty() {
+        cmd.env("PGPASSWORD", &cfg.password);
+    }
+    cmd.kill_on_drop(true);
+    cmd
+}
+
+pub fn mysql_command(tool: &Path, db: &Database, cfg: &ConnectionConfig) -> std::process::Command {
+    let (host, port) = db.endpoint();
+    let mut cmd = std::process::Command::new(tool);
+    cmd.arg("--protocol=TCP")
+        .arg(format!("--host={host}"))
+        .arg(format!("--port={port}"))
+        .arg(format!("--user={}", cfg.user));
+    if !cfg.password.is_empty() {
+        // Read by the client; keeps the password off the command line.
+        cmd.env("MYSQL_PWD", &cfg.password);
+    }
+    cmd
+}
+
+async fn pg_dump(db: &Database, cfg: &ConnectionConfig, path: &Path) -> Result<DumpStats> {
+    let tool = find_tool(&["pg_dump"]).ok_or_else(|| {
+        anyhow!("pg_dump was not found. Install the PostgreSQL client tools, or choose the SQL script format.")
+    })?;
+    let database = current_database(db).await?;
+    let mut cmd = pg_command(&tool, db, cfg);
+    cmd.arg("--format=custom")
+        .arg("--file")
+        .arg(path)
+        .arg("--dbname")
+        .arg(&database);
+    run_tool(cmd, "pg_dump").await?;
+    Ok(DumpStats {
+        tables: db.tables().await?.len(),
+        tool: Some(tool.display().to_string()),
+        ..Default::default()
+    })
+}
+
+async fn mysqldump(db: &Database, cfg: &ConnectionConfig, path: &Path) -> Result<DumpStats> {
+    let tool = find_tool(&["mysqldump", "mariadb-dump"]).ok_or_else(|| {
+        anyhow!("mysqldump was not found. Install the MySQL or MariaDB client, or choose the SQL script format.")
+    })?;
+    let database = current_database(db).await?;
+    let mut cmd = mysql_command(&tool, db, cfg);
+    cmd.args([
+        "--single-transaction",
+        "--routines",
+        // Binary columns as 0x.. so the file stays valid UTF-8.
+        "--hex-blob",
+        "--triggers",
+        "--add-drop-table",
+        "--default-character-set=utf8mb4",
+    ])
+    .arg(&database)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let path = path.to_path_buf();
+    let tool_name = tool.display().to_string();
+    // Stream the dump through gzip without holding it in memory.
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut child = cmd.spawn().context("could not start mysqldump")?;
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let err_thread = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
+            s
+        });
+        let file = std::fs::File::create(&path)?;
+        let mut gz = GzEncoder::new(std::io::BufWriter::new(file), Compression::default());
+        std::io::copy(&mut stdout, &mut gz)?;
+        gz.finish()?.flush()?;
+        let status = child.wait()?;
+        let err = err_thread.join().unwrap_or_default();
+        if !status.success() {
+            bail!("mysqldump failed: {}", err.trim());
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(DumpStats {
+        tables: db.tables().await?.len(),
+        tool: Some(tool_name),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_view_definer() {
+        let ddl =
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`tr`@`%` SQL SECURITY DEFINER VIEW `v` AS select 1";
+        assert_eq!(
+            strip_definer(ddl),
+            "CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 1"
+        );
+        assert_eq!(
+            strip_definer("CREATE VIEW v AS select 1"),
+            "CREATE VIEW v AS select 1"
+        );
+    }
+
+    #[test]
+    fn version_dirs_sort_newest_first() {
+        assert!(
+            version_key(Path::new("/usr/lib/postgresql/17/bin"))
+                > version_key(Path::new("/usr/lib/postgresql/16/bin"))
+        );
+    }
+}

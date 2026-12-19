@@ -120,6 +120,7 @@ pub struct ConnectionConfig {
     pub host: String,
     pub port: u16,
     pub user: String,
+    #[serde(with = "crate::secret::serde_secret")]
     pub password: String,
     /// Database name, or the file path for SQLite.
     pub database: String,
@@ -241,6 +242,15 @@ impl ConnectionStore {
         Ok(Self { path, connections })
     }
 
+    /// True when the file on disk still holds a secret in plain text
+    /// (written by an older version); saving it again encrypts it.
+    pub fn has_plaintext_secrets(&self) -> bool {
+        std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .is_some_and(|v| crate::secret::has_plaintext(&v))
+    }
+
     pub fn empty(path: PathBuf) -> Self {
         Self {
             path,
@@ -313,6 +323,36 @@ mod tests {
         let loaded = ConnectionStore::load(path).unwrap();
         assert_eq!(loaded.connections, vec![cfg.clone()]);
         assert_eq!(loaded.get(&cfg.id).unwrap().display_name(), "App");
+    }
+
+    #[test]
+    fn passwords_are_encrypted_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let mut store = ConnectionStore::empty(path.clone());
+        let mut cfg = ConnectionConfig::new(DbKind::Postgres);
+        cfg.password = "db-secret-1".into();
+        cfg.ssh.password = "ssh-secret-2".into();
+        cfg.ssh.key_passphrase = "phrase-3".into();
+        store.upsert(cfg.clone());
+        store.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for s in ["db-secret-1", "ssh-secret-2", "phrase-3"] {
+            assert!(!text.contains(s), "{s} is stored in plain text");
+        }
+        assert_eq!(
+            ConnectionStore::load(path.clone()).unwrap().connections,
+            vec![cfg]
+        );
+        // Files from older versions with plain-text passwords still load.
+        let legacy = text.replacen(
+            text.split('"').find(|p| p.starts_with("enc:v1:")).unwrap(),
+            "plain-pw",
+            1,
+        );
+        std::fs::write(&path, legacy).unwrap();
+        let loaded = ConnectionStore::load(path).unwrap();
+        assert_eq!(loaded.connections[0].password, "plain-pw");
     }
 
     #[test]

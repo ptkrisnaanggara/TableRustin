@@ -30,7 +30,7 @@ pub struct ResultSet {
 }
 
 impl ResultSet {
-    fn cell(&self, row: usize, col: usize) -> Option<&str> {
+    pub fn cell(&self, row: usize, col: usize) -> Option<&str> {
         self.rows.get(row)?.get(col)?.as_deref()
     }
 }
@@ -88,6 +88,29 @@ pub struct Database {
     pool: Pool,
     /// Kept alive for as long as the pool uses it.
     tunnel: Option<crate::ssh::Tunnel>,
+    /// Host and port the pool connects to (the local end of a tunnel).
+    endpoint: (String, u16),
+}
+
+/// Streams the rows of one statement to `$f` without collecting them.
+macro_rules! stream_rows {
+    ($exec:expr, $sql:expr, $decode:path, $f:expr) => {
+        async {
+            let mut stream = sqlx::raw_sql($sql).fetch_many($exec);
+            let mut columns: Option<Vec<String>> = None;
+            while let Some(item) = stream.try_next().await? {
+                if let Either::Right(row) = item {
+                    let cols = columns.get_or_insert_with(|| {
+                        row.columns().iter().map(|c| c.name().to_string()).collect()
+                    });
+                    let cells: Vec<_> = (0..row.len()).map(|i| $decode(&row, i)).collect();
+                    ($f)(cols.as_slice(), cells.as_slice())?;
+                }
+            }
+            Ok::<Vec<String>, anyhow::Error>(columns.unwrap_or_default())
+        }
+        .await
+    };
 }
 
 /// Fetches every result of one raw statement through `$exec`, decoding
@@ -200,6 +223,70 @@ fn text_or_hex(bytes: &[u8]) -> String {
             }
             s
         }
+    }
+}
+
+fn hex_literal(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(3 + bytes.len() * 2);
+    s.push_str("X'");
+    for b in bytes {
+        s.push_str(&format!("{b:02X}"));
+    }
+    s.push('\'');
+    s
+}
+
+/// The value as an SQL literal that reads back exactly, for dumps.
+/// PostgreSQL's text form round-trips for every type, bytea included.
+fn literal_pg(row: &PgRow, i: usize) -> String {
+    quote_literal(DbKind::Postgres, decode_pg(row, i).as_deref())
+}
+
+fn literal_mysql(row: &MySqlRow, i: usize) -> String {
+    let Ok(raw) = row.try_get_raw(i) else {
+        return "NULL".into();
+    };
+    if raw.is_null() {
+        return "NULL".into();
+    }
+    let ty = raw.type_info().name().to_ascii_uppercase();
+    let Ok(bytes) = row.try_get_unchecked::<Vec<u8>, _>(i) else {
+        return "NULL".into();
+    };
+    let binary = ty.contains("BLOB") || ty.contains("BINARY") || ty == "BIT" || ty == "GEOMETRY";
+    match std::str::from_utf8(&bytes) {
+        Ok(text) if !binary => quote_literal(DbKind::MySql, Some(text)),
+        _ if bytes.is_empty() => "''".into(),
+        _ => hex_literal(&bytes),
+    }
+}
+
+fn literal_sqlite(row: &SqliteRow, i: usize) -> String {
+    let Ok(raw) = row.try_get_raw(i) else {
+        return "NULL".into();
+    };
+    if raw.is_null() {
+        return "NULL".into();
+    }
+    match raw.type_info().name().to_ascii_uppercase().as_str() {
+        "INTEGER" => row
+            .try_get_unchecked::<i64, _>(i)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| "NULL".into()),
+        "REAL" => match row.try_get_unchecked::<f64, _>(i) {
+            Ok(v) if v.is_finite() => format!("{v:?}"),
+            Ok(v) if v.is_nan() => "NULL".into(),
+            Ok(v) => (if v > 0.0 { "9e999" } else { "-9e999" }).into(),
+            Err(_) => "NULL".into(),
+        },
+        "BLOB" => row
+            .try_get_unchecked::<Vec<u8>, _>(i)
+            .map(|b| hex_literal(&b))
+            .unwrap_or_else(|_| "NULL".into()),
+        _ => quote_literal(
+            DbKind::Sqlite,
+            row.try_get_unchecked::<String, _>(i).ok().as_deref(),
+        ),
     }
 }
 
@@ -326,6 +413,7 @@ impl Database {
             kind: cfg.kind,
             pool,
             tunnel,
+            endpoint: (host, port),
         }))
     }
 
@@ -336,6 +424,39 @@ impl Database {
             Pool::MySql(p) => fetch_raw!(p, sql, decode_mysql),
             Pool::Sqlite(p) => fetch_raw!(p, sql, decode_sqlite),
         }
+    }
+
+    /// Calls `f` with the column names and values of every row `sql`
+    /// returns, one row at a time. Returns the column names.
+    pub async fn for_each_row<F>(&self, sql: &str, mut f: F) -> Result<Vec<String>>
+    where
+        F: FnMut(&[String], &[Cell]) -> Result<()> + Send,
+    {
+        match &self.pool {
+            Pool::Postgres(p) => stream_rows!(p, sql, decode_pg, &mut f),
+            Pool::MySql(p) => stream_rows!(p, sql, decode_mysql, &mut f),
+            Pool::Sqlite(p) => stream_rows!(p, sql, decode_sqlite, &mut f),
+        }
+    }
+
+    /// Like [`Database::for_each_row`], but each value comes as an SQL
+    /// literal that inserts back exactly (blobs as `X'..'`, numbers
+    /// unquoted on SQLite). Used by backups.
+    pub async fn for_each_row_literal<F>(&self, sql: &str, mut f: F) -> Result<Vec<String>>
+    where
+        F: FnMut(&[String], &[String]) -> Result<()> + Send,
+    {
+        match &self.pool {
+            Pool::Postgres(p) => stream_rows!(p, sql, literal_pg, &mut f),
+            Pool::MySql(p) => stream_rows!(p, sql, literal_mysql, &mut f),
+            Pool::Sqlite(p) => stream_rows!(p, sql, literal_sqlite, &mut f),
+        }
+    }
+
+    /// The host and port the database is reached on; for a tunnelled
+    /// connection, the tunnel's local end. Used by pg_dump and friends.
+    pub fn endpoint(&self) -> (String, u16) {
+        self.endpoint.clone()
     }
 
     /// Runs statements in order on one connection and reports each.

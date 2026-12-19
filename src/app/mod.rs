@@ -1,9 +1,11 @@
 //! The GUI: a welcome screen with saved connections, and a workspace per
 //! open connection with a table list, table tabs and SQL query tabs.
 
+mod backups;
 mod dialogs;
 mod grid;
 mod icons;
+mod pick;
 mod query_tab;
 mod table_tab;
 mod theme;
@@ -51,6 +53,7 @@ pub enum Event {
     Catalog(Result<tablerustin::complete::Catalog, String>),
     /// The server's databases and the current one.
     Databases(Result<(Vec<String>, String), String>),
+    Backups(backups::BackupEvent),
 }
 
 pub struct TableLoad {
@@ -81,6 +84,7 @@ impl Worker {
             .enable_all()
             .build()
             .expect("could not start the async runtime");
+        pick::init(rt.handle().clone());
         let (tx, rx) = channel();
         Self { rt, tx, rx, ctx }
     }
@@ -116,6 +120,13 @@ pub struct TableRustinApp {
     worker: Worker,
     welcome: Welcome,
     workspace: Option<Workspace>,
+    /// Held while this window runs scheduled backups, because no
+    /// background service is running.
+    scheduler: Option<tablerustin::backup::jobs::SchedulerLock>,
+    next_tick: std::time::Instant,
+    /// When to next offer the lock to an installed background service.
+    yield_at: std::time::Instant,
+    ticking: bool,
 }
 
 impl TableRustinApp {
@@ -124,6 +135,14 @@ impl TableRustinApp {
         // If the saved list cannot be read, back it up before starting empty,
         // so a later save does not destroy it.
         let (store, load_error) = match ConnectionStore::load_default() {
+            // Passwords saved by older versions are encrypted right away.
+            Ok(s) if s.has_plaintext_secrets() => {
+                let err = s
+                    .save()
+                    .err()
+                    .map(|e| format!("Could not encrypt the saved passwords: {}", err_text(e)));
+                (s, err)
+            }
             Ok(s) => (s, None),
             Err(e) => {
                 let path = ConnectionStore::default_path();
@@ -144,6 +163,10 @@ impl TableRustinApp {
             worker: Worker::new(cc.egui_ctx.clone()),
             welcome,
             workspace: None,
+            scheduler: None,
+            next_tick: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            yield_at: std::time::Instant::now(),
+            ticking: false,
         };
         // `tablerustin path/to/file.sqlite` opens that file straight away.
         if let Some(path) = std::env::args().nth(1).filter(|a| !a.starts_with('-')) {
@@ -176,6 +199,12 @@ impl TableRustinApp {
                         form.test_result = Some(result);
                     }
                 }
+                Event::Backups(e) => {
+                    if matches!(e, backups::BackupEvent::Scheduled(_)) {
+                        self.ticking = false;
+                    }
+                    self.welcome.backups.handle_event(e);
+                }
                 other => {
                     if let Some(ws) = &mut self.workspace {
                         ws.handle_event(other, &self.worker);
@@ -201,9 +230,41 @@ impl TableRustinApp {
     }
 }
 
+impl TableRustinApp {
+    /// Once a minute: run due backups here, unless the background service
+    /// (or another window) is already doing it.
+    fn schedule_tick(&mut self, ctx: &egui::Context) {
+        use tablerustin::backup::jobs::{self, SchedulerLock};
+        let now = std::time::Instant::now();
+        if now >= self.next_tick && !self.ticking {
+            self.next_tick = now + std::time::Duration::from_secs(60);
+            if self.scheduler.is_none() {
+                self.scheduler = SchedulerLock::try_acquire();
+            }
+            if self.scheduler.is_some() {
+                // Let a running service take over; if it does not pick
+                // the lock up, this window carries on.
+                if now >= self.yield_at && tablerustin::backup::jobs::service_running() {
+                    self.scheduler = None;
+                    self.yield_at = now + std::time::Duration::from_secs(600);
+                    self.next_tick = now + std::time::Duration::from_secs(15);
+                } else {
+                    self.ticking = true;
+                    self.worker.spawn(async {
+                        let runs = jobs::run_due_jobs(&jobs::notify_run).await;
+                        Event::Backups(backups::BackupEvent::Scheduled(runs))
+                    });
+                }
+            }
+        }
+        ctx.request_repaint_after(self.next_tick.saturating_duration_since(now));
+    }
+}
+
 impl eframe::App for TableRustinApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
+        self.schedule_tick(ui.ctx());
 
         if let Some(ws) = &mut self.workspace {
             ws.ui(ui, &self.worker);
@@ -225,7 +286,7 @@ impl eframe::App for TableRustinApp {
             return;
         }
 
-        if let Some(action) = self.welcome.ui(ui) {
+        if let Some(action) = self.welcome.ui(ui, &self.worker, self.scheduler.is_some()) {
             match action {
                 welcome::Action::Connect(cfg) => self.connect(cfg),
                 welcome::Action::Test(cfg) => {
