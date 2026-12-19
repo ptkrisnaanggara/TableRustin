@@ -265,7 +265,12 @@ impl TableTab {
         match result {
             Ok(n) => {
                 self.show_review = false;
-                self.status = Some(format!("Committed. {n} row(s) affected."));
+                // ClickHouse does not count the rows its mutations change.
+                self.status = Some(if self.kind == DbKind::ClickHouse && n == 0 {
+                    "Committed.".to_string()
+                } else {
+                    format!("Committed. {n} row(s) affected.")
+                });
                 self.load(worker, db, false);
             }
             Err(e) => {

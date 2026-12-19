@@ -192,18 +192,19 @@ pub async fn run_builtin(db: &Database, script: &str) -> Result<RestoreReport> {
         bail!("The file has no SQL statements.");
     }
     match db.kind {
-        DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb => {
+        DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb | DbKind::MsSql => {
             db.run_transaction(statements).await?;
         }
-        DbKind::MySql => {
+        DbKind::MySql | DbKind::ClickHouse => {
             let outcomes = db.run_script(statements).await;
             if let Some((i, o)) = outcomes.iter().enumerate().find(|(_, o)| o.result.is_err()) {
                 bail!(
-                    "Statement {} of {n} failed: {}\n\nWhile running: {}\n\nThe {} statements before it were applied (MySQL cannot roll back table changes).",
+                    "Statement {} of {n} failed: {}\n\nWhile running: {}\n\nThe {} statements before it were applied ({} cannot roll back table changes).",
                     i + 1,
                     o.result.as_ref().err().cloned().unwrap_or_default(),
                     short(&o.sql),
-                    i
+                    i,
+                    db.engine.label()
                 );
             }
         }

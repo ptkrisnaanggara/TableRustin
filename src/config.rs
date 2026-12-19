@@ -14,6 +14,8 @@ pub enum DbKind {
     MySql,
     Sqlite,
     DuckDb,
+    MsSql,
+    ClickHouse,
 }
 
 impl DbKind {
@@ -23,6 +25,8 @@ impl DbKind {
             DbKind::MySql => "MySQL",
             DbKind::Sqlite => "SQLite",
             DbKind::DuckDb => "DuckDB",
+            DbKind::MsSql => "SQL Server",
+            DbKind::ClickHouse => "ClickHouse",
         }
     }
 }
@@ -40,16 +44,20 @@ pub enum Engine {
     Sqlite,
     LibSql,
     DuckDb,
+    SqlServer,
+    ClickHouse,
 }
 
 impl Engine {
     /// In the order the picker shows them.
-    pub const ALL: [Engine; 10] = [
+    pub const ALL: [Engine; 12] = [
         Engine::Postgres,
         Engine::MySql,
         Engine::MariaDb,
+        Engine::SqlServer,
         Engine::Sqlite,
         Engine::DuckDb,
+        Engine::ClickHouse,
         Engine::LibSql,
         Engine::CockroachDb,
         Engine::Redshift,
@@ -65,6 +73,8 @@ impl Engine {
             Engine::MySql | Engine::MariaDb | Engine::SingleStore => DbKind::MySql,
             Engine::Sqlite | Engine::LibSql => DbKind::Sqlite,
             Engine::DuckDb => DbKind::DuckDb,
+            Engine::SqlServer => DbKind::MsSql,
+            Engine::ClickHouse => DbKind::ClickHouse,
         }
     }
 
@@ -75,6 +85,8 @@ impl Engine {
             DbKind::MySql => Engine::MySql,
             DbKind::Sqlite => Engine::Sqlite,
             DbKind::DuckDb => Engine::DuckDb,
+            DbKind::MsSql => Engine::SqlServer,
+            DbKind::ClickHouse => Engine::ClickHouse,
         }
     }
 
@@ -90,6 +102,8 @@ impl Engine {
             Engine::Sqlite => "SQLite",
             Engine::LibSql => "LibSQL",
             Engine::DuckDb => "DuckDB",
+            Engine::SqlServer => "SQL Server",
+            Engine::ClickHouse => "ClickHouse",
         }
     }
 
@@ -106,6 +120,8 @@ impl Engine {
             Engine::Sqlite => "Lt",
             Engine::LibSql => "Ls",
             Engine::DuckDb => "Dk",
+            Engine::SqlServer => "Ms",
+            Engine::ClickHouse => "Ch",
         }
     }
 
@@ -122,6 +138,8 @@ impl Engine {
             Engine::Sqlite => [15, 128, 204],
             Engine::LibSql => [20, 160, 140],
             Engine::DuckDb => [214, 170, 0],
+            Engine::SqlServer => [196, 44, 44],
+            Engine::ClickHouse => [250, 204, 21],
         }
     }
 
@@ -138,6 +156,8 @@ impl Engine {
             Engine::Sqlite => "Local file",
             Engine::LibSql => "Turso or sqld over HTTP",
             Engine::DuckDb => "Local file",
+            Engine::SqlServer => "Server",
+            Engine::ClickHouse => "HTTP interface",
         }
     }
 
@@ -152,6 +172,12 @@ impl Engine {
             }
             Engine::Sqlite | Engine::DuckDb => "Opens a database file on this computer.",
             Engine::LibSql => "A Turso database or your own sqld server, by URL and auth token.",
+            Engine::SqlServer => {
+                "SQL Server 2017 or newer, or Azure SQL, with a SQL login. Optionally over SSH."
+            }
+            Engine::ClickHouse => {
+                "Over the HTTP interface (port 8123, or 8443 with HTTPS). Optionally over SSH."
+            }
             Engine::Postgres | Engine::MySql | Engine::MariaDb => {
                 "Host, port, user and password, optionally over an SSH tunnel."
             }
@@ -164,6 +190,8 @@ impl Engine {
             Engine::Redshift => 5439,
             Engine::CockroachDb => 26257,
             Engine::MySql | Engine::MariaDb | Engine::SingleStore => 3306,
+            Engine::SqlServer => 1433,
+            Engine::ClickHouse => 8123,
             Engine::Sqlite | Engine::LibSql | Engine::DuckDb => 0,
         }
     }
@@ -175,6 +203,8 @@ impl Engine {
             Engine::Redshift => ("awsuser", "dev"),
             Engine::CockroachDb => ("root", "defaultdb"),
             Engine::MySql | Engine::MariaDb | Engine::SingleStore => ("root", ""),
+            Engine::SqlServer => ("sa", "master"),
+            Engine::ClickHouse => ("default", "default"),
             Engine::Sqlite | Engine::LibSql | Engine::DuckDb => ("", ""),
         }
     }
@@ -222,7 +252,11 @@ impl Engine {
     pub fn native_backup(self) -> bool {
         !matches!(
             self,
-            Engine::Redshift | Engine::CockroachDb | Engine::LibSql
+            Engine::Redshift
+                | Engine::CockroachDb
+                | Engine::LibSql
+                | Engine::SqlServer
+                | Engine::ClickHouse
         )
     }
 }
@@ -317,6 +351,13 @@ pub struct ConnectionConfig {
     pub safe_mode: SafeMode,
     /// Optional SSH tunnel to reach the server (not used for SQLite).
     pub ssh: crate::ssh::SshConfig,
+    /// SQL Server: accept the server's certificate without checking it
+    /// (servers that only have a self-signed one).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trust_server_cert: bool,
+    /// ClickHouse: talk HTTPS instead of HTTP.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub https: bool,
 }
 
 impl Default for ConnectionConfig {
@@ -349,6 +390,8 @@ impl ConnectionConfig {
             tag: Tag::Local,
             safe_mode: SafeMode::Off,
             ssh: crate::ssh::SshConfig::default(),
+            trust_server_cert: false,
+            https: false,
         }
     }
 

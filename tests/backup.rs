@@ -8,6 +8,8 @@
 //! - `TABLERUSTIN_TEST_FTP` = `host:port:user:password`
 //! - `TABLERUSTIN_TEST_COCKROACH` = like PostgreSQL
 //! - `TABLERUSTIN_TEST_LIBSQL` = the sqld URL (the database is wiped)
+//! - `TABLERUSTIN_TEST_MSSQL` / `TABLERUSTIN_TEST_CLICKHOUSE` = like PostgreSQL
+//!   (ClickHouse on its HTTP port)
 
 use std::path::Path;
 
@@ -98,6 +100,41 @@ async fn seed(db: &Database) {
              INSERT INTO orders (customer_id, total, note) VALUES (1, 150.00, 'first'), (1, 20, NULL), (3, 101, '✓ unicode');
              DELETE FROM orders WHERE id = 2;"
         }
+        DbKind::MsSql => {
+            "DROP VIEW IF EXISTS big_orders; DROP TABLE IF EXISTS orders; DROP TABLE IF EXISTS customers;
+             CREATE TABLE customers (id int IDENTITY(1,1) PRIMARY KEY, name nvarchar(200) NOT NULL,
+               email nvarchar(200) UNIQUE, born date, meta nvarchar(max), balance decimal(10,2) DEFAULT 0,
+               vip bit DEFAULT 0, photo varbinary(max), seen datetime DEFAULT GETDATE(),
+               label AS (UPPER(name)), ver rowversion);
+             CREATE TABLE orders (id bigint IDENTITY(1,1) PRIMARY KEY,
+               customer_id int NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+               total decimal(10,2) CHECK (total >= 0), note nvarchar(max), placed datetime2 DEFAULT SYSDATETIME());
+             CREATE INDEX orders_customer_idx ON orders(customer_id);
+             CREATE VIEW big_orders AS SELECT * FROM orders WHERE total > 100;
+             INSERT INTO customers (name, email, born, meta, balance, vip, photo, seen) VALUES
+               (N'Zoë O''Brien', 'zoe@example.com', '1990-02-03', N'{\"tier\": \"gold\"}', 12.50, 1, 0x00ff10, '2024-01-02T03:04:05.997'),
+               (N'Bob \"Tables\"; DROP', NULL, NULL, NULL, 0, 0, NULL, NULL),
+               (N'line' + CHAR(10) + N'break' + CHAR(9) + N'tab \\ slash', 'c@example.com', NULL, N'[1,2]', -3.25, 0, 0x, NULL);
+             INSERT INTO orders (customer_id, total, note) VALUES (1, 150.00, N'first'), (1, 20, NULL), (3, 101, N'✓ unicode');
+             DELETE FROM orders WHERE id = 2;"
+        }
+        DbKind::ClickHouse => {
+            "DROP VIEW IF EXISTS big_orders; DROP TABLE IF EXISTS orders; DROP TABLE IF EXISTS customers;
+             CREATE TABLE customers (id UInt32, name String, email Nullable(String), born Nullable(Date),
+               meta Nullable(String), balance Decimal(10,2) DEFAULT 0, vip Bool DEFAULT false,
+               photo Nullable(String), tags Array(String), attrs Map(String, UInt8))
+               ENGINE = MergeTree ORDER BY id;
+             CREATE TABLE orders (id UInt64, customer_id UInt32, total Decimal(10,2), note Nullable(String),
+               placed DateTime DEFAULT now(), INDEX orders_customer_idx customer_id TYPE minmax GRANULARITY 1)
+               ENGINE = MergeTree ORDER BY id;
+             CREATE VIEW big_orders AS SELECT * FROM orders WHERE total > 100;
+             INSERT INTO customers (id, name, email, born, meta, balance, vip, photo, tags, attrs) VALUES
+               (1, 'Zoë O''Brien', 'zoe@example.com', '1990-02-03', '{\"tier\": \"gold\"}', 12.50, true, unhex('00ff10'), ['a', 'b,c'], {'k': 1}),
+               (2, 'Bob \"Tables\"; DROP', NULL, NULL, NULL, 0, false, NULL, [], {}),
+               (3, 'line\\nbreak\\ttab \\\\ slash', 'c@example.com', NULL, '[1,2]', -3.25, false, '', ['(x)'], {});
+             INSERT INTO orders (id, customer_id, total, note) VALUES (1, 1, 150.00, 'first'), (2, 1, 20, NULL), (3, 3, 101, '✓ unicode');
+             DELETE FROM orders WHERE id = 2;"
+        }
         DbKind::Sqlite => {
             "DROP VIEW IF EXISTS big_orders; DROP TABLE IF EXISTS orders; DROP TABLE IF EXISTS customers;
              CREATE TABLE customers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT UNIQUE,
@@ -129,6 +166,8 @@ async fn snapshot(db: &Database) -> String {
     let photo = match db.kind {
         DbKind::Postgres => "encode(photo, 'hex')",
         DbKind::DuckDb => "hex(photo), tags",
+        DbKind::MsSql => "CONVERT(varchar(max), photo, 2), seen, label",
+        DbKind::ClickHouse => "hex(photo), tags, attrs",
         _ => "hex(photo)",
     };
     let queries = [
@@ -154,6 +193,18 @@ async fn snapshot(db: &Database) -> String {
 /// Checks behaviour that only survives if constraints and counters were
 /// restored too.
 async fn check_constraints(db: &Database) {
+    if db.kind == DbKind::ClickHouse {
+        // No counters, keys or unique constraints: only the index.
+        let idx = db
+            .indexes(&tablerustin::sql::TableRef::new(None, "orders"))
+            .await
+            .unwrap();
+        assert!(
+            idx.iter().any(|i| i.name == "orders_customer_idx"),
+            "index missing: {idx:?}"
+        );
+        return;
+    }
     // The counter continues after the highest id.
     db.run("INSERT INTO orders (customer_id, total, note) VALUES (2, 5, 'after restore')")
         .await
@@ -185,6 +236,7 @@ async fn check_constraints(db: &Database) {
             match db.kind {
                 DbKind::Postgres => Some("public"),
                 DbKind::DuckDb => Some("main"),
+                DbKind::MsSql => Some("dbo"),
                 _ => None,
             },
             "orders",
@@ -206,7 +258,13 @@ async fn round_trip(cfg: &ConnectionConfig, format: BackupFormat, dir: &Path) {
     assert!(stats.bytes > 0);
 
     // Wreck the database, then restore over the wreckage.
-    let wreck = "UPDATE customers SET name = 'changed'; DELETE FROM orders; DROP VIEW big_orders";
+    let wreck = match db.kind {
+        DbKind::ClickHouse => {
+            "ALTER TABLE customers UPDATE name = 'changed' WHERE 1 SETTINGS mutations_sync = 2; \
+             TRUNCATE TABLE orders; DROP VIEW big_orders"
+        }
+        _ => "UPDATE customers SET name = 'changed'; DELETE FROM orders; DROP VIEW big_orders",
+    };
     for o in db
         .run_script(tablerustin::sql::split_statements(db.kind, wreck))
         .await
@@ -378,6 +436,53 @@ async fn mysql_round_trips() {
     if tablerustin::backup::dump::find_tool(&["mysqldump", "mariadb-dump"]).is_some() {
         round_trip(&cfg, BackupFormat::Native, dir.path()).await;
     }
+}
+
+#[tokio::test]
+async fn mssql_round_trips() {
+    let Some(mut cfg) = server("TABLERUSTIN_TEST_MSSQL", DbKind::MsSql) else {
+        return;
+    };
+    cfg.trust_server_cert = true;
+    let dir = tempfile::tempdir().unwrap();
+    round_trip(&cfg, BackupFormat::Sql, dir.path()).await;
+    // The unique constraint comes back as a constraint, not an index.
+    let db = Database::connect(&cfg).await.unwrap();
+    let idx = db
+        .indexes(&tablerustin::sql::TableRef::new(Some("dbo"), "customers"))
+        .await
+        .unwrap();
+    assert!(
+        idx.iter().all(|i| i.constraint) && idx.len() == 2,
+        "{idx:?}"
+    );
+    assert_eq!(
+        BackupFormat::available(Engine::SqlServer),
+        [BackupFormat::Sql]
+    );
+}
+
+#[tokio::test]
+async fn clickhouse_round_trips() {
+    let Some(cfg) = server("TABLERUSTIN_TEST_CLICKHOUSE", DbKind::ClickHouse) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    round_trip(&cfg, BackupFormat::Sql, dir.path()).await;
+    // The backup does not name the database, so it restores into another.
+    let db = Database::connect(&cfg).await.unwrap();
+    let before = snapshot(&db).await;
+    db.run("CREATE DATABASE IF NOT EXISTS tr_copy")
+        .await
+        .unwrap();
+    let mut other = cfg.clone();
+    other.database = "tr_copy".into();
+    let copy = Database::connect(&other).await.unwrap();
+    restore_file(&copy, &other, &dir.path().join("backup.sql.gz"))
+        .await
+        .unwrap();
+    assert_eq!(snapshot(&copy).await, before);
+    db.run("DROP DATABASE tr_copy").await.unwrap();
 }
 
 async fn destination_round_trip(dest: Destination) {

@@ -37,7 +37,8 @@ impl TableRef {
 /// Quotes an identifier (table or column name).
 pub fn quote_ident(kind: DbKind, ident: &str) -> String {
     match kind {
-        DbKind::MySql => format!("`{}`", ident.replace('`', "``")),
+        DbKind::MySql | DbKind::ClickHouse => format!("`{}`", ident.replace('`', "``")),
+        DbKind::MsSql => format!("[{}]", ident.replace(']', "]]")),
         DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb => {
             format!("\"{}\"", ident.replace('"', "\"\""))
         }
@@ -48,11 +49,17 @@ pub fn quote_ident(kind: DbKind, ident: &str) -> String {
 pub fn quote_literal(kind: DbKind, value: Option<&str>) -> String {
     let Some(v) = value else { return "NULL".into() };
     let mut escaped = v.replace('\'', "''");
-    if kind == DbKind::MySql {
-        // MySQL treats backslash as an escape character inside literals by default.
-        escaped = escaped.replace('\\', "\\\\");
+    match kind {
+        // MySQL and ClickHouse treat backslash as an escape character
+        // inside literals.
+        DbKind::MySql | DbKind::ClickHouse => {
+            escaped = escaped.replace('\\', "\\\\");
+            format!("'{escaped}'")
+        }
+        // N'...' keeps characters outside the database's code page.
+        DbKind::MsSql => format!("N'{escaped}'"),
+        _ => format!("'{escaped}'"),
     }
-    format!("'{escaped}'")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,12 +135,23 @@ impl Filter {
         let col = quote_ident(kind, &self.column);
         // Pattern operators on PostgreSQL need text, whatever the column type.
         let pg_like = matches!(kind, DbKind::Postgres | DbKind::DuckDb);
-        let text_col = if pg_like {
-            format!("CAST({col} AS TEXT)")
-        } else {
-            col.clone()
+        let text_col = match kind {
+            _ if pg_like => format!("CAST({col} AS TEXT)"),
+            DbKind::MsSql => format!("CAST({col} AS NVARCHAR(MAX))"),
+            DbKind::ClickHouse => format!("toString({col})"),
+            _ => col.clone(),
         };
-        let like = if pg_like { "ILIKE" } else { "LIKE" };
+        let like = if pg_like || kind == DbKind::ClickHouse {
+            "ILIKE"
+        } else {
+            "LIKE"
+        };
+        // SQL Server has no default escape character for LIKE.
+        let escape = if kind == DbKind::MsSql {
+            " ESCAPE '\\'"
+        } else {
+            ""
+        };
         let lit = |v: &str| quote_literal(kind, Some(v));
         let list = || {
             self.value
@@ -142,7 +160,11 @@ impl Filter {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let contains = format!("%{}%", escape_like(&self.value));
+        let mut contains = format!("%{}%", escape_like(&self.value));
+        if kind == DbKind::MsSql {
+            // `[` opens a character class in SQL Server patterns.
+            contains = format!("%{}%", escape_like(&self.value).replace('[', "\\["));
+        }
         match self.op {
             FilterOp::Eq => format!("{col} = {}", lit(&self.value)),
             FilterOp::NotEq => format!("{col} <> {}", lit(&self.value)),
@@ -150,8 +172,10 @@ impl Filter {
             FilterOp::Gt => format!("{col} > {}", lit(&self.value)),
             FilterOp::LtEq => format!("{col} <= {}", lit(&self.value)),
             FilterOp::GtEq => format!("{col} >= {}", lit(&self.value)),
-            FilterOp::Contains => format!("{text_col} {like} {}", lit(&contains)),
-            FilterOp::NotContains => format!("{text_col} NOT {like} {}", lit(&contains)),
+            FilterOp::Contains => format!("{text_col} {like} {}{escape}", lit(&contains)),
+            FilterOp::NotContains => {
+                format!("{text_col} NOT {like} {}{escape}", lit(&contains))
+            }
             FilterOp::Like => format!("{text_col} LIKE {}", lit(&self.value)),
             FilterOp::NotLike => format!("{text_col} NOT LIKE {}", lit(&self.value)),
             FilterOp::In => format!("{col} IN ({})", list()),
@@ -210,6 +234,20 @@ pub fn select_sql(kind: DbKind, table: &TableRef, b: &Browse) -> String {
             quote_ident(kind, col),
             if *asc { "ASC" } else { "DESC" }
         ));
+    }
+    if kind == DbKind::MsSql {
+        // OFFSET ... FETCH needs an ORDER BY; (SELECT NULL) keeps the
+        // server's own order.
+        if b.limit > 0 {
+            if b.order_by.is_none() {
+                sql.push_str(" ORDER BY (SELECT NULL)");
+            }
+            sql.push_str(&format!(
+                " OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+                b.offset, b.limit
+            ));
+        }
+        return sql;
     }
     if b.limit > 0 {
         sql.push_str(&format!(" LIMIT {} OFFSET {}", b.limit, b.offset));
@@ -272,10 +310,19 @@ pub fn edit_sql(kind: DbKind, table: &TableRef, edit: &RowEdit) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("UPDATE {t} SET {set} WHERE {};", key_condition(kind, key))
+            match kind {
+                // A mutation; mutations_sync makes it finish before the
+                // statement returns, so the grid reloads the new values.
+                DbKind::ClickHouse => format!(
+                    "ALTER TABLE {t} UPDATE {set} WHERE {} SETTINGS mutations_sync = 2;",
+                    key_condition(kind, key)
+                ),
+                _ => format!("UPDATE {t} SET {set} WHERE {};", key_condition(kind, key)),
+            }
         }
         RowEdit::Insert { values } if values.is_empty() => match kind {
             DbKind::MySql => format!("INSERT INTO {t} () VALUES ();"),
+            DbKind::ClickHouse => format!("INSERT INTO {t} FORMAT JSONEachRow {{}}"),
             _ => format!("INSERT INTO {t} DEFAULT VALUES;"),
         },
         RowEdit::Insert { values } => {
@@ -320,6 +367,13 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                     .collect::<String>()
                     .to_ascii_uppercase();
                 let block = || has_body(&cur);
+                // SQL Server's batch separator: GO alone on its line.
+                if kind == DbKind::MsSql && word == "GO" && alone_on_line(&chars, start, i) {
+                    push_statement(&mut out, &cur);
+                    cur.clear();
+                    depth = 0;
+                    continue;
+                }
                 match word.as_str() {
                     "BEGIN" if block() => depth += 1,
                     "CASE" if depth > 0 => depth += 1,
@@ -342,6 +396,24 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                     _ => {}
                 }
                 cur.extend(&chars[start..i]);
+            }
+            '[' if kind == DbKind::MsSql => {
+                // [quoted identifier], with ]] for a literal bracket.
+                cur.push(c);
+                i += 1;
+                while i < chars.len() {
+                    cur.push(chars[i]);
+                    if chars[i] == ']' {
+                        if chars.get(i + 1) == Some(&']') {
+                            cur.push(']');
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                i += 1;
             }
             '\'' | '"' | '`' => {
                 cur.push(c);
@@ -435,6 +507,20 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
     }
     push_statement(&mut out, &cur);
     out
+}
+
+/// Whether only blanks surround `chars[start..end]` on its line.
+fn alone_on_line(chars: &[char], start: usize, end: usize) -> bool {
+    let before = chars[..start]
+        .iter()
+        .rev()
+        .take_while(|c| **c != '\n')
+        .all(|c| c.is_whitespace());
+    let after = chars[end..]
+        .iter()
+        .take_while(|c| **c != '\n')
+        .all(|c| c.is_whitespace());
+    before && after
 }
 
 /// Whether the statement so far creates a trigger or routine, whose body

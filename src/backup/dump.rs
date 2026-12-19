@@ -61,6 +61,7 @@ impl BackupFormat {
             (BackupFormat::Native, DbKind::MySql) => "mysqldump",
             (BackupFormat::Native, DbKind::Sqlite) => "Database file",
             (BackupFormat::Native, DbKind::DuckDb) => "Database file",
+            (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse) => "Not available",
         }
     }
 
@@ -71,6 +72,7 @@ impl BackupFormat {
             (BackupFormat::Native, DbKind::MySql) => "sql.gz",
             (BackupFormat::Native, DbKind::Sqlite) => "sqlite",
             (BackupFormat::Native, DbKind::DuckDb) => "duckdb",
+            (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse) => "sql.gz",
         }
     }
 
@@ -91,6 +93,16 @@ impl BackupFormat {
             }
             (BackupFormat::Native, DbKind::DuckDb) => {
                 "A copy of the database in a new DuckDB file (COPY FROM DATABASE)."
+            }
+            (BackupFormat::Sql, DbKind::MsSql) => {
+                "Tables, data, keys, indexes, constraints and views, written by TableRustin. \
+                 Procedures, functions and triggers are not included."
+            }
+            (BackupFormat::Sql, DbKind::ClickHouse) => {
+                "Tables (with their engine and settings), data and views, written by TableRustin."
+            }
+            (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse) => {
+                "TableRustin has no native backup for this engine."
             }
             (BackupFormat::Native, DbKind::Postgres) => {
                 "Runs pg_dump (custom format). Needs the PostgreSQL client tools installed."
@@ -209,6 +221,9 @@ pub async fn backup_to_file(
         }
         (BackupFormat::Native, DbKind::Postgres) => pg_dump(db, cfg, path).await?,
         (BackupFormat::Native, DbKind::MySql) => mysqldump(db, cfg, path).await?,
+        (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse) => {
+            unreachable!("no native backup")
+        }
     };
     stats.bytes = std::fs::metadata(path)?.len();
     Ok(stats)
@@ -221,6 +236,8 @@ pub async fn current_database(db: &Database) -> Result<String> {
         DbKind::MySql => "SELECT DATABASE()",
         DbKind::Sqlite => return Ok("main".into()),
         DbKind::DuckDb => "SELECT current_database()",
+        DbKind::MsSql => "SELECT DB_NAME()",
+        DbKind::ClickHouse => "SELECT currentDatabase()",
     };
     db.run(sql)
         .await?
@@ -248,6 +265,8 @@ pub async fn write_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
         DbKind::MySql => mysql_sql(db, out).await,
         DbKind::Postgres => pg_sql(db, out).await,
         DbKind::DuckDb => duck_sql(db, out).await,
+        DbKind::MsSql => mssql_sql(db, out).await,
+        DbKind::ClickHouse => clickhouse_sql(db, out).await,
     }
 }
 
@@ -360,11 +379,35 @@ async fn insert_rows(
     out: Out<'_>,
     stats: &mut DumpStats,
 ) -> Result<()> {
-    const BATCH: usize = 200;
+    insert_columns(db, table, None, out, stats).await
+}
+
+/// Like [`insert_rows`], for only some columns (`None`: all of them).
+async fn insert_columns(
+    db: &Database,
+    table: &TableRef,
+    columns: Option<&[String]>,
+    out: Out<'_>,
+    stats: &mut DumpStats,
+) -> Result<()> {
     let kind = db.kind;
+    // Every ClickHouse INSERT makes a new part on disk: fewer, bigger
+    // ones. SQL Server takes at most 1000 rows in one VALUES list.
+    let batch_size: usize = match kind {
+        DbKind::ClickHouse => 10_000,
+        _ => 200,
+    };
     let qualified = table.qualified(kind);
+    let select = match columns {
+        Some(cols) => cols
+            .iter()
+            .map(|c| quote_ident(kind, c))
+            .collect::<Vec<_>>()
+            .join(", "),
+        None => "*".into(),
+    };
     let mut header = String::new();
-    let mut batch: Vec<String> = Vec::with_capacity(BATCH);
+    let mut batch: Vec<String> = Vec::with_capacity(batch_size);
     let mut rows = 0u64;
     let flush = |out: &mut (dyn Write + Send), header: &str, batch: &mut Vec<String>| {
         if batch.is_empty() {
@@ -375,7 +418,7 @@ async fn insert_rows(
         Ok(())
     };
     db.for_each_row_literal(
-        &format!("SELECT * FROM {qualified}"),
+        &format!("SELECT {select} FROM {qualified}"),
         |cols, values: &[String]| {
             if header.is_empty() {
                 let names: Vec<String> = cols.iter().map(|c| quote_ident(kind, c)).collect();
@@ -383,7 +426,7 @@ async fn insert_rows(
             }
             batch.push(format!("({})", values.join(", ")));
             rows += 1;
-            if batch.len() >= BATCH {
+            if batch.len() >= batch_size {
                 flush(&mut *out, &header, &mut batch)?;
             }
             Ok(())
@@ -482,6 +525,343 @@ fn strip_definer(ddl: &str) -> String {
         .or_else(|| rest.find(" VIEW"))
         .unwrap_or(0);
     format!("{}{}", &ddl[..start], rest[end..].trim_start())
+}
+
+// ---- SQL Server -------------------------------------------------------------
+
+/// A column of a SQL Server table, with what CREATE TABLE needs.
+struct MsColumn {
+    name: String,
+    ty: String,
+    nullable: bool,
+    default: Option<String>,
+    /// Seed and increment.
+    identity: Option<(String, String)>,
+    /// The expression of a computed column.
+    computed: Option<String>,
+    /// rowversion: set by the server, cannot be inserted.
+    rowversion: bool,
+}
+
+async fn mssql_columns(db: &Database, table: &TableRef) -> Result<Vec<MsColumn>> {
+    let k = DbKind::MsSql;
+    let rs = db
+        .run(&format!(
+            "SELECT c.name, {}, c.is_nullable, OBJECT_DEFINITION(c.default_object_id), \
+             CAST(ic.seed_value AS nvarchar(40)), CAST(ic.increment_value AS nvarchar(40)), \
+             cc.definition, CAST(IIF(t.name = 'timestamp', 1, 0) AS bit) \
+             FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id \
+             LEFT JOIN sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id \
+             LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
+             WHERE c.object_id = OBJECT_ID({}) ORDER BY c.column_id",
+            crate::mssql::TYPE_SQL,
+            quote_literal(k, Some(&table.qualified(k)))
+        ))
+        .await?;
+    Ok(rs
+        .rows
+        .into_iter()
+        .map(|r| MsColumn {
+            name: r[0].clone().unwrap_or_default(),
+            ty: r[1].clone().unwrap_or_default(),
+            nullable: r[2].as_deref() == Some("1"),
+            default: r[3].clone(),
+            identity: r[4].clone().zip(r[5].clone()),
+            computed: r[6].clone(),
+            rowversion: r[7].as_deref() == Some("1"),
+        })
+        .collect())
+}
+
+/// CREATE TABLE (or the view's definition) for a SQL Server table: SQL
+/// Server cannot print it, so it is rebuilt from the catalog.
+pub async fn mssql_create_table(db: &Database, table: &TableRef) -> Result<String> {
+    let k = DbKind::MsSql;
+    let name = quote_literal(k, Some(&table.qualified(k)));
+    let view = db
+        .run(&format!("SELECT OBJECT_DEFINITION(OBJECT_ID({name}))"))
+        .await?;
+    if let Some(def) = view.cell(0, 0) {
+        return Ok(statement(def));
+    }
+    let columns = mssql_columns(db, table).await?;
+    let mut lines: Vec<String> = columns
+        .iter()
+        .map(|c| {
+            let col = quote_ident(k, &c.name);
+            if let Some(expr) = &c.computed {
+                return format!("  {col} AS {expr}");
+            }
+            let mut l = format!("  {col} {}", c.ty);
+            if let Some((seed, step)) = &c.identity {
+                l.push_str(&format!(" IDENTITY({seed}, {step})"));
+            }
+            l.push_str(if c.nullable { " NULL" } else { " NOT NULL" });
+            if let Some(d) = &c.default {
+                l.push_str(&format!(" DEFAULT {d}"));
+            }
+            l
+        })
+        .collect();
+    let pk = db
+        .run(&format!(
+            "SELECT kc.name, c.name FROM sys.key_constraints kc \
+             JOIN sys.index_columns ic ON ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id \
+             JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+             WHERE kc.parent_object_id = OBJECT_ID({name}) AND kc.type = 'PK' ORDER BY ic.key_ordinal"
+        ))
+        .await?;
+    if let Some(first) = pk.rows.first() {
+        let cols: Vec<String> = pk
+            .rows
+            .iter()
+            .map(|r| quote_ident(k, r[1].as_deref().unwrap_or("")))
+            .collect();
+        lines.push(format!(
+            "  CONSTRAINT {} PRIMARY KEY ({})",
+            quote_ident(k, first[0].as_deref().unwrap_or("")),
+            cols.join(", ")
+        ));
+    }
+    Ok(format!(
+        "CREATE TABLE {} (\n{}\n);",
+        table.qualified(k),
+        lines.join(",\n")
+    ))
+}
+
+async fn mssql_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
+    let k = DbKind::MsSql;
+    let mut stats = DumpStats::default();
+    let all = db.tables().await?;
+    let tables: Vec<TableRef> = all
+        .iter()
+        .filter(|t| !t.is_view)
+        .map(|t| t.table_ref())
+        .collect();
+    let views = db
+        .run(
+            "SELECT OBJECT_SCHEMA_NAME(object_id), name, OBJECT_DEFINITION(object_id) \
+             FROM sys.views WHERE is_ms_shipped = 0 ORDER BY create_date, object_id",
+        )
+        .await?;
+    let id = |t: &TableRef| format!("OBJECT_ID({})", quote_literal(k, Some(&t.qualified(k))));
+
+    // Foreign keys between the tables first, so they can be dropped in
+    // any order. One batch: the variable lives only within it, so its
+    // statements end without semicolons.
+    if !tables.is_empty() {
+        let ids = tables.iter().map(id).collect::<Vec<_>>().join(", ");
+        writeln!(
+            out,
+            "DECLARE @drop_fks nvarchar(max) = N'' \
+             SELECT @drop_fks = @drop_fks + N'ALTER TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(parent_object_id)) \
+             + N'.' + QUOTENAME(OBJECT_NAME(parent_object_id)) + N' DROP CONSTRAINT ' + QUOTENAME(name) + N'; ' \
+             FROM sys.foreign_keys WHERE referenced_object_id IN ({ids}) OR parent_object_id IN ({ids}) \
+             EXEC sp_executesql @drop_fks;"
+        )?;
+    }
+    let field = |r: &Vec<Option<String>>, i: usize| r[i].clone().unwrap_or_default();
+    for r in views.rows.iter().rev() {
+        writeln!(
+            out,
+            "DROP VIEW IF EXISTS {};",
+            TableRef::new(Some(&field(r, 0)), &field(r, 1)).qualified(k)
+        )?;
+    }
+    for t in &tables {
+        writeln!(out, "DROP TABLE IF EXISTS {};", t.qualified(k))?;
+    }
+
+    for t in &tables {
+        writeln!(out, "\n-- Table {}", t.qualified(k))?;
+        writeln!(out, "{}", mssql_create_table(db, t).await?)?;
+        let columns = mssql_columns(db, t).await?;
+        let insertable: Vec<String> = columns
+            .iter()
+            .filter(|c| c.computed.is_none() && !c.rowversion)
+            .map(|c| c.name.clone())
+            .collect();
+        let identity = columns.iter().any(|c| c.identity.is_some());
+        if identity {
+            writeln!(out, "SET IDENTITY_INSERT {} ON;", t.qualified(k))?;
+        }
+        insert_columns(db, t, Some(&insertable), out, &mut stats).await?;
+        if identity {
+            writeln!(out, "SET IDENTITY_INSERT {} OFF;", t.qualified(k))?;
+        }
+        stats.tables += 1;
+    }
+    writeln!(out)?;
+
+    for t in &tables {
+        let name = id(t);
+        let indexes = db
+            .run(&format!(
+                "SELECT i.name, i.is_unique, \
+                 STRING_AGG(CAST(QUOTENAME(c.name) AS nvarchar(max)) + IIF(ic.is_descending_key = 1, ' DESC', ''), ', ') \
+                 WITHIN GROUP (ORDER BY ic.key_ordinal), i.filter_definition, i.is_unique_constraint \
+                 FROM sys.indexes i \
+                 JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                   AND ic.is_included_column = 0 \
+                 JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+                 WHERE i.object_id = {name} AND i.is_primary_key = 0 AND i.type > 0 \
+                 GROUP BY i.name, i.is_unique, i.filter_definition, i.is_unique_constraint ORDER BY i.name"
+            ))
+            .await?;
+        for r in &indexes.rows {
+            if field(r, 4) == "1" {
+                writeln!(
+                    out,
+                    "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({});",
+                    t.qualified(k),
+                    quote_ident(k, &field(r, 0)),
+                    field(r, 2)
+                )?;
+                continue;
+            }
+            let unique = if field(r, 1) == "1" { "UNIQUE " } else { "" };
+            let filter = r[3]
+                .as_deref()
+                .map(|f| format!(" WHERE {f}"))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "CREATE {unique}INDEX {} ON {} ({}){filter};",
+                quote_ident(k, &field(r, 0)),
+                t.qualified(k),
+                field(r, 2)
+            )?;
+        }
+        let checks = db
+            .run(&format!(
+                "SELECT name, definition FROM sys.check_constraints WHERE parent_object_id = {name} ORDER BY name"
+            ))
+            .await?;
+        for r in &checks.rows {
+            writeln!(
+                out,
+                "ALTER TABLE {} ADD CONSTRAINT {} CHECK {};",
+                t.qualified(k),
+                quote_ident(k, &field(r, 0)),
+                field(r, 1)
+            )?;
+        }
+    }
+    for t in &tables {
+        let fks = db
+            .run(&format!(
+                "SELECT fk.name, \
+                 QUOTENAME(OBJECT_SCHEMA_NAME(fk.referenced_object_id)) + '.' + QUOTENAME(OBJECT_NAME(fk.referenced_object_id)), \
+                 STRING_AGG(CAST(QUOTENAME(pc.name) AS nvarchar(max)), ', ') WITHIN GROUP (ORDER BY fkc.constraint_column_id), \
+                 STRING_AGG(CAST(QUOTENAME(rc.name) AS nvarchar(max)), ', ') WITHIN GROUP (ORDER BY fkc.constraint_column_id), \
+                 fk.delete_referential_action_desc, fk.update_referential_action_desc \
+                 FROM sys.foreign_keys fk \
+                 JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+                 JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
+                 JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
+                 WHERE fk.parent_object_id = {} \
+                 GROUP BY fk.name, fk.referenced_object_id, fk.delete_referential_action_desc, \
+                 fk.update_referential_action_desc ORDER BY fk.name",
+                id(t)
+            ))
+            .await?;
+        for r in &fks.rows {
+            let action = |i: usize| field(r, i).replace('_', " ");
+            writeln!(
+                out,
+                "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {} ON UPDATE {};",
+                t.qualified(k),
+                quote_ident(k, &field(r, 0)),
+                field(r, 2),
+                field(r, 1),
+                field(r, 3),
+                action(4),
+                action(5)
+            )?;
+        }
+    }
+    // Each view by itself: CREATE VIEW must be alone in its batch.
+    for r in &views.rows {
+        writeln!(out, "{}", statement(&field(r, 2)))?;
+    }
+    Ok(stats)
+}
+
+// ---- ClickHouse ----------------------------------------------------------------
+
+/// Removes the database from `CREATE TABLE db.t`, so the statement creates
+/// the table in whichever database it is restored into.
+fn strip_database(ddl: &str, database: &str) -> String {
+    let quoted = quote_ident(DbKind::ClickHouse, database);
+    for head in [
+        "CREATE TABLE ",
+        "CREATE VIEW ",
+        "CREATE MATERIALIZED VIEW ",
+        "CREATE DICTIONARY ",
+    ] {
+        if let Some(rest) = ddl.strip_prefix(head) {
+            for prefix in [format!("{database}."), format!("{quoted}.")] {
+                if let Some(name) = rest.strip_prefix(&prefix) {
+                    return format!("{head}{name}");
+                }
+            }
+        }
+    }
+    ddl.to_string()
+}
+
+async fn clickhouse_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
+    let k = DbKind::ClickHouse;
+    let mut stats = DumpStats::default();
+    let database = current_database(db).await?;
+    let objects = db
+        .run(
+            "SELECT name, engine LIKE '%View' FROM system.tables \
+             WHERE database = currentDatabase() AND NOT is_temporary AND name NOT LIKE '.inner%' \
+             ORDER BY metadata_modification_time, name",
+        )
+        .await?;
+    let create = |name: &str| {
+        let t = TableRef::new(None, name);
+        format!("SHOW CREATE TABLE {}", t.qualified(k))
+    };
+    for r in objects.rows.iter().filter(|r| r[1].as_deref() != Some("1")) {
+        let name = r[0].clone().unwrap_or_default();
+        let t = TableRef::new(None, &name);
+        let ddl = db.run(&create(&name)).await?;
+        writeln!(out, "-- Table {name}")?;
+        writeln!(out, "DROP TABLE IF EXISTS {};", t.qualified(k))?;
+        writeln!(
+            out,
+            "{}",
+            statement(&strip_database(
+                ddl.cell(0, 0).unwrap_or_default(),
+                &database
+            ))
+        )?;
+        insert_rows(db, &t, out, &mut stats).await?;
+        writeln!(out)?;
+        stats.tables += 1;
+    }
+    for r in objects.rows.iter().filter(|r| r[1].as_deref() == Some("1")) {
+        let name = r[0].clone().unwrap_or_default();
+        let ddl = db.run(&create(&name)).await?;
+        writeln!(
+            out,
+            "DROP VIEW IF EXISTS {};",
+            TableRef::new(None, &name).qualified(k)
+        )?;
+        writeln!(
+            out,
+            "{}",
+            statement(&strip_database(
+                ddl.cell(0, 0).unwrap_or_default(),
+                &database
+            ))
+        )?;
+    }
+    Ok(stats)
 }
 
 const PG_SYSTEM: &str = "('pg_catalog', 'information_schema')";

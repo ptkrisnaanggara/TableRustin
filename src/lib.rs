@@ -5,6 +5,7 @@
 //! The GUI lives in `src/app` and is only compiled into the binary.
 
 pub mod backup;
+pub mod clickhouse;
 pub mod complete;
 pub mod config;
 pub mod db;
@@ -13,6 +14,7 @@ pub mod duck;
 pub mod export;
 pub mod history;
 pub mod libsql;
+pub mod mssql;
 pub mod secret;
 pub mod sql;
 pub mod ssh;

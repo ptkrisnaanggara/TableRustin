@@ -658,7 +658,10 @@ pub fn group_row(ui: &mut egui::Ui, label: &str, open: bool) -> Response {
 /// default action rightmost. `add` adds buttons from right to left.
 pub fn dialog_buttons<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.add_space(12.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add)
+    // One row high: a bare right-to-left layout would take, and centre the
+    // buttons in, all the height left in the sheet.
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), add)
         .inner
 }
 
@@ -780,8 +783,8 @@ pub fn engine_badge(painter: &egui::Painter, rect: egui::Rect, engine: Engine) {
         Stroke::new(1.0, Color32::from_black_alpha(28)),
         egui::StrokeKind::Inside,
     );
-    // DuckDB's yellow needs dark text.
-    let text = if engine == Engine::DuckDb {
+    // DuckDB's and ClickHouse's yellows need dark text.
+    let text = if matches!(engine, Engine::DuckDb | Engine::ClickHouse) {
         Color32::from_rgb(28, 28, 30)
     } else {
         Color32::WHITE
