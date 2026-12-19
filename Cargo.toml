@@ -26,6 +26,9 @@ uuid = { version = "1", features = ["v4"] }
 rust_decimal = "1"
 eframe = "0.38"
 egui_extras = "0.38"
+russh = "0.66"
+sqlformat = "0.5"
+csv = "1"
 
 [dev-dependencies]
 tempfile = "3"
