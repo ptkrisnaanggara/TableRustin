@@ -550,6 +550,38 @@ impl Welcome {
                                 .desired_width(280.0),
                         );
                         ui.end_row();
+
+                        match form.cfg.engine() {
+                            Engine::SqlServer => {
+                                form_label(ui, "Encryption");
+                                ui.checkbox(
+                                    &mut form.cfg.trust_server_cert,
+                                    "Trust server certificate",
+                                )
+                                .on_hover_text(
+                                    "Accept a self-signed certificate without checking it. \
+                                     The connection is still encrypted.",
+                                );
+                                ui.end_row();
+                            }
+                            Engine::ClickHouse => {
+                                form_label(ui, "Encryption");
+                                if ui.checkbox(&mut form.cfg.https, "Use HTTPS").changed() {
+                                    // Follow the default ports, keep a custom one.
+                                    let (from, to) = if form.cfg.https {
+                                        (8123, 8443)
+                                    } else {
+                                        (8443, 8123)
+                                    };
+                                    if form.cfg.port == from {
+                                        form.cfg.port = to;
+                                        form.port_text = to.to_string();
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                            _ => {}
+                        }
                     }
 
                     form_label(ui, "Safe mode");

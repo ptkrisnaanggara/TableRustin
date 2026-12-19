@@ -4,7 +4,7 @@
 use anyhow::{bail, Result};
 
 use crate::config::DbKind;
-use crate::sql::{quote_ident, TableRef};
+use crate::sql::{quote_ident, quote_literal, TableRef};
 
 /// A column as described in the structure editor.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -26,6 +26,12 @@ impl ColumnDef {
         );
         if !self.nullable {
             s.push_str(" NOT NULL");
+        } else if kind == DbKind::MsSql
+            || (kind == DbKind::ClickHouse && !is_nullable_type(&self.data_type))
+        {
+            // ClickHouse columns are NOT NULL unless declared otherwise;
+            // SQL Server's default depends on session settings.
+            s.push_str(" NULL");
         }
         if !self.default.trim().is_empty() {
             s.push_str(&format!(" DEFAULT {}", self.default.trim()));
@@ -45,6 +51,39 @@ impl ColumnDef {
         }
         Ok(())
     }
+}
+
+/// Whether a ClickHouse type already allows NULL.
+fn is_nullable_type(ty: &str) -> bool {
+    let t = ty.trim().to_ascii_lowercase();
+    t.starts_with("nullable(") || t.starts_with("lowcardinality(nullable(")
+}
+
+/// A ClickHouse type that allows NULL when `nullable` says so.
+fn clickhouse_type(c: &ColumnDef) -> String {
+    let ty = c.data_type.trim();
+    if c.nullable && !is_nullable_type(ty) {
+        format!("Nullable({ty})")
+    } else {
+        ty.to_string()
+    }
+}
+
+/// One SQL Server batch that drops the default constraint on `column`,
+/// if it has one. Its statements end without semicolons so the script
+/// splitter keeps them together.
+fn mssql_drop_default(table: &TableRef, column: &str) -> String {
+    let k = DbKind::MsSql;
+    let t = table.qualified(k);
+    format!(
+        "DECLARE @df sysname, @drop nvarchar(max) SELECT @df = d.name FROM sys.default_constraints d \
+         JOIN sys.columns c ON c.default_object_id = d.object_id \
+         WHERE d.parent_object_id = OBJECT_ID({}) AND c.name = {} \
+         SET @drop = {} + QUOTENAME(@df) IF @df IS NOT NULL EXEC(@drop)",
+        quote_literal(k, Some(&t)),
+        quote_literal(k, Some(column)),
+        quote_literal(k, Some(&format!("ALTER TABLE {t} DROP CONSTRAINT ")))
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,15 +115,29 @@ pub fn change_sql(kind: DbKind, table: &TableRef, change: &Change) -> Result<Vec
     Ok(match change {
         Change::AddColumn(c) => {
             c.check()?;
-            vec![format!(
-                "ALTER TABLE {t} ADD COLUMN {};",
-                c.sql(kind, false)
-            )]
+            let add = if kind == DbKind::MsSql {
+                "ADD"
+            } else {
+                "ADD COLUMN"
+            };
+            vec![format!("ALTER TABLE {t} {add} {};", c.sql(kind, false))]
         }
+        Change::DropColumn(c) if kind == DbKind::MsSql => vec![
+            // A default constraint would block the drop.
+            mssql_drop_default(table, c),
+            format!("ALTER TABLE {t} DROP COLUMN {};", q(c)),
+        ],
         Change::DropColumn(c) => vec![format!("ALTER TABLE {t} DROP COLUMN {};", q(c))],
         Change::RenameColumn { from, to } => {
             if to.trim().is_empty() {
                 bail!("the new column name is empty");
+            }
+            if kind == DbKind::MsSql {
+                return Ok(vec![format!(
+                    "EXEC sp_rename {}, {}, 'COLUMN';",
+                    quote_literal(kind, Some(&format!("{t}.{}", q(from)))),
+                    quote_literal(kind, Some(to.trim()))
+                )]);
             }
             vec![format!(
                 "ALTER TABLE {t} RENAME COLUMN {} TO {};",
@@ -107,6 +160,69 @@ pub fn change_sql(kind: DbKind, table: &TableRef, change: &Change) -> Result<Vec
                         q(&old.name),
                         new.sql(kind, false)
                     )]
+                }
+                DbKind::MsSql => {
+                    let mut out = Vec::new();
+                    let col = q(&old.name);
+                    let retype = old.data_type.trim() != new.data_type.trim()
+                        || old.nullable != new.nullable;
+                    let redefault = old.default.trim() != new.default.trim();
+                    if retype || redefault {
+                        // A default constraint blocks a type change, and
+                        // SQL Server has no ALTER ... SET DEFAULT.
+                        out.push(mssql_drop_default(table, &old.name));
+                    }
+                    if retype {
+                        let null = if new.nullable { "NULL" } else { "NOT NULL" };
+                        out.push(format!(
+                            "ALTER TABLE {t} ALTER COLUMN {col} {} {null};",
+                            new.data_type.trim()
+                        ));
+                    }
+                    if (retype || redefault) && !new.default.trim().is_empty() {
+                        out.push(format!(
+                            "ALTER TABLE {t} ADD DEFAULT {} FOR {col};",
+                            new.default.trim()
+                        ));
+                    }
+                    if old.name != new.name {
+                        out.push(format!(
+                            "EXEC sp_rename {}, {}, 'COLUMN';",
+                            quote_literal(kind, Some(&format!("{t}.{col}"))),
+                            quote_literal(kind, Some(new.name.trim()))
+                        ));
+                    }
+                    out
+                }
+                DbKind::ClickHouse => {
+                    let mut out = Vec::new();
+                    let col = q(&old.name);
+                    if old.data_type.trim() != new.data_type.trim()
+                        || old.nullable != new.nullable
+                        || (old.default.trim() != new.default.trim()
+                            && !new.default.trim().is_empty())
+                    {
+                        let mut def = String::new();
+                        if !new.default.trim().is_empty() {
+                            def = format!(" DEFAULT {}", new.default.trim());
+                        }
+                        out.push(format!(
+                            "ALTER TABLE {t} MODIFY COLUMN {col} {}{def};",
+                            clickhouse_type(new)
+                        ));
+                    }
+                    if old.default.trim() != new.default.trim() && new.default.trim().is_empty() {
+                        out.push(format!(
+                            "ALTER TABLE {t} MODIFY COLUMN {col} REMOVE DEFAULT;"
+                        ));
+                    }
+                    if old.name != new.name {
+                        out.push(format!(
+                            "ALTER TABLE {t} RENAME COLUMN {col} TO {};",
+                            q(new.name.trim())
+                        ));
+                    }
+                    out
                 }
                 DbKind::Postgres | DbKind::DuckDb => {
                     let mut out = Vec::new();
@@ -158,6 +274,16 @@ pub fn change_sql(kind: DbKind, table: &TableRef, change: &Change) -> Result<Vec
                 name.trim().to_string()
             };
             let cols = columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+            if kind == DbKind::ClickHouse {
+                if *unique {
+                    bail!("ClickHouse has no unique indexes.");
+                }
+                // A data-skipping index: lets the server skip granules.
+                return Ok(vec![format!(
+                    "ALTER TABLE {t} ADD INDEX {} ({cols}) TYPE minmax GRANULARITY 1;",
+                    q(&name)
+                )]);
+            }
             let unique = if *unique { "UNIQUE " } else { "" };
             vec![format!(
                 "CREATE {unique}INDEX {} ON {t} ({cols});",
@@ -165,7 +291,8 @@ pub fn change_sql(kind: DbKind, table: &TableRef, change: &Change) -> Result<Vec
             )]
         }
         Change::DropIndex(name) => vec![match kind {
-            DbKind::MySql => format!("DROP INDEX {} ON {t};", q(name)),
+            DbKind::MySql | DbKind::MsSql => format!("DROP INDEX {} ON {t};", q(name)),
+            DbKind::ClickHouse => format!("ALTER TABLE {t} DROP INDEX {};", q(name)),
             // Postgres and SQLite indexes live in the table's schema.
             _ => match &table.schema {
                 Some(s) => format!("DROP INDEX {}.{};", q(s), q(name)),
@@ -177,7 +304,12 @@ pub fn change_sql(kind: DbKind, table: &TableRef, change: &Change) -> Result<Vec
                 bail!("the new table name is empty");
             }
             vec![match kind {
-                DbKind::MySql => format!(
+                DbKind::MsSql => format!(
+                    "EXEC sp_rename {}, {};",
+                    quote_literal(kind, Some(&t)),
+                    quote_literal(kind, Some(to.trim()))
+                ),
+                DbKind::MySql | DbKind::ClickHouse => format!(
                     "RENAME TABLE {t} TO {};",
                     TableRef::new(table.schema.as_deref(), to.trim()).qualified(kind)
                 ),
@@ -198,6 +330,29 @@ pub fn create_table_sql(kind: DbKind, table: &TableRef, columns: &[ColumnDef]) -
         c.check()?;
     }
     let pk: Vec<&ColumnDef> = columns.iter().filter(|c| c.primary_key).collect();
+    if kind == DbKind::ClickHouse {
+        // No inline keys: the primary key is the MergeTree sorting key.
+        let parts: Vec<String> = columns
+            .iter()
+            .map(|c| format!("  {}", c.sql(kind, false)))
+            .collect();
+        let order = match pk.as_slice() {
+            [] => "tuple()".to_string(),
+            [one] => quote_ident(kind, &one.name),
+            many => format!(
+                "({})",
+                many.iter()
+                    .map(|c| quote_ident(kind, &c.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        return Ok(format!(
+            "CREATE TABLE {} (\n{}\n)\nENGINE = MergeTree\nORDER BY {order};",
+            table.qualified(kind),
+            parts.join(",\n")
+        ));
+    }
     let single_pk = pk.len() == 1;
     let mut parts: Vec<String> = columns
         .iter()
@@ -309,5 +464,56 @@ mod tests {
         )
         .is_err());
         assert_eq!(truncate_sql(DbKind::Sqlite, &my), "DELETE FROM \"t\";");
+    }
+
+    #[test]
+    fn sql_server_and_clickhouse() {
+        let t = TableRef::new(Some("dbo"), "t");
+        let ms = |c| change_sql(DbKind::MsSql, &t, &c).unwrap();
+        assert_eq!(
+            ms(Change::AddColumn(col("n", "int"))),
+            ["ALTER TABLE [dbo].[t] ADD [n] int NULL;"]
+        );
+        assert_eq!(
+            ms(Change::RenameColumn {
+                from: "n".into(),
+                to: "m".into()
+            }),
+            ["EXEC sp_rename N'[dbo].[t].[n]', N'm', 'COLUMN';"]
+        );
+        let mut new = col("n", "bigint");
+        new.nullable = false;
+        new.default = "0".into();
+        let out = ms(Change::AlterColumn {
+            old: col("n", "int"),
+            new,
+        });
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(out[0].starts_with("DECLARE @df sysname"));
+        assert!(!out[0].contains(';'));
+        assert_eq!(
+            out[1],
+            "ALTER TABLE [dbo].[t] ALTER COLUMN [n] bigint NOT NULL;"
+        );
+        assert_eq!(out[2], "ALTER TABLE [dbo].[t] ADD DEFAULT 0 FOR [n];");
+
+        let ch = TableRef::new(None, "t");
+        let mut id = col("id", "UInt64");
+        id.primary_key = true;
+        id.nullable = false;
+        assert_eq!(
+            create_table_sql(DbKind::ClickHouse, &ch, &[id, col("s", "String")]).unwrap(),
+            "CREATE TABLE `t` (\n  `id` UInt64 NOT NULL,\n  `s` String NULL\n)\nENGINE = MergeTree\nORDER BY `id`;"
+        );
+        let out = change_sql(
+            DbKind::ClickHouse,
+            &ch,
+            &Change::AlterColumn {
+                old: col("s", "String"),
+                new: col("s", "Int32"),
+            },
+        )
+        .unwrap();
+        assert_eq!(out, ["ALTER TABLE `t` MODIFY COLUMN `s` Nullable(Int32);"]);
     }
 }

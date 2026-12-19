@@ -1,14 +1,15 @@
 # TableRustin
 
 A fast, native database client written in Rust, in the spirit of TablePlus.
-It connects to **PostgreSQL**, **MySQL**, **MariaDB**, **SQLite**, **DuckDB**,
-**LibSQL (Turso)**, **CockroachDB**, **Amazon Redshift**, **Greenplum** and
-**SingleStore**, and lets you
+It connects to **PostgreSQL**, **MySQL**, **MariaDB**, **SQL Server**,
+**SQLite**, **DuckDB**, **ClickHouse**, **LibSQL (Turso)**, **CockroachDB**,
+**Amazon Redshift**, **Greenplum** and **SingleStore**, and lets you
 browse, filter and edit data, review every change as SQL before it is
 committed, and run queries in a highlighted SQL editor.
 
 Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
-[sqlx](https://github.com/launchbadge/sqlx) for the server databases and
+[sqlx](https://github.com/launchbadge/sqlx) for the server databases,
+[tiberius](https://github.com/prisma/tiberius) for SQL Server and
 [duckdb-rs](https://github.com/duckdb/duckdb-rs) for DuckDB.
 
 ## Supported databases
@@ -17,6 +18,8 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
 |---|---|---|---|
 | PostgreSQL | sqlx | pg_dump | yes |
 | MySQL, MariaDB | sqlx | mysqldump / mariadb-dump | MariaDB |
+| SQL Server, Azure SQL | TDS (tiberius), TLS with rustls | – | SQL Server 2022 |
+| ClickHouse | HTTP interface (port 8123, or 8443 with HTTPS) | – | yes |
 | SQLite | sqlx, local file | file copy | yes |
 | DuckDB | embedded, local file | file copy (`COPY FROM DATABASE`) | yes |
 | LibSQL / Turso | Hrana over HTTP (URL + auth token) | – | local sqld |
@@ -37,6 +40,18 @@ Known limits:
   commit, then change the column.
 - LibSQL runs each request on a fresh connection, so settings such as
   `PRAGMA foreign_keys` do not carry over between queries.
+- SQL Server logs in with a SQL login (user and password); Windows and
+  Microsoft Entra sign-in are not supported. A server with only its own
+  self-signed certificate needs *Trust server certificate*. In the SQL
+  editor, a line with only `GO` separates batches.
+- SQL Server's SQL script backup holds tables (identity, computed and
+  default columns), data, keys, indexes, check and foreign-key constraints
+  and views, but no procedures, functions or triggers.
+- ClickHouse has no transactions: a commit or restore runs its statements
+  in order and stops at the first error, so the ones before it stay.
+  Grid edits become `ALTER TABLE … UPDATE` mutations (waited for) and
+  lightweight `DELETE`s; key columns cannot be changed. Each HTTP request
+  stands alone, so `SET` does not carry over between queries.
 
 ## Features
 
@@ -60,7 +75,7 @@ Known limits:
 - *Choose…* buttons open the system's file and folder dialogs.
 
 **Browsing data**
-- Table list with search; PostgreSQL and DuckDB schemas are grouped.
+- Table list with search; PostgreSQL, DuckDB and SQL Server schemas are grouped.
 - Paged data grid (100 to 5000 rows per page) with total row count.
 - Click a column header to sort (ascending, descending, off).
 - Filter bar: any number of `column / operator / value` conditions
@@ -134,8 +149,8 @@ On macOS, Ctrl is Cmd.
 - *Restore* reads TableRustin backups, plain `.sql` / `.sql.gz` scripts,
   `pg_dump` archives (through `pg_restore`), `mysqldump` files and SQLite
   and DuckDB database files; the kind is detected from the file. Every
-  engine except MySQL restores in one transaction, so a failed restore
-  changes nothing.
+  engine except MySQL and ClickHouse restores in one transaction, so a
+  failed restore changes nothing.
 - Backup jobs (welcome screen → *Backups*) keep backups in a local folder,
   on S3 or any S3-compatible service (MinIO, R2, B2, Spaces…), over SFTP,
   or on an FTP / FTPS server, and delete all but the latest *N*.
@@ -218,6 +233,15 @@ cargo test
 `TABLERUSTIN_TEST_LIBSQL` takes the sqld URL, optionally followed by a
 space and an auth token.
 
+SQL Server and ClickHouse (its HTTP port) are given like PostgreSQL; the
+SQL Server test trusts the server's certificate:
+
+```bash
+TABLERUSTIN_TEST_MSSQL='127.0.0.1:1433:sa:Secret_123:scratch' \
+TABLERUSTIN_TEST_CLICKHOUSE=127.0.0.1:8123:default::default \
+cargo test
+```
+
 ## Layout
 
 | Path | What it holds |
@@ -227,6 +251,8 @@ space and an auth token.
 | `src/db.rs` | The database drivers: queries, schema, transactions |
 | `src/duck.rs` | DuckDB, embedded, behind a blocking thread |
 | `src/libsql.rs` | LibSQL / Turso over HTTP (Hrana v2 pipelines and batches) |
+| `src/mssql.rs` | SQL Server over TDS: one connection, values as SQL Server prints them |
+| `src/clickhouse.rs` | ClickHouse over HTTP: TabSeparated results, Values literals for backups |
 | `src/ssh.rs` | SSH tunnels and host key checks |
 | `src/ddl.rs` | SQL for structure changes and table management |
 | `src/export.rs` | CSV / JSON / SQL export, CSV import |

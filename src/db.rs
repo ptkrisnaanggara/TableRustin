@@ -83,6 +83,8 @@ enum Pool {
     Sqlite(SqlitePool),
     DuckDb(crate::duck::Duck),
     LibSql(crate::libsql::LibSql),
+    MsSql(crate::mssql::MsSql),
+    ClickHouse(crate::clickhouse::ClickHouse),
 }
 
 /// An open connection pool to one database.
@@ -359,6 +361,17 @@ fn version_label(engine: Engine, v: &str) -> String {
         Engine::Sqlite => format!("SQLite {v}"),
         Engine::LibSql => format!("LibSQL · SQLite {v}"),
         Engine::DuckDb => format!("DuckDB {v}"),
+        Engine::SqlServer => {
+            let release = match v.split('.').next() {
+                Some("17") => "2025 ",
+                Some("16") => "2022 ",
+                Some("15") => "2019 ",
+                Some("14") => "2017 ",
+                _ => "",
+            };
+            format!("SQL Server {release}({v})")
+        }
+        Engine::ClickHouse => format!("ClickHouse {v}"),
         Engine::MySql | Engine::MariaDb | Engine::SingleStore => v.to_string(),
     }
 }
@@ -388,6 +401,30 @@ impl Database {
                 Pool::DuckDb(
                     tokio::task::spawn_blocking(move || crate::duck::Duck::open(&path)).await??,
                 )
+            }
+            DbKind::MsSql => Pool::MsSql(
+                crate::mssql::MsSql::connect(&crate::mssql::Login {
+                    host: &host,
+                    port,
+                    user: &cfg.user,
+                    password: &cfg.password,
+                    database: &cfg.database,
+                    trust_cert: cfg.trust_server_cert,
+                })
+                .await?,
+            ),
+            DbKind::ClickHouse => {
+                let ch = crate::clickhouse::ClickHouse::new(
+                    &host,
+                    port,
+                    cfg.https,
+                    &cfg.user,
+                    &cfg.password,
+                    &cfg.database,
+                )?;
+                // Nothing is opened until the first query: check now.
+                ch.run("SELECT 1").await?;
+                Pool::ClickHouse(ch)
             }
             DbKind::Postgres => {
                 let mut opts = PgConnectOptions::new()
@@ -476,6 +513,8 @@ impl Database {
             Pool::Sqlite(p) => fetch_raw!(p, sql, decode_sqlite),
             Pool::DuckDb(d) => d.run(sql).await,
             Pool::LibSql(l) => l.run(sql).await,
+            Pool::MsSql(m) => m.run(sql).await,
+            Pool::ClickHouse(c) => c.run(sql).await,
         }
     }
 
@@ -491,6 +530,8 @@ impl Database {
             Pool::Sqlite(p) => stream_rows!(p, sql, decode_sqlite, &mut f),
             Pool::DuckDb(d) => d.for_each_row(sql, f).await,
             Pool::LibSql(l) => l.for_each_row(sql, f).await,
+            Pool::MsSql(m) => m.for_each_row(sql, f).await,
+            Pool::ClickHouse(c) => c.for_each_row(sql, f).await,
         }
     }
 
@@ -507,6 +548,8 @@ impl Database {
             Pool::Sqlite(p) => stream_rows!(p, sql, literal_sqlite, &mut f),
             Pool::DuckDb(d) => d.for_each_row_literal(sql, f).await,
             Pool::LibSql(l) => l.for_each_row_literal(sql, f).await,
+            Pool::MsSql(m) => m.for_each_row_literal(sql, f).await,
+            Pool::ClickHouse(c) => c.for_each_row_literal(sql, f).await,
         }
     }
 
@@ -524,6 +567,8 @@ impl Database {
             Pool::Sqlite(p) => run_script_on!(p, statements, decode_sqlite),
             Pool::DuckDb(d) => d.run_script(statements).await,
             Pool::LibSql(l) => l.run_script(statements).await,
+            Pool::MsSql(m) => m.run_script(statements).await,
+            Pool::ClickHouse(c) => c.run_script(statements).await,
         }
     }
 
@@ -535,6 +580,8 @@ impl Database {
             Pool::Sqlite(p) => transaction_on!(p, statements, decode_sqlite),
             Pool::DuckDb(d) => d.run_transaction(statements).await,
             Pool::LibSql(l) => l.run_transaction(statements).await,
+            Pool::MsSql(m) => m.run_transaction(statements).await,
+            Pool::ClickHouse(c) => c.run_transaction(statements).await,
         }
     }
 
@@ -545,6 +592,8 @@ impl Database {
             (_, DbKind::MySql) => "SELECT VERSION()",
             (_, DbKind::Sqlite) => "SELECT sqlite_version()",
             (_, DbKind::DuckDb) => "SELECT version()",
+            (_, DbKind::MsSql) => "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64))",
+            (_, DbKind::ClickHouse) => "SELECT version()",
         };
         let rs = self.run(sql).await?;
         let v = rs.cell(0, 0).unwrap_or("?").to_string();
@@ -579,6 +628,17 @@ impl Database {
             DbKind::Sqlite => {
                 "SELECT NULL, name, type FROM sqlite_master \
                  WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            }
+            DbKind::MsSql => {
+                // Without the objects SQL Server ships (spt_values and co.).
+                "SELECT s.name, o.name, IIF(o.type = 'V', 'VIEW', 'TABLE') FROM sys.objects o \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 \
+                 ORDER BY IIF(s.name = 'dbo', 0, 1), s.name, o.name"
+            }
+            DbKind::ClickHouse => {
+                "SELECT NULL, name, if(engine LIKE '%View', 'VIEW', 'TABLE') FROM system.tables \
+                 WHERE database = currentDatabase() AND NOT is_temporary ORDER BY name"
             }
         };
         let rs = self.run(sql).await?;
@@ -643,6 +703,23 @@ impl Database {
             DbKind::Sqlite => format!(
                 "SELECT name, type, \"notnull\" = 0, dflt_value, pk > 0 FROM pragma_table_info({name}) ORDER BY cid"
             ),
+            DbKind::MsSql => format!(
+                "SELECT c.name, {}, \
+                 c.is_nullable, OBJECT_DEFINITION(c.default_object_id), \
+                 CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.index_columns ic JOIN sys.indexes i \
+                   ON i.object_id = ic.object_id AND i.index_id = ic.index_id \
+                   WHERE i.is_primary_key = 1 AND ic.object_id = c.object_id AND ic.column_id = c.column_id) \
+                   THEN 1 ELSE 0 END AS bit) \
+                 FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id \
+                 WHERE c.object_id = OBJECT_ID({}) ORDER BY c.column_id",
+                crate::mssql::TYPE_SQL,
+                quote_literal(k, Some(&table.qualified(k)))
+            ),
+            DbKind::ClickHouse => format!(
+                "SELECT name, type, startsWith(type, 'Nullable('), nullIf(default_expression, ''), \
+                 is_in_primary_key FROM system.columns \
+                 WHERE database = currentDatabase() AND table = {name} ORDER BY position"
+            ),
         };
         let rs = self.run(&sql).await?;
         let truthy = |c: &Cell| matches!(c.as_deref(), Some("t" | "1" | "true"));
@@ -696,6 +773,31 @@ impl Database {
                  FROM pragma_index_list({name}) il \
                  LEFT JOIN sqlite_master m ON m.type = 'index' AND m.name = il.name ORDER BY il.name"
             ),
+            DbKind::MsSql => format!(
+                "SELECT i.name, \
+                 CASE WHEN i.is_primary_key = 1 THEN 'PRIMARY KEY ' WHEN i.is_unique = 1 THEN 'UNIQUE ' ELSE '' END \
+                 + LOWER(i.type_desc) COLLATE DATABASE_DEFAULT + ' (' \
+                 + STRING_AGG(CAST(c.name AS nvarchar(max)) + IIF(ic.is_descending_key = 1, ' DESC', ''), ', ') \
+                   WITHIN GROUP (ORDER BY ic.key_ordinal) + ')', \
+                 CAST(IIF(i.is_primary_key = 1 OR i.is_unique_constraint = 1, 1, 0) AS bit) \
+                 FROM sys.indexes i \
+                 JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                   AND ic.is_included_column = 0 \
+                 JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+                 WHERE i.object_id = OBJECT_ID({}) AND i.type > 0 \
+                 GROUP BY i.name, i.is_primary_key, i.is_unique, i.is_unique_constraint, i.type_desc \
+                 ORDER BY i.name",
+                quote_literal(k, Some(&table.qualified(k)))
+            ),
+            // Data-skipping indexes, and the sorting key, which plays the
+            // primary key's part.
+            DbKind::ClickHouse => format!(
+                "SELECT name, concat(type_full, ' (', expr, ')'), 0 FROM system.data_skipping_indices \
+                 WHERE database = currentDatabase() AND table = {name} \
+                 UNION ALL SELECT 'sorting key', concat('ORDER BY (', sorting_key, ')'), 1 FROM system.tables \
+                 WHERE database = currentDatabase() AND name = {name} AND sorting_key <> '' \
+                 ORDER BY 3 DESC, 1"
+            ),
         };
         let rs = self.run(&sql).await?;
         Ok(rs
@@ -739,6 +841,13 @@ impl Database {
                     .await?;
                 Ok(rs.cell(0, 1).map(|s| format!("{s};")).unwrap_or_default())
             }
+            DbKind::ClickHouse => {
+                let rs = self
+                    .run(&format!("SHOW CREATE TABLE {}", table.qualified(k)))
+                    .await?;
+                Ok(rs.cell(0, 0).map(|s| format!("{s};")).unwrap_or_default())
+            }
+            DbKind::MsSql => crate::backup::dump::mssql_create_table(self, table).await,
             DbKind::Postgres => {
                 // PostgreSQL has no SHOW CREATE TABLE; rebuild the column list.
                 let mut lines: Vec<String> = columns
@@ -794,6 +903,14 @@ impl Database {
                  WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' \
                  ORDER BY m.name, p.cid"
             }
+            DbKind::MsSql => {
+                "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+            }
+            DbKind::ClickHouse => {
+                "SELECT NULL, table, name FROM system.columns WHERE database = currentDatabase() \
+                 ORDER BY table, position"
+            }
         };
         let rs = self.run(sql).await?;
         Ok(rs
@@ -820,6 +937,15 @@ impl Database {
                 "SELECT current_database()",
             ),
             DbKind::MySql => ("SHOW DATABASES", "SELECT DATABASE()"),
+            DbKind::MsSql => (
+                "SELECT name FROM sys.databases WHERE HAS_DBACCESS(name) = 1 AND state = 0 ORDER BY name",
+                "SELECT DB_NAME()",
+            ),
+            DbKind::ClickHouse => (
+                "SELECT name FROM system.databases \
+                 WHERE name NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') ORDER BY name",
+                "SELECT currentDatabase()",
+            ),
         };
         let names = self
             .run(list)
@@ -866,7 +992,8 @@ impl Database {
             Pool::Postgres(p) => p.close().await,
             Pool::MySql(p) => p.close().await,
             Pool::Sqlite(p) => p.close().await,
-            Pool::DuckDb(_) | Pool::LibSql(_) => {}
+            Pool::MsSql(m) => m.close().await,
+            Pool::DuckDb(_) | Pool::LibSql(_) | Pool::ClickHouse(_) => {}
         }
     }
 }
@@ -980,11 +1107,8 @@ mod tests {
         assert_eq!(names, ["id", "full_name", "age"]);
         if k != DbKind::Sqlite {
             assert!(!cols[2].nullable, "{:?}", cols[2]);
-            assert!(
-                cols[2].data_type.to_lowercase().starts_with("bigint"),
-                "{:?}",
-                cols[2]
-            );
+            let ty = cols[2].data_type.to_lowercase();
+            assert!(ty.starts_with("bigint") || ty == "int64", "{:?}", cols[2]);
         }
         let idx = db.indexes(&t).await.unwrap();
         assert!(idx.iter().any(|i| i.name == "tr_ddl_age_idx"), "{idx:?}");
@@ -1050,6 +1174,321 @@ mod tests {
             let db = Database::connect(&cfg).await.unwrap();
             structure_round_trip(&db, None).await;
         }
+        if let Some(cfg) = mssql_from_env() {
+            let db = Database::connect(&cfg).await.unwrap();
+            structure_round_trip(&db, Some("dbo")).await;
+        }
+        if let Some(cfg) = clickhouse_from_env() {
+            let db = Database::connect(&cfg).await.unwrap();
+            structure_round_trip(&db, None).await;
+        }
+    }
+
+    /// `TABLERUSTIN_TEST_MSSQL` = `host:port:user:password:database`; the
+    /// server's certificate is trusted as is.
+    fn mssql_from_env() -> Option<ConnectionConfig> {
+        let mut cfg = server_from_env("TABLERUSTIN_TEST_MSSQL", DbKind::MsSql)?;
+        cfg.trust_server_cert = true;
+        Some(cfg)
+    }
+
+    /// `TABLERUSTIN_TEST_CLICKHOUSE` = `host:port:user:password:database`,
+    /// the HTTP port.
+    fn clickhouse_from_env() -> Option<ConnectionConfig> {
+        server_from_env("TABLERUSTIN_TEST_CLICKHOUSE", DbKind::ClickHouse)
+    }
+
+    /// Inserts a row through the grid's SQL, reads it, and writes every
+    /// value back unchanged; returns the row as read.
+    async fn grid_round_trip(db: &Database, t: &TableRef, values: Vec<(&str, &str)>) -> ResultSet {
+        let k = db.kind;
+        db.run_transaction(vec![edit_sql(
+            k,
+            t,
+            &RowEdit::Insert {
+                values: values
+                    .iter()
+                    .map(|(c, v)| (c.to_string(), Some(v.to_string())))
+                    .collect(),
+            },
+        )])
+        .await
+        .unwrap();
+        let rs = db
+            .run(&format!("SELECT * FROM {}", t.qualified(k)))
+            .await
+            .unwrap();
+        let key = vec![("id".to_string(), rs.rows[0][0].clone())];
+        let changes = rs
+            .columns
+            .iter()
+            .cloned()
+            .zip(rs.rows[0].iter().cloned())
+            .skip(1)
+            .collect();
+        db.run_transaction(vec![edit_sql(k, t, &RowEdit::Update { key, changes })])
+            .await
+            .unwrap();
+        let again = db
+            .run(&format!("SELECT * FROM {}", t.qualified(k)))
+            .await
+            .unwrap();
+        assert_eq!(again.rows, rs.rows, "values changed when written back");
+        rs
+    }
+
+    #[tokio::test]
+    async fn mssql_end_to_end() {
+        let Some(cfg) = mssql_from_env() else {
+            return;
+        };
+        let db = Database::connect(&cfg).await.unwrap();
+        let v = db.server_version().await.unwrap();
+        assert!(v.starts_with("SQL Server"), "{v}");
+        db.run("DROP TABLE IF EXISTS tr_test").await.unwrap();
+        db.run(
+            "CREATE TABLE tr_test (id int IDENTITY(1,1) PRIMARY KEY, name nvarchar(100) NOT NULL, \
+             born date, at datetime, at2 datetime2(3), ofs datetimeoffset, n decimal(10,2), \
+             ok bit DEFAULT 1, g uniqueidentifier, b varbinary(10), f float)",
+        )
+        .await
+        .unwrap();
+        let t = TableRef::new(Some("dbo"), "tr_test");
+        let rs = grid_round_trip(
+            &db,
+            &t,
+            vec![
+                ("name", "Zoë [x] 50%_off"),
+                ("born", "1990-02-03"),
+                ("at", "2024-05-06 07:08:09.123"),
+                ("at2", "2024-05-06 07:08:09.5"),
+                ("ofs", "2024-05-06 07:08:09 +07:00"),
+                ("n", "12.5"),
+                ("g", "6F9619FF-8B86-D011-B42D-00C04FC964FF"),
+                ("f", "0.1"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            rs.rows[0],
+            vec![
+                Some("1".into()),
+                Some("Zoë [x] 50%_off".into()),
+                Some("1990-02-03".into()),
+                Some("2024-05-06 07:08:09.123".into()),
+                Some("2024-05-06 07:08:09.5".into()),
+                Some("2024-05-06 07:08:09 +07:00".into()),
+                Some("12.50".into()),
+                Some("1".into()),
+                Some("6F9619FF-8B86-D011-B42D-00C04FC964FF".into()),
+                None,
+                Some("0.1".into()),
+            ]
+        );
+        // An insert with nothing set takes every default.
+        db.run_transaction(vec![
+            "INSERT INTO [dbo].[tr_test] (name) VALUES (N'b')".into()
+        ])
+        .await
+        .unwrap();
+        let r = db
+            .run("UPDATE tr_test SET b = 0xDEAD WHERE id = 2")
+            .await
+            .unwrap();
+        assert_eq!(r.rows_affected, 1);
+        assert_eq!(
+            db.run("SELECT b FROM tr_test WHERE id = 2")
+                .await
+                .unwrap()
+                .cell(0, 0),
+            Some("0xDEAD")
+        );
+
+        // Paging and filters.
+        let mut b = crate::sql::Browse {
+            limit: 1,
+            offset: 1,
+            ..Default::default()
+        };
+        let rs = db
+            .run(&crate::sql::select_sql(db.kind, &t, &b))
+            .await
+            .unwrap();
+        assert_eq!(rs.rows.len(), 1);
+        let f = crate::sql::Filter {
+            enabled: true,
+            column: "name".into(),
+            op: crate::sql::FilterOp::Contains,
+            value: "[x] 50%_".into(),
+        };
+        b.where_clause = crate::sql::where_clause(db.kind, &[f], "");
+        b.offset = 0;
+        b.limit = 10;
+        b.order_by = Some(("id".into(), false));
+        let rs = db
+            .run(&crate::sql::select_sql(db.kind, &t, &b))
+            .await
+            .unwrap();
+        assert_eq!(rs.rows.len(), 1, "{:?}", b.where_clause);
+
+        let cols = db.columns(&t).await.unwrap();
+        assert!(cols[0].primary_key && !cols[0].nullable);
+        assert_eq!(cols[1].data_type, "nvarchar(100)");
+        assert_eq!(cols[4].data_type, "datetime2(3)");
+        assert_eq!(cols[6].data_type, "decimal(10, 2)");
+        assert_eq!(cols[7].default.as_deref(), Some("((1))"));
+        let ddl = db.ddl(&t, &cols).await.unwrap();
+        assert!(ddl.contains("[id] int IDENTITY(1, 1) NOT NULL"), "{ddl}");
+        assert!(ddl.contains("PRIMARY KEY ([id])"), "{ddl}");
+        let (dbs, current) = db.databases().await.unwrap();
+        assert!(dbs.contains(&current));
+        assert!(db
+            .all_columns()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(s, t, c)| s.as_deref() == Some("dbo") && t == "tr_test" && c == "ofs"));
+
+        // A failed transaction changes nothing; a GO-separated script runs.
+        let err = db
+            .run_transaction(vec![
+                "DELETE FROM tr_test".into(),
+                "INSERT INTO nope VALUES (1)".into(),
+            ])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid object name"), "{err}");
+        let rs = db.run("SELECT COUNT(*) FROM tr_test").await.unwrap();
+        assert_eq!(rs.cell(0, 0), Some("2"));
+        let script = "CREATE OR ALTER VIEW tr_v AS SELECT id FROM tr_test\nGO\nSELECT COUNT(*) FROM tr_v\nGO";
+        let stmts = crate::sql::split_statements(db.kind, script);
+        assert_eq!(stmts.len(), 2);
+        let out = db.run_script(stmts).await;
+        assert_eq!(out[1].result.as_ref().unwrap().cell(0, 0), Some("2"));
+        db.run("DROP VIEW tr_v").await.unwrap();
+        let mut seen = 0;
+        db.for_each_row("SELECT id, name FROM tr_test ORDER BY id", |cols, row| {
+            assert_eq!(cols, ["id", "name"]);
+            seen += row.len();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen, 4);
+        db.run("DROP TABLE tr_test").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clickhouse_end_to_end() {
+        let Some(cfg) = clickhouse_from_env() else {
+            return;
+        };
+        let db = Database::connect(&cfg).await.unwrap();
+        assert!(db.server_version().await.unwrap().starts_with("ClickHouse"));
+        db.run("DROP TABLE IF EXISTS tr_test").await.unwrap();
+        db.run(
+            "CREATE TABLE tr_test (id UInt32, name String, note Nullable(String), \
+             tags Array(String), at DateTime64(3), n Decimal(10, 2), ok Bool DEFAULT true) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .await
+        .unwrap();
+        let t = TableRef::new(None, "tr_test");
+        let rs = grid_round_trip(
+            &db,
+            &t,
+            vec![
+                ("id", "1"),
+                ("name", "Zoë\ttab 'q' \\ 50%"),
+                ("tags", "['a','b,c']"),
+                ("at", "2024-05-06 07:08:09.123"),
+                ("n", "12.5"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            rs.rows[0],
+            vec![
+                Some("1".into()),
+                Some("Zoë\ttab 'q' \\ 50%".into()),
+                None,
+                Some("['a','b,c']".into()),
+                Some("2024-05-06 07:08:09.123".into()),
+                Some("12.5".into()),
+                Some("true".into()),
+            ]
+        );
+        // Insert with every default, then delete it again.
+        db.run_transaction(vec![edit_sql(
+            db.kind,
+            &t,
+            &RowEdit::Insert { values: vec![] },
+        )])
+        .await
+        .unwrap();
+        let r = db
+            .run("INSERT INTO tr_test (id, name) VALUES (5, 'x'), (6, 'y')")
+            .await
+            .unwrap();
+        assert_eq!(r.rows_affected, 2);
+        db.run_transaction(vec![edit_sql(
+            db.kind,
+            &t,
+            &RowEdit::Delete {
+                key: vec![("id".into(), Some("0".into()))],
+            },
+        )])
+        .await
+        .unwrap();
+        let f = crate::sql::Filter {
+            enabled: true,
+            column: "name".into(),
+            op: crate::sql::FilterOp::Contains,
+            value: "TAB 'Q' \\ 50%".into(),
+        };
+        let b = crate::sql::Browse {
+            where_clause: crate::sql::where_clause(db.kind, &[f], ""),
+            order_by: Some(("id".into(), true)),
+            limit: 10,
+            offset: 0,
+        };
+        let rs = db
+            .run(&crate::sql::select_sql(db.kind, &t, &b))
+            .await
+            .unwrap();
+        assert_eq!(rs.rows.len(), 1, "{:?}", b.where_clause);
+        let rs = db
+            .run(&crate::sql::count_sql(db.kind, &t, None))
+            .await
+            .unwrap();
+        assert_eq!(rs.cell(0, 0), Some("3"));
+
+        let cols = db.columns(&t).await.unwrap();
+        assert!(cols[0].primary_key && !cols[0].nullable);
+        assert!(cols[2].nullable);
+        assert_eq!(cols[6].default.as_deref(), Some("true"));
+        assert!(db
+            .ddl(&t, &cols)
+            .await
+            .unwrap()
+            .contains("ENGINE = MergeTree"));
+        let (dbs, current) = db.databases().await.unwrap();
+        assert!(dbs.contains(&current) && !dbs.contains(&"system".to_string()));
+        let err = db.run("SELEC 1").await.unwrap_err().to_string();
+        assert!(
+            err.contains("Syntax error") && !err.contains("(version"),
+            "{err}"
+        );
+        let mut lits = Vec::new();
+        db.for_each_row_literal("SELECT * FROM tr_test WHERE id = 1", |_, l| {
+            lits.push(l.to_vec());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(lits[0][3], "['a','b,c']");
+        assert_eq!(lits[0][2], "NULL");
+        db.run("DROP TABLE tr_test").await.unwrap();
     }
 
     /// `TABLERUSTIN_TEST_COCKROACH`, written like the PostgreSQL variable.

@@ -117,11 +117,14 @@ impl CreateTable {
             DbKind::Postgres => "bigserial",
             DbKind::MySql => "bigint AUTO_INCREMENT",
             DbKind::Sqlite | DbKind::DuckDb => "integer",
+            DbKind::MsSql => "int IDENTITY(1, 1)",
+            DbKind::ClickHouse => "UInt64",
         };
         Self {
             schema: match kind {
                 DbKind::Postgres => "public".into(),
                 DbKind::DuckDb => "main".into(),
+                DbKind::MsSql => "dbo".into(),
                 _ => String::new(),
             },
             name: String::new(),
@@ -322,6 +325,34 @@ fn type_suggestions(kind: DbKind) -> &'static [&'static str] {
             "varchar[]",
             "blob",
         ],
+        DbKind::MsSql => &[
+            "int",
+            "bigint",
+            "decimal(12, 2)",
+            "nvarchar(255)",
+            "nvarchar(max)",
+            "bit",
+            "date",
+            "datetime2",
+            "datetimeoffset",
+            "uniqueidentifier",
+            "varbinary(max)",
+        ],
+        DbKind::ClickHouse => &[
+            "UInt64",
+            "Int32",
+            "Float64",
+            "Decimal(12, 2)",
+            "String",
+            "LowCardinality(String)",
+            "Bool",
+            "Date",
+            "DateTime",
+            "DateTime64(3)",
+            "UUID",
+            "Array(String)",
+            "Map(String, String)",
+        ],
     }
 }
 
@@ -509,7 +540,7 @@ impl Dialog {
                     ui.set_width(720.0);
                     dialog_title(ui, "New table");
                     ui.horizontal(|ui| {
-                        if matches!(kind, DbKind::Postgres | DbKind::DuckDb) {
+                        if matches!(kind, DbKind::Postgres | DbKind::DuckDb | DbKind::MsSql) {
                             ui.label(RichText::new("Schema").color(theme::secondary(ui)));
                             ui.add(egui::TextEdit::singleline(&mut ct.schema).desired_width(100.0));
                         }
