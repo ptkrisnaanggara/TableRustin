@@ -3,6 +3,7 @@
 use eframe::egui::{self, RichText};
 use tablerustin::config::{ConnectionConfig, ConnectionStore, DbKind, SafeMode, Tag};
 
+use super::icons::{self, Icon};
 use super::theme;
 
 pub enum Action {
@@ -69,27 +70,27 @@ impl Welcome {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
+        let p = theme::pal(ui);
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("TableRustin").size(30.0).strong());
-                ui.label(RichText::new("A fast, native database client").weak());
-            });
-            ui.add_space(16.0);
+        egui::Panel::left("welcome-side")
+            .exact_size(260.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.sidebar)
+                    .inner_margin(egui::Margin::symmetric(20, 24)),
+            )
+            .show(ui, |ui| self.side_ui(ui));
 
-            // A centred column using the full remaining height. (Inside
-            // ui.horizontal the list would only get one row of height.)
-            let avail = ui.available_rect_before_wrap();
-            let width = avail.width().min(680.0);
-            let column = egui::Rect::from_min_size(
-                egui::pos2(avail.center().x - width / 2.0, avail.top()),
-                egui::vec2(width, avail.height()),
-            );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(p.content)
+                    .inner_margin(egui::Margin::symmetric(20, 18)),
+            )
+            .show(ui, |ui| {
                 action = self.list_ui(ui);
             });
-        });
 
         if let Some(a) = self.form_ui(ui.ctx()) {
             action = Some(a);
@@ -98,65 +99,143 @@ impl Welcome {
         action
     }
 
-    fn list_ui(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        let mut action = None;
-        ui.horizontal(|ui| {
-            if ui.button("＋ New connection").clicked() {
-                self.form = Some(ConnectionForm::new(
-                    ConnectionConfig::new(DbKind::Postgres),
-                    true,
-                ));
+    fn side_ui(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            theme::app_icon(ui, 72.0);
+            ui.add_space(14.0);
+            ui.label(theme::title("TableRustin", 21.0));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    .size(12.0)
+                    .color(p.secondary),
+            );
+        });
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            let mut pref = ui.ctx().options(|o| o.theme_preference);
+            if theme::segmented(
+                ui,
+                &mut pref,
+                &[
+                    (egui::ThemePreference::System, "Auto"),
+                    (egui::ThemePreference::Light, "Light"),
+                    (egui::ThemePreference::Dark, "Dark"),
+                ],
+            ) {
+                ui.ctx().set_theme(pref);
             }
-            if ui.button("Open SQLite file…").clicked() {
+            ui.add_space(16.0);
+            let w = ui.available_width();
+            if ui
+                .add_sized([w, 28.0], egui::Button::new("Open SQLite File…"))
+                .clicked()
+            {
                 self.form = Some(ConnectionForm::new(
                     ConnectionConfig::new(DbKind::Sqlite),
                     true,
                 ));
             }
+            ui.add_space(2.0);
+            if ui
+                .add_sized([w, 28.0], egui::Button::new("Create Connection…"))
+                .clicked()
+            {
+                self.form = Some(ConnectionForm::new(
+                    ConnectionConfig::new(DbKind::Postgres),
+                    true,
+                ));
+            }
+        });
+    }
+
+    fn list_ui(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let p = theme::pal(ui);
+        let mut action = None;
+        let busy = self.connecting.is_some();
+
+        // Footer first, so the list takes the space that is left.
+        egui::Panel::bottom("welcome-footer")
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                left: 0,
+                right: 0,
+                top: 10,
+                bottom: 0,
+            }))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(name) = &self.connecting {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!("Connecting to {name}…")).color(p.secondary),
+                        );
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Saved in {}", self.store.path().display()))
+                                    .size(11.0)
+                                    .color(p.tertiary),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let selected = self
+                            .selected
+                            .as_deref()
+                            .and_then(|id| self.store.get(id))
+                            .cloned();
+                        if theme::primary_button(ui, "Connect", selected.is_some() && !busy)
+                            .on_hover_text("Enter")
+                            .clicked()
+                        {
+                            if let Some(cfg) = selected {
+                                action = Some(Action::Connect(cfg));
+                            }
+                        }
+                    });
+                });
+            });
+
+        ui.horizontal(|ui| {
+            ui.label(theme::title("Connections", 15.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::widgets::global_theme_preference_buttons(ui);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search connections")
-                        .desired_width(200.0),
-                );
+                ui.allocate_ui(egui::vec2(240.0, 24.0), |ui| {
+                    theme::search_field(ui, &mut self.search, "Search");
+                });
             });
         });
-
-        if let Some(name) = &self.connecting {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("Connecting to {name}…"));
-            });
-        }
+        ui.add_space(10.0);
         if let Some(err) = &self.error {
-            ui.colored_label(theme::error_color(ui), err);
+            theme::status_label(ui, err, false);
+            ui.add_space(6.0);
         }
-        ui.separator();
 
         if self.store.connections.is_empty() {
-            ui.add_space(30.0);
+            ui.add_space(60.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No saved connections yet.").weak());
+                let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                icons::paint(ui.painter(), r, Icon::Database, p.tertiary);
+                ui.add_space(10.0);
+                ui.label(theme::title("No Connections", 15.0).color(p.secondary));
+                ui.add_space(2.0);
                 ui.label(
-                    RichText::new(
-                        "Create one to get started: PostgreSQL, MySQL/MariaDB or SQLite.",
-                    )
-                    .weak(),
+                    RichText::new("Create one for PostgreSQL, MySQL, MariaDB or SQLite.")
+                        .color(p.tertiary),
                 );
             });
-            return None;
+            return action;
         }
 
-        let needle = self.search.to_lowercase();
-        let busy = self.connecting.is_some();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .max_height((ui.available_height() - 30.0).max(80.0))
-            .show(ui, |ui| {
-                let mut edit = None;
-                let mut duplicate = None;
-                for cfg in &self.store.connections {
+        // Enter connects the selected row; arrows move the selection.
+        let visible: Vec<ConnectionConfig> = {
+            let needle = self.search.to_lowercase();
+            self.store
+                .connections
+                .iter()
+                .filter(|cfg| {
                     let hay = format!(
                         "{} {} {}",
                         cfg.display_name(),
@@ -164,90 +243,84 @@ impl Welcome {
                         cfg.kind.label()
                     )
                     .to_lowercase();
-                    if !needle.is_empty() && !hay.contains(&needle) {
-                        continue;
-                    }
-                    let selected = self.selected.as_deref() == Some(cfg.id.as_str());
-                    let frame = egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .corner_radius(6.0)
-                        .fill(if selected {
-                            ui.visuals().selection.bg_fill.gamma_multiply(0.5)
-                        } else {
-                            ui.visuals().faint_bg_color
-                        });
-                    frame.show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(4.0, 36.0), egui::Sense::hover());
-                            ui.painter()
-                                .rect_filled(rect, 2.0, theme::tag_color(cfg.tag));
-                            // Only the text is clickable: a click area over the whole
-                            // card would sit on top of its buttons and take their clicks.
-                            let text = ui
-                                .vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(cfg.display_name()).strong());
-                                        theme::tag_badge(ui, cfg.tag);
-                                        if cfg.safe_mode != SafeMode::Off {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "🔒 {}",
-                                                    cfg.safe_mode.label()
-                                                ))
-                                                .small()
-                                                .weak(),
-                                            );
-                                        }
-                                    });
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {}",
-                                            cfg.kind.label(),
-                                            cfg.summary()
-                                        ))
-                                        .small()
-                                        .weak(),
-                                    );
-                                })
-                                .response
-                                .interact(egui::Sense::click())
-                                .on_hover_text("Double-click to connect");
-                            if text.clicked() {
-                                self.selected = Some(cfg.id.clone());
-                            }
-                            if text.double_clicked() && !busy {
-                                action = Some(Action::Connect(cfg.clone()));
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(!busy, egui::Button::new("Connect"))
-                                        .clicked()
-                                    {
-                                        action = Some(Action::Connect(cfg.clone()));
-                                    }
-                                    ui.menu_button("⋯", |ui| {
-                                        if ui.button("Edit…").clicked() {
-                                            edit = Some(cfg.clone());
-                                            ui.close();
-                                        }
-                                        if ui.button("Duplicate").clicked() {
-                                            duplicate = Some(cfg.clone());
-                                            ui.close();
-                                        }
-                                        if ui.button("Delete…").clicked() {
-                                            self.confirm_delete = Some(cfg.id.clone());
-                                            ui.close();
-                                        }
-                                    });
-                                },
-                            );
-                        });
+                    needle.is_empty() || hay.contains(&needle)
+                })
+                .cloned()
+                .collect()
+        };
+        let modal_open = self.form.is_some() || self.confirm_delete.is_some();
+        if !modal_open && ui.memory(|m| m.focused().is_none()) && !visible.is_empty() {
+            let pos = self
+                .selected
+                .as_deref()
+                .and_then(|id| visible.iter().position(|c| c.id == id));
+            let (down, up, enter) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::Enter),
+                )
+            });
+            if down {
+                let n = pos.map_or(0, |p| (p + 1).min(visible.len() - 1));
+                self.selected = Some(visible[n].id.clone());
+            }
+            if up {
+                let n = pos.map_or(0, |p| p.saturating_sub(1));
+                self.selected = Some(visible[n].id.clone());
+            }
+            if enter && !busy {
+                if let Some(p) = pos {
+                    action = Some(Action::Connect(visible[p].clone()));
+                }
+            }
+        }
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if visible.is_empty() {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("No results").color(p.tertiary));
                     });
-                    ui.add_space(4.0);
+                }
+                let mut edit = None;
+                let mut duplicate = None;
+                for cfg in &visible {
+                    let selected = self.selected.as_deref() == Some(cfg.id.as_str());
+                    let row = theme::connection_row(ui, cfg, selected);
+                    if row.response.clicked() || row.response.secondary_clicked() {
+                        self.selected = Some(cfg.id.clone());
+                    }
+                    if row.response.double_clicked() && !busy {
+                        action = Some(Action::Connect(cfg.clone()));
+                    }
+                    let mut menu = |ui: &mut egui::Ui| {
+                        if ui.button("Connect").clicked() {
+                            action = Some(Action::Connect(cfg.clone()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Edit…").clicked() {
+                            edit = Some(cfg.clone());
+                            ui.close();
+                        }
+                        if ui.button("Duplicate").clicked() {
+                            duplicate = Some(cfg.clone());
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(RichText::new("Delete…").color(p.red)).clicked() {
+                            self.confirm_delete = Some(cfg.id.clone());
+                            ui.close();
+                        }
+                    };
+                    if let Some(more) = &row.more {
+                        egui::Popup::menu(more).show(&mut menu);
+                    }
+                    row.response.context_menu(menu);
                 }
                 if let Some(cfg) = edit {
                     self.form = Some(ConnectionForm::new(cfg, false));
@@ -258,16 +331,6 @@ impl Welcome {
                     self.form = Some(ConnectionForm::new(cfg, true));
                 }
             });
-
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(format!(
-                "Connections are saved in {}",
-                self.store.path().display()
-            ))
-            .small()
-            .weak(),
-        );
         action
     }
 
@@ -279,19 +342,20 @@ impl Welcome {
         let mut connect = false;
 
         let title = if form.is_new {
-            "New connection"
+            "New Connection"
         } else {
-            "Edit connection"
+            "Edit Connection"
         };
-        let modal = egui::Modal::new(egui::Id::unique("connection-form")).show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.heading(title);
-            ui.add_space(6.0);
+        let modal = theme::modal(ctx, egui::Id::unique("connection-form")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(theme::title(title, 15.0));
+            ui.add_space(14.0);
             egui::Grid::new("form-grid")
                 .num_columns(2)
-                .spacing([12.0, 8.0])
+                .min_col_width(96.0)
+                .spacing([12.0, 9.0])
                 .show(ui, |ui| {
-                    ui.label("Name");
+                    form_label(ui, "Name");
                     let placeholder = form.cfg.display_name();
                     ui.add(
                         egui::TextEdit::singleline(&mut form.cfg.name)
@@ -300,7 +364,7 @@ impl Welcome {
                     );
                     ui.end_row();
 
-                    ui.label("Type");
+                    form_label(ui, "Type");
                     let before = form.cfg.kind;
                     egui::ComboBox::from_id_salt("kind")
                         .selected_text(form.cfg.kind.label())
@@ -331,21 +395,16 @@ impl Welcome {
                     }
                     ui.end_row();
 
-                    ui.label("Tag");
+                    form_label(ui, "Tag");
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("tag")
-                            .selected_text(form.cfg.tag.label())
-                            .show_ui(ui, |ui| {
-                                for t in Tag::ALL {
-                                    ui.selectable_value(&mut form.cfg.tag, t, t.label());
-                                }
-                            });
-                        theme::tag_badge(ui, form.cfg.tag);
+                        theme::tag_picker(ui, &mut form.cfg.tag, &Tag::ALL);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(form.cfg.tag.label()).color(theme::secondary(ui)));
                     });
                     ui.end_row();
 
                     if form.cfg.kind.is_file_based() {
-                        ui.label("File");
+                        form_label(ui, "File");
                         ui.add(
                             egui::TextEdit::singleline(&mut form.cfg.database)
                                 .hint_text("/path/to/database.sqlite  or  :memory:")
@@ -353,12 +412,12 @@ impl Welcome {
                         );
                         ui.end_row();
                     } else {
-                        ui.label("Host");
+                        form_label(ui, "Host");
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::TextEdit::singleline(&mut form.cfg.host).desired_width(200.0),
+                                egui::TextEdit::singleline(&mut form.cfg.host).desired_width(180.0),
                             );
-                            ui.label("Port");
+                            ui.label(RichText::new("Port").color(theme::secondary(ui)));
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut form.port_text)
@@ -372,11 +431,11 @@ impl Welcome {
                         });
                         ui.end_row();
 
-                        ui.label("User");
+                        form_label(ui, "User");
                         ui.add(egui::TextEdit::singleline(&mut form.cfg.user).desired_width(280.0));
                         ui.end_row();
 
-                        ui.label("Password");
+                        form_label(ui, "Password");
                         ui.add(
                             egui::TextEdit::singleline(&mut form.cfg.password)
                                 .password(true)
@@ -384,7 +443,7 @@ impl Welcome {
                         );
                         ui.end_row();
 
-                        ui.label("Database");
+                        form_label(ui, "Database");
                         ui.add(
                             egui::TextEdit::singleline(&mut form.cfg.database)
                                 .hint_text("optional")
@@ -393,15 +452,10 @@ impl Welcome {
                         ui.end_row();
                     }
 
-                    ui.label("Safe mode");
-                    egui::ComboBox::from_id_salt("safe")
-                        .selected_text(form.cfg.safe_mode.label())
-                        .width(280.0)
-                        .show_ui(ui, |ui| {
-                            for m in SafeMode::ALL {
-                                ui.selectable_value(&mut form.cfg.safe_mode, m, m.label());
-                            }
-                        });
+                    form_label(ui, "Safe mode");
+                    let opts: Vec<(SafeMode, &str)> =
+                        SafeMode::ALL.iter().map(|m| (*m, m.label())).collect();
+                    theme::segmented(ui, &mut form.cfg.safe_mode, &opts);
                     ui.end_row();
 
                     if !form.cfg.kind.is_file_based() {
@@ -409,7 +463,7 @@ impl Welcome {
                     }
                 });
 
-            ui.add_space(4.0);
+            ui.add_space(10.0);
             ui.label(
                 RichText::new(match form.cfg.safe_mode {
                     SafeMode::Off => "Statements run as soon as you run them.",
@@ -420,16 +474,16 @@ impl Welcome {
                         "Queries that change data are refused, and the grid cannot be edited."
                     }
                 })
-                .small()
-                .weak(),
+                .size(11.5)
+                .color(theme::pal(ui).tertiary),
             );
             if !form.cfg.kind.is_file_based() {
                 ui.label(
                     RichText::new(
-                        "The password is stored in the connections file, readable only by you.",
+                        "Passwords are stored in the connections file, readable only by you.",
                     )
-                    .small()
-                    .weak(),
+                    .size(11.5)
+                    .color(theme::pal(ui).tertiary),
                 );
             }
 
@@ -437,51 +491,35 @@ impl Welcome {
             if form.testing {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Testing…");
+                    ui.label(RichText::new("Testing…").color(theme::secondary(ui)));
                 });
             } else if let Some(r) = &form.test_result {
                 match r {
-                    Ok(v) => ui.colored_label(theme::ok_color(ui), format!("✔ Connected: {v}")),
-                    Err(e) => ui.colored_label(theme::error_color(ui), format!("✖ {e}")),
+                    Ok(v) => theme::status_label(ui, &format!("Connected: {v}"), true),
+                    Err(e) => theme::status_label(ui, e, false),
                 };
             }
             let invalid = form.cfg.validate().err();
             if let Some(why) = &invalid {
-                ui.label(RichText::new(why).small().weak());
+                ui.label(RichText::new(why).size(11.5).color(theme::pal(ui).orange));
             }
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        invalid.is_none() && !form.testing,
-                        egui::Button::new("Test"),
-                    )
-                    .clicked()
-                {
-                    form.testing = true;
-                    form.test_result = None;
-                    action = Some(Action::Test(form.cfg.clone()));
+            theme::dialog_buttons(ui, |ui| {
+                if theme::primary_button(ui, "Connect", invalid.is_none()).clicked() {
+                    save = true;
+                    connect = true;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            invalid.is_none(),
-                            egui::Button::new(RichText::new("Connect").strong()),
-                        )
-                        .clicked()
-                    {
-                        save = true;
-                        connect = true;
-                    }
-                    if ui
-                        .add_enabled(invalid.is_none(), egui::Button::new("Save"))
-                        .clicked()
-                    {
-                        save = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
+                if theme::button(ui, "Save", invalid.is_none()).clicked() {
+                    save = true;
+                }
+                if theme::button(ui, "Cancel", true).clicked() {
+                    close = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if theme::button(ui, "Test", invalid.is_none() && !form.testing).clicked() {
+                        form.testing = true;
+                        form.test_result = None;
+                        action = Some(Action::Test(form.cfg.clone()));
                     }
                 });
             });
@@ -515,18 +553,21 @@ impl Welcome {
             .map(|c| c.display_name())
             .unwrap_or_default();
         let mut close = false;
-        let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
-            ui.set_width(320.0);
-            ui.heading("Delete connection?");
-            ui.label(format!("“{name}” will be removed from your saved connections. The database itself is not touched."));
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Delete").clicked() {
+        let modal = theme::modal(ctx, egui::Id::unique("confirm-delete")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(theme::title(format!("Delete “{name}”?"), 15.0));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("It is removed from your saved connections. The database itself is not touched.")
+                    .color(theme::secondary(ui)),
+            );
+            theme::dialog_buttons(ui, |ui| {
+                if theme::destructive_button(ui, "Delete", true).clicked() {
                     self.store.remove(&id);
                     close = true;
                     self.save_store();
                 }
-                if ui.button("Cancel").clicked() {
+                if theme::button(ui, "Cancel", true).clicked() {
                     close = true;
                 }
             });
@@ -540,34 +581,38 @@ impl Welcome {
 /// The "Over SSH" part of the connection form.
 fn ssh_rows(ui: &mut egui::Ui, ssh: &mut tablerustin::ssh::SshConfig) {
     use tablerustin::ssh::SshAuth;
-    ui.label("SSH tunnel");
-    ui.checkbox(&mut ssh.enabled, "Connect through an SSH server");
+    form_label(ui, "SSH");
+    ui.checkbox(&mut ssh.enabled, "Connect through an SSH tunnel");
     ui.end_row();
     if !ssh.enabled {
         return;
     }
-    ui.label("SSH host");
+    form_label(ui, "SSH host");
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut ssh.host).desired_width(200.0));
-        ui.label("Port");
+        ui.label(RichText::new("Port").color(theme::secondary(ui)));
         ui.add(egui::DragValue::new(&mut ssh.port).range(1..=65535));
     });
     ui.end_row();
 
-    ui.label("SSH user");
+    form_label(ui, "SSH user");
     ui.add(egui::TextEdit::singleline(&mut ssh.user).desired_width(280.0));
     ui.end_row();
 
-    ui.label("SSH auth");
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut ssh.auth, SshAuth::Password, "Password");
-        ui.selectable_value(&mut ssh.auth, SshAuth::PrivateKey, "Private key");
-    });
+    form_label(ui, "Authentication");
+    theme::segmented(
+        ui,
+        &mut ssh.auth,
+        &[
+            (SshAuth::Password, "Password"),
+            (SshAuth::PrivateKey, "Private Key"),
+        ],
+    );
     ui.end_row();
 
     match ssh.auth {
         SshAuth::Password => {
-            ui.label("SSH password");
+            form_label(ui, "SSH password");
             ui.add(
                 egui::TextEdit::singleline(&mut ssh.password)
                     .password(true)
@@ -576,14 +621,14 @@ fn ssh_rows(ui: &mut egui::Ui, ssh: &mut tablerustin::ssh::SshConfig) {
             ui.end_row();
         }
         SshAuth::PrivateKey => {
-            ui.label("Key file");
+            form_label(ui, "Key file");
             ui.add(
                 egui::TextEdit::singleline(&mut ssh.key_path)
                     .hint_text("~/.ssh/id_ed25519")
                     .desired_width(280.0),
             );
             ui.end_row();
-            ui.label("Passphrase");
+            form_label(ui, "Passphrase");
             ui.add(
                 egui::TextEdit::singleline(&mut ssh.key_passphrase)
                     .password(true)
@@ -593,4 +638,11 @@ fn ssh_rows(ui: &mut egui::Ui, ssh: &mut tablerustin::ssh::SshConfig) {
             ui.end_row();
         }
     }
+}
+
+/// A right-aligned label for the left column of a form, as in macOS.
+fn form_label(ui: &mut egui::Ui, text: &str) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(RichText::new(format!("{text}:")).color(theme::secondary(ui)));
+    });
 }

@@ -10,6 +10,7 @@ use tablerustin::ddl::{self, Change, ColumnDef};
 use tablerustin::export::{self, Format};
 use tablerustin::sql::{self, Cell, TableRef};
 
+use super::icons::Icon;
 use super::{err_text, theme, Event, Worker};
 
 /// What to do once a dialog's work has succeeded.
@@ -226,10 +227,10 @@ fn column_fields(ui: &mut egui::Ui, kind: DbKind, def: &mut ColumnDef, with_pk: 
         .num_columns(2)
         .spacing([12.0, 8.0])
         .show(ui, |ui| {
-            ui.label("Name");
+            ui.label(RichText::new("Name").color(theme::secondary(ui)));
             ui.add(egui::TextEdit::singleline(&mut def.name).desired_width(260.0));
             ui.end_row();
-            ui.label("Type");
+            ui.label(RichText::new("Type").color(theme::secondary(ui)));
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut def.data_type).desired_width(200.0));
                 egui::ComboBox::from_id_salt("type-pick")
@@ -244,7 +245,7 @@ fn column_fields(ui: &mut egui::Ui, kind: DbKind, def: &mut ColumnDef, with_pk: 
                     });
             });
             ui.end_row();
-            ui.label("Default");
+            ui.label(RichText::new("Default").color(theme::secondary(ui)));
             ui.add(
                 egui::TextEdit::singleline(&mut def.default)
                     .hint_text("SQL expression, e.g. 0 or 'text' or now()")
@@ -263,17 +264,12 @@ fn column_fields(ui: &mut egui::Ui, kind: DbKind, def: &mut ColumnDef, with_pk: 
 }
 
 fn sql_block(ui: &mut egui::Ui, statements: &[String]) {
-    egui::ScrollArea::vertical()
-        .max_height(280.0)
-        .show(ui, |ui| {
-            let mut text = statements.join("\n");
-            ui.add(
-                egui::TextEdit::multiline(&mut text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .interactive(true),
-            );
-        });
+    theme::code_block(ui, &statements.join("\n"), 280.0);
+}
+
+fn dialog_title(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(theme::title(text, 15.0));
+    ui.add_space(10.0);
 }
 
 impl Dialog {
@@ -288,7 +284,7 @@ impl Dialog {
     ) -> Next {
         let kind = db.kind;
         let mut next = Next::Stay;
-        let modal = egui::Modal::new(egui::Id::unique("workspace-dialog")).show(ctx, |ui| {
+        let modal = theme::modal(ctx, egui::Id::unique("workspace-dialog")).show(ctx, |ui| {
             ui.set_width(560.0);
             match self {
                 Dialog::Sql {
@@ -297,15 +293,19 @@ impl Dialog {
                     danger,
                     ..
                 } => {
-                    ui.heading(title.as_str());
-                    if *danger {
-                        ui.colored_label(theme::error_color(ui), "This cannot be undone.");
-                    }
-                    ui.label("These statements will run:");
+                    dialog_title(ui, title.as_str());
+                    ui.label(
+                        RichText::new(if *danger {
+                            "This cannot be undone. These statements will run:"
+                        } else {
+                            "These statements will run in one transaction:"
+                        })
+                        .color(theme::secondary(ui)),
+                    );
+                    ui.add_space(8.0);
                     sql_block(ui, statements);
-                    ui.add_space(4.0);
-                    let label = if *danger { "Run it" } else { "Apply" };
-                    if buttons(ui, state, label, read_only) {
+                    let label = if *danger { "Run" } else { "Apply" };
+                    if buttons_with(ui, state, label, read_only, *danger) {
                         state.running = true;
                         state.error = None;
                         let (db, stmts) = (db.clone(), statements.clone());
@@ -321,7 +321,7 @@ impl Dialog {
                     }
                 }
                 Dialog::Column(ed) => {
-                    ui.heading(match &ed.old {
+                    dialog_title(ui, match &ed.old {
                         Some(c) => format!("Edit column {}", c.name),
                         None => format!("Add column to {}", ed.table.name),
                     });
@@ -331,8 +331,8 @@ impl Dialog {
                             RichText::new(
                                 "SQLite can only rename a column; other changes need a new table.",
                             )
-                            .small()
-                            .weak(),
+                            .size(11.5)
+                            .color(theme::pal(ui).tertiary),
                         );
                     }
                     if buttons(ui, state, "Review SQL", read_only) {
@@ -370,9 +370,9 @@ impl Dialog {
                     }
                 }
                 Dialog::Index(ed) => {
-                    ui.heading(format!("Add index to {}", ed.table.name));
+                    dialog_title(ui, format!("Add index to {}", ed.table.name));
                     ui.horizontal(|ui| {
-                        ui.label("Name");
+                        ui.label(RichText::new("Name").color(theme::secondary(ui)));
                         ui.add(
                             egui::TextEdit::singleline(&mut ed.name)
                                 .hint_text("generated if empty")
@@ -404,13 +404,13 @@ impl Dialog {
                 }
                 Dialog::CreateTable(ct) => {
                     ui.set_width(720.0);
-                    ui.heading("New table");
+                    dialog_title(ui, "New table");
                     ui.horizontal(|ui| {
                         if kind == DbKind::Postgres {
-                            ui.label("Schema");
+                            ui.label(RichText::new("Schema").color(theme::secondary(ui)));
                             ui.add(egui::TextEdit::singleline(&mut ct.schema).desired_width(100.0));
                         }
-                        ui.label("Name");
+                        ui.label(RichText::new("Name").color(theme::secondary(ui)));
                         ui.add(egui::TextEdit::singleline(&mut ct.name).desired_width(240.0));
                     });
                     ui.add_space(4.0);
@@ -423,7 +423,12 @@ impl Dialog {
                                 .spacing([8.0, 6.0])
                                 .show(ui, |ui| {
                                     for h in ["Column", "Type", "Default", "NULL", "PK", ""] {
-                                        ui.label(RichText::new(h).strong());
+                                        ui.label(
+                                            RichText::new(h)
+                                                .size(11.5)
+                                                .family(theme::semibold())
+                                                .color(theme::secondary(ui)),
+                                        );
                                     }
                                     ui.end_row();
                                     for (i, c) in ct.columns.iter_mut().enumerate() {
@@ -456,9 +461,7 @@ impl Dialog {
                                         );
                                         ui.checkbox(&mut c.nullable, "");
                                         ui.checkbox(&mut c.primary_key, "");
-                                        if ui
-                                            .small_button("✕")
-                                            .on_hover_text("Remove column")
+                                        if theme::icon_button(ui, Icon::Minus, "Remove column")
                                             .clicked()
                                         {
                                             remove = Some(i);
@@ -470,14 +473,14 @@ impl Dialog {
                     if let Some(i) = remove {
                         ct.columns.remove(i);
                     }
-                    if ui.button("＋ Column").clicked() {
+                    ui.add_space(4.0);
+                    if theme::toolbar_button(ui, Some(Icon::Plus), "Add Column", true).clicked() {
                         ct.columns.push(ColumnDef {
                             nullable: true,
                             data_type: type_suggestions(kind)[0].into(),
                             ..Default::default()
                         });
                     }
-                    ui.separator();
                     if buttons(ui, state, "Review SQL", read_only) {
                         let schema = Some(ct.schema.trim()).filter(|s| !s.is_empty());
                         let table = TableRef::new(schema, ct.name.trim());
@@ -495,9 +498,9 @@ impl Dialog {
                     }
                 }
                 Dialog::RenameTable { table, name } => {
-                    ui.heading(format!("Rename {}", table.name));
+                    dialog_title(ui, format!("Rename {}", table.name));
                     ui.horizontal(|ui| {
-                        ui.label("New name");
+                        ui.label(RichText::new("New name").color(theme::secondary(ui)));
                         ui.add(egui::TextEdit::singleline(name).desired_width(300.0));
                     });
                     if buttons(ui, state, "Review SQL", read_only) {
@@ -515,7 +518,7 @@ impl Dialog {
                     }
                 }
                 Dialog::Export(ex) => {
-                    ui.heading(format!("Export {}", ex.name));
+                    dialog_title(ui, format!("Export {}", ex.name));
                     ui.label(match &ex.source {
                         ExportSource::Table {
                             where_clause: Some(w),
@@ -529,11 +532,11 @@ impl Dialog {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Format");
+                        ui.label(RichText::new("Format").color(theme::secondary(ui)));
                         let before = ex.format;
-                        for f in Format::ALL {
-                            ui.selectable_value(&mut ex.format, f, f.label());
-                        }
+                        let opts: Vec<(Format, &str)> =
+                            Format::ALL.iter().map(|f| (*f, f.label())).collect();
+                        theme::segmented(ui, &mut ex.format, &opts);
                         if before != ex.format {
                             if let Some(stem) =
                                 ex.path.strip_suffix(&format!(".{}", before.extension()))
@@ -543,7 +546,7 @@ impl Dialog {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("File");
+                        ui.label(RichText::new("File").color(theme::secondary(ui)));
                         ui.add(egui::TextEdit::singleline(&mut ex.path).desired_width(460.0));
                     });
                     if buttons(ui, state, "Export", false) {
@@ -606,13 +609,13 @@ impl Dialog {
                     }
                 }
                 Dialog::Import(im) => {
-                    ui.heading(format!("Import CSV into {}", im.table.name));
+                    dialog_title(ui, format!("Import CSV into {}", im.table.name));
                     ui.label(
                         "The first line must name the columns. Every row is inserted in one \
                          transaction: if one fails, none are kept.",
                     );
                     ui.horizontal(|ui| {
-                        ui.label("File");
+                        ui.label(RichText::new("File").color(theme::secondary(ui)));
                         ui.add(
                             egui::TextEdit::singleline(&mut im.path)
                                 .hint_text("/path/to/file.csv")
@@ -653,7 +656,8 @@ impl Dialog {
                 }
             }
             if let Some(e) = &state.error {
-                ui.colored_label(theme::error_color(ui), RichText::new(e).monospace());
+                ui.add_space(8.0);
+                theme::status_label(ui, e, false);
             }
             if state.cancelled {
                 next = Next::Close;
@@ -707,27 +711,39 @@ fn review(
 
 /// The OK / Cancel row. Returns true when OK was clicked.
 fn buttons(ui: &mut egui::Ui, state: &mut DialogState, ok: &str, blocked: bool) -> bool {
+    buttons_with(ui, state, ok, blocked, false)
+}
+
+/// The macOS button row: Cancel, then the default action on the right
+/// (red when it destroys something).
+fn buttons_with(
+    ui: &mut egui::Ui,
+    state: &mut DialogState,
+    ok: &str,
+    blocked: bool,
+    danger: bool,
+) -> bool {
     let mut clicked = false;
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    theme::dialog_buttons(ui, |ui| {
         let enabled = !state.running && !blocked;
-        if ui
-            .add_enabled(enabled, egui::Button::new(RichText::new(ok).strong()))
-            .clicked()
-        {
+        let resp = if danger {
+            theme::destructive_button(ui, ok, enabled)
+        } else {
+            theme::primary_button(ui, ok, enabled)
+        };
+        if resp.clicked() {
             clicked = true;
         }
-        if ui
-            .add_enabled(!state.running, egui::Button::new("Cancel"))
-            .clicked()
-        {
+        if theme::button(ui, "Cancel", !state.running).clicked() {
             state.cancelled = true;
         }
         if state.running {
             ui.spinner();
         }
         if blocked {
-            ui.label(RichText::new("🔒 Read-only connection (safe mode).").weak());
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                theme::capsule(ui, Icon::Lock, "Read-only connection");
+            });
         }
     });
     clicked

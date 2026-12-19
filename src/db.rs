@@ -705,7 +705,9 @@ mod tests {
         }
         let idx = db.indexes(&t).await.unwrap();
         assert!(idx.iter().any(|i| i.name == "tr_ddl_age_idx"), "{idx:?}");
-        assert!(idx.iter().any(|i| i.name == "tr_ddl_age_idx" && !i.constraint));
+        assert!(idx
+            .iter()
+            .any(|i| i.name == "tr_ddl_age_idx" && !i.constraint));
         if k != DbKind::Sqlite {
             // The primary key's index belongs to its constraint.
             assert!(idx.iter().any(|i| i.constraint), "{idx:?}");

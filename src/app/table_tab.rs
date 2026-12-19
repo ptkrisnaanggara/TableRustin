@@ -15,6 +15,7 @@ use super::dialogs::{
     After, ColumnEditor, Dialog, ExportDialog, ExportSource, ImportDialog, IndexEditor,
 };
 use super::grid::{self, ROW_HEIGHT};
+use super::icons::{self, Icon};
 use super::{err_text, theme, Event, Structure, TableLoad, Worker};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,8 +128,7 @@ impl TableTab {
     }
 
     pub fn title(&self) -> String {
-        let mark = if self.pending_count() > 0 { " •" } else { "" };
-        format!("{}{}", self.table.name, mark)
+        self.table.name.clone()
     }
 
     pub fn pending_count(&self) -> usize {
@@ -498,7 +498,11 @@ impl TableTab {
         self.toolbar(ui, worker, db);
         match self.view {
             View::Data => self.data_view(ui, worker, db),
-            View::Structure => self.structure_view(ui, db.kind),
+            View::Structure => {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| self.structure_view(ui, db.kind));
+            }
         }
         self.review_window(ui.ctx(), worker, db);
     }
@@ -553,142 +557,155 @@ impl TableTab {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, worker: &Worker, db: &Arc<Database>) {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.view, View::Data, "Data");
-            if ui
-                .selectable_value(&mut self.view, View::Structure, "Structure")
-                .clicked()
-                && self.structure.is_none()
-            {
-                self.load_structure(worker, db);
-            }
-            ui.separator();
-            if ui.button("⟳").on_hover_text("Reload (Ctrl+R)").clicked() {
-                self.refresh(worker, db);
-            }
-            if self.view != View::Data {
-                return;
-            }
-            let filter_label = match self.applied_where {
-                Some(_) => "Filter ●",
-                None => "Filter",
-            };
-            if ui
-                .selectable_label(self.show_filters, filter_label)
-                .on_hover_text("Ctrl+F")
-                .clicked()
-            {
-                self.show_filters = !self.show_filters;
-                if self.show_filters && self.filters.is_empty() {
-                    self.add_filter(None, None);
+        let p = theme::pal(ui);
+        egui::Frame::new()
+            .fill(p.content)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let before = self.view;
+                    theme::segmented(
+                        ui,
+                        &mut self.view,
+                        &[(View::Data, "Data"), (View::Structure, "Structure")],
+                    );
+                    if before != self.view
+                        && self.view == View::Structure
+                        && self.structure.is_none()
+                    {
+                        self.load_structure(worker, db);
+                    }
+                    ui.add_space(10.0);
+                    if theme::icon_button(ui, Icon::Reload, "Reload (Ctrl+R)").clicked() {
+                        self.refresh(worker, db);
+                    }
+                    if self.view == View::Data {
+                        let filter_on = self.show_filters || self.applied_where.is_some();
+                        let tip = if self.applied_where.is_some() {
+                            "Filter is applied (Ctrl+F)"
+                        } else {
+                            "Filter rows (Ctrl+F)"
+                        };
+                        if theme::icon_toggle(ui, Icon::Filter, filter_on, tip).clicked() {
+                            self.show_filters = !self.show_filters;
+                            if self.show_filters && self.filters.is_empty() {
+                                self.add_filter(None, None);
+                            }
+                        }
+                        if theme::icon_toggle(ui, Icon::Rows, self.show_details, "Row details")
+                            .clicked()
+                        {
+                            self.show_details = !self.show_details;
+                        }
+                        ui.add_space(8.0);
+                        let editable = !self.read_only && !self.column_names().is_empty();
+                        let sel_row = self.selected.map(|(r, _)| r);
+                        ui.add_enabled_ui(editable, |ui| {
+                            if theme::icon_button(ui, Icon::Plus, "Add row").clicked() {
+                                self.add_row(None);
+                            }
+                        });
+                        let undo = sel_row.is_some_and(|r| self.deleted.contains(&r));
+                        ui.add_enabled_ui(editable && sel_row.is_some(), |ui| {
+                            let tip = if undo { "Restore row" } else { "Delete row" };
+                            if theme::icon_toggle(ui, Icon::Minus, undo, tip).clicked() {
+                                if let Some(r) = sel_row {
+                                    self.toggle_delete(r);
+                                }
+                            }
+                        });
+                        if self.read_only {
+                            ui.add_space(8.0);
+                            theme::capsule(
+                                ui,
+                                Icon::Lock,
+                                if self.is_view { "View" } else { "Read-only" },
+                            );
+                        }
+                        let n = self.pending_count();
+                        if n > 0 {
+                            ui.add_space(12.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            theme::dot(ui, p.orange, 3.5);
+                            let noun = if n == 1 { "change" } else { "changes" };
+                            ui.label(RichText::new(format!("{n} {noun}")).color(p.secondary));
+                            if theme::toolbar_button(ui, None, "Discard", true).clicked() {
+                                self.discard_changes();
+                            }
+                            if theme::toolbar_button(ui, None, "Review…", true)
+                                .on_hover_text("See the SQL that will run")
+                                .clicked()
+                            {
+                                self.commit_editing();
+                                self.show_review = true;
+                            }
+                            if theme::primary_button(ui, "Commit", !self.committing)
+                                .on_hover_text("Ctrl+S")
+                                .clicked()
+                            {
+                                self.commit(worker, db);
+                            }
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if self.view == View::Data {
+                            if !self.read_only
+                                && theme::icon_button(
+                                    ui,
+                                    Icon::Upload,
+                                    "Import rows from a CSV file",
+                                )
+                                .clicked()
+                            {
+                                self.request = Some(Dialog::Import(ImportDialog {
+                                    table: self.table.clone(),
+                                    path: String::new(),
+                                    empty_is_null: true,
+                                }));
+                            }
+                            if theme::icon_button(
+                                ui,
+                                Icon::Download,
+                                "Export every matching row to a file",
+                            )
+                            .clicked()
+                            {
+                                self.request = Some(Dialog::Export(ExportDialog::new(
+                                    &self.table.name,
+                                    ExportSource::Table {
+                                        table: self.table.clone(),
+                                        where_clause: self.applied_where.clone(),
+                                    },
+                                )));
+                            }
+                            if theme::toolbar_button(ui, None, "Copy CSV", true)
+                                .on_hover_text("Copy this page as CSV")
+                                .clicked()
+                            {
+                                ui.ctx()
+                                    .copy_text(sql::to_csv(&self.data.columns, &self.data.rows));
+                                self.status =
+                                    Some(format!("Copied {} row(s) as CSV.", self.data.rows.len()));
+                            }
+                        }
+                        if self.loading || self.committing || self.structure_loading {
+                            ui.add_space(6.0);
+                            ui.spinner();
+                        }
+                    });
+                });
+                if self.view == View::Data && self.show_filters {
+                    ui.add_space(6.0);
+                    self.filter_bar(ui, worker, db);
                 }
-            }
-            if ui
-                .selectable_label(self.show_details, "Row details")
-                .on_hover_text("Show the selected row as a form")
-                .clicked()
-            {
-                self.show_details = !self.show_details;
-            }
-            ui.separator();
-            let editable = !self.read_only && !self.column_names().is_empty();
-            if ui
-                .add_enabled(editable, egui::Button::new("＋ Row"))
-                .clicked()
-            {
-                self.add_row(None);
-            }
-            let sel_row = self.selected.map(|(r, _)| r);
-            let del_label = match sel_row {
-                Some(r) if self.deleted.contains(&r) => "Undo delete",
-                _ => "− Row",
-            };
-            if ui
-                .add_enabled(editable && sel_row.is_some(), egui::Button::new(del_label))
-                .clicked()
-            {
-                if let Some(r) = sel_row {
-                    self.toggle_delete(r);
-                }
-            }
-            if self.read_only {
-                ui.label(
-                    RichText::new(if self.is_view {
-                        "View: read-only"
-                    } else {
-                        "🔒 Read-only"
-                    })
-                    .weak(),
-                );
-            }
-            let n = self.pending_count();
-            if n > 0 {
-                ui.separator();
-                if ui
-                    .button(RichText::new(format!("Review {n} change(s)")).strong())
-                    .clicked()
-                {
-                    self.commit_editing();
-                    self.show_review = true;
-                }
-                if ui
-                    .add_enabled(!self.committing, egui::Button::new("Commit"))
-                    .on_hover_text("Ctrl+S")
-                    .clicked()
-                {
-                    self.commit(worker, db);
-                }
-                if ui.button("Discard").clicked() {
-                    self.discard_changes();
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.read_only
-                    && ui
-                        .button("Import…")
-                        .on_hover_text("Import rows from a CSV file")
-                        .clicked()
-                {
-                    self.request = Some(Dialog::Import(ImportDialog {
-                        table: self.table.clone(),
-                        path: String::new(),
-                        empty_is_null: true,
-                    }));
-                }
-                if ui
-                    .button("Export…")
-                    .on_hover_text("Export every row that matches the filter to a file")
-                    .clicked()
-                {
-                    self.request = Some(Dialog::Export(ExportDialog::new(
-                        &self.table.name,
-                        ExportSource::Table {
-                            table: self.table.clone(),
-                            where_clause: self.applied_where.clone(),
-                        },
-                    )));
-                }
-                if ui
-                    .button("Copy CSV")
-                    .on_hover_text("Copy this page as CSV")
-                    .clicked()
-                {
-                    ui.ctx()
-                        .copy_text(sql::to_csv(&self.data.columns, &self.data.rows));
-                    self.status = Some(format!("Copied {} row(s) as CSV.", self.data.rows.len()));
-                }
-                if self.loading || self.committing {
-                    ui.spinner();
+                if let Some(e) = &self.error {
+                    ui.add_space(4.0);
+                    theme::status_label(ui, e, false);
                 }
             });
-        });
-        if self.view == View::Data && self.show_filters {
-            self.filter_bar(ui, worker, db);
-        }
-        if let Some(e) = &self.error {
-            ui.colored_label(theme::error_color(ui), e);
-        }
-        ui.separator();
+        theme::hairline(ui);
     }
 
     fn add_filter(&mut self, column: Option<String>, value: Option<Cell>) {
@@ -746,7 +763,7 @@ impl TableTab {
                         apply = true;
                     }
                 }
-                if ui.small_button("✕").clicked() {
+                if theme::icon_button(ui, Icon::Minus, "Remove condition").clicked() {
                     remove = Some(i);
                 }
             });
@@ -755,27 +772,33 @@ impl TableTab {
             self.filters.remove(i);
         }
         ui.horizontal(|ui| {
-            ui.label("WHERE");
+            ui.label(
+                RichText::new("WHERE")
+                    .monospace()
+                    .color(theme::secondary(ui)),
+            );
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.raw_where)
                     .hint_text("raw SQL condition, e.g. created_at > now() - interval '1 day'")
                     .code_editor()
-                    .desired_width((ui.available_width() - 260.0).max(120.0)),
+                    .desired_width((ui.available_width() - 230.0).max(120.0)),
             );
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 apply = true;
             }
-            if ui.button("＋ Condition").clicked() {
+            if theme::icon_button(ui, Icon::Plus, "Add condition").clicked() {
                 self.add_filter(None, None);
             }
-            if ui.button(RichText::new("Apply").strong()).clicked() {
-                apply = true;
-            }
-            if ui.button("Clear").clicked() {
-                self.filters.clear();
-                self.raw_where.clear();
-                apply = true;
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::primary_button(ui, "Apply", true).clicked() {
+                    apply = true;
+                }
+                if theme::button(ui, "Clear", true).clicked() {
+                    self.filters.clear();
+                    self.raw_where.clear();
+                    apply = true;
+                }
+            });
         });
         if apply {
             self.apply_filters(worker, db);
@@ -783,30 +806,49 @@ impl TableTab {
     }
 
     fn data_view(&mut self, ui: &mut egui::Ui, worker: &Worker, db: &Arc<Database>) {
-        egui::Panel::bottom(("pager", self.id)).show(ui, |ui| self.pager(ui, worker, db));
+        let p = theme::pal(ui);
+        egui::Panel::bottom(("pager", self.id))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.chrome)
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ui, |ui| self.pager(ui, worker, db));
         if self.show_details {
             egui::Panel::right(("details", self.id))
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.chrome)
+                        .inner_margin(egui::Margin::symmetric(12, 10)),
+                )
                 .resizable(true)
                 .default_size(300.0)
                 .show(ui, |ui| self.details(ui));
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.column_names().is_empty() {
-                if !self.loading {
-                    ui.label(RichText::new("No columns.").weak());
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.content))
+            .show(ui, |ui| {
+                if self.column_names().is_empty() {
+                    if !self.loading {
+                        ui.add_space(20.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("No columns").color(p.tertiary));
+                        });
+                    }
+                    return;
                 }
-                return;
-            }
-            egui::ScrollArea::horizontal()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.grid(ui, worker, db);
-                });
-        });
+                egui::ScrollArea::horizontal()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.grid(ui, worker, db);
+                    });
+            });
     }
 
     fn pager(&mut self, ui: &mut egui::Ui, worker: &Worker, db: &Arc<Database>) {
+        let p = theme::pal(ui);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
             let pages = self
                 .total
                 .map(|t| (t as usize).div_ceil(self.page_size).max(1));
@@ -815,34 +857,39 @@ impl TableTab {
                 None => self.data.rows.len() == self.page_size,
             };
             let mut go = None;
-            if ui
-                .add_enabled(self.page > 0, egui::Button::new("«"))
-                .clicked()
-            {
-                go = Some(0);
-            }
-            if ui
-                .add_enabled(self.page > 0, egui::Button::new("‹"))
-                .clicked()
-            {
-                go = Some(self.page - 1);
-            }
-            ui.label(match pages {
-                Some(p) => format!("Page {} of {p}", self.page + 1),
-                None => format!("Page {}", self.page + 1),
-            });
-            if ui.add_enabled(can_next, egui::Button::new("›")).clicked() {
-                go = Some(self.page + 1);
-            }
-            if let Some(p) = pages {
-                if ui.add_enabled(can_next, egui::Button::new("»")).clicked() {
-                    go = Some(p - 1);
+            ui.add_enabled_ui(self.page > 0, |ui| {
+                if theme::icon_button(ui, Icon::ChevronFirst, "First page").clicked() {
+                    go = Some(0);
                 }
-            }
+                if theme::icon_button(ui, Icon::ChevronLeft, "Previous page").clicked() {
+                    go = Some(self.page - 1);
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(match pages {
+                    Some(p) => format!("Page {} of {p}", self.page + 1),
+                    None => format!("Page {}", self.page + 1),
+                })
+                .size(12.0)
+                .color(p.secondary),
+            );
+            ui.add_space(4.0);
+            ui.add_enabled_ui(can_next, |ui| {
+                if theme::icon_button(ui, Icon::ChevronRight, "Next page").clicked() {
+                    go = Some(self.page + 1);
+                }
+                if let Some(p) = pages {
+                    if theme::icon_button(ui, Icon::ChevronLast, "Last page").clicked() {
+                        go = Some(p - 1);
+                    }
+                }
+            });
+            ui.add_space(8.0);
             let before = self.page_size;
             egui::ComboBox::from_id_salt(("pagesize", self.id))
                 .selected_text(format!("{} rows", self.page_size))
-                .width(90.0)
+                .width(84.0)
                 .show_ui(ui, |ui| {
                     for n in [100, 300, 1000, 5000] {
                         ui.selectable_value(&mut self.page_size, n, format!("{n} rows"));
@@ -862,25 +909,35 @@ impl TableTab {
                 }
             }
 
+            ui.add_space(10.0);
             let start = self.page * self.page_size;
             let shown = self.data.rows.len();
             let range = if shown == 0 {
                 "No rows".to_string()
             } else {
-                format!("Rows {}–{}", start + 1, start + shown)
+                format!("{}–{}", start + 1, start + shown)
             };
-            let of = self.total.map(|t| format!(" of {t}")).unwrap_or_default();
+            let of = self
+                .total
+                .map(|t| format!(" of {t} rows"))
+                .unwrap_or_default();
             ui.label(
                 RichText::new(format!(
-                    "{range}{of} · {} ms",
+                    "{range}{of}  ·  {} ms",
                     self.data.elapsed.as_millis()
                 ))
-                .weak(),
+                .size(12.0)
+                .color(p.secondary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(
-                    egui::Label::new(RichText::new(&self.last_sql).monospace().small().weak())
-                        .truncate(),
+                    egui::Label::new(
+                        RichText::new(&self.last_sql)
+                            .monospace()
+                            .size(11.0)
+                            .color(p.tertiary),
+                    )
+                    .truncate(),
                 )
                 .on_hover_text(&self.last_sql);
             });
@@ -932,17 +989,26 @@ impl TableTab {
         builder
             .header(ROW_HEIGHT + 4.0, |mut header| {
                 header.col(|ui| {
-                    ui.label(RichText::new("#").weak());
+                    grid::header_bg(ui);
+                    ui.label(RichText::new("#").size(11.5).color(theme::pal(ui).tertiary));
                 });
                 for (i, n) in names.iter().enumerate() {
                     header.col(|ui| {
-                        let arrow = match &self.sort {
-                            Some((c, true)) if c == n => " ▲",
-                            Some((c, false)) if c == n => " ▼",
-                            _ => "",
+                        let p = theme::pal(ui);
+                        grid::header_bg(ui);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if pks[i] {
+                            let (r, _) = ui
+                                .allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
+                            icons::paint(ui.painter(), r, Icon::Key, p.orange);
+                        }
+                        let sorted = match &self.sort {
+                            Some((c, asc)) if c == n => Some(*asc),
+                            _ => None,
                         };
-                        let key = if pks[i] { "🔑 " } else { "" };
-                        let text = RichText::new(format!("{key}{n}{arrow}")).strong();
+                        let text = RichText::new(n.as_str())
+                            .size(12.0)
+                            .family(theme::semibold());
                         let resp = ui
                             .add(
                                 egui::Label::new(text)
@@ -950,6 +1016,20 @@ impl TableTab {
                                     .sense(egui::Sense::click()),
                             )
                             .on_hover_text(format!("{n}\n{}\nClick to sort", types[i]));
+                        if let Some(asc) = sorted {
+                            let (r, _) =
+                                ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+                            icons::paint(
+                                ui.painter(),
+                                r,
+                                if asc {
+                                    Icon::ChevronUp
+                                } else {
+                                    Icon::ChevronDown
+                                },
+                                p.accent,
+                            );
+                        }
                         if resp.clicked() {
                             sort_click = Some(n.clone());
                         }
@@ -976,7 +1056,11 @@ impl TableTab {
                         } else {
                             (self.page * self.page_size + r + 1).to_string()
                         };
-                        ui.label(RichText::new(label).weak().small());
+                        ui.label(
+                            RichText::new(label)
+                                .size(11.0)
+                                .color(theme::pal(ui).tertiary),
+                        );
                     });
                     if num.clicked() {
                         actions.push(CellAction::Select(r, 0));
@@ -1166,7 +1250,7 @@ impl TableTab {
 
     fn details(&mut self, ui: &mut egui::Ui) {
         let Some((r, _)) = self.selected.filter(|(r, _)| *r < self.total_rows()) else {
-            ui.label(RichText::new("Select a row to see it here.").weak());
+            ui.label(RichText::new("Select a row to see it here.").color(theme::pal(ui).tertiary));
             return;
         };
         let names = self.column_names();
@@ -1177,9 +1261,10 @@ impl TableTab {
             } else {
                 format!("Row {}", self.page * self.page_size + r + 1)
             })
-            .strong(),
+            .size(13.5)
+            .family(theme::semibold()),
         );
-        ui.separator();
+        ui.add_space(8.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1191,8 +1276,8 @@ impl TableTab {
                         .map(|x| x.data_type.clone())
                         .unwrap_or_default();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).strong());
-                        ui.label(RichText::new(ty).small().weak());
+                        ui.label(RichText::new(name).size(12.0).family(theme::semibold()));
+                        ui.label(RichText::new(ty).size(11.0).color(theme::pal(ui).tertiary));
                     });
                     let current = self.value(r, c);
                     let mut text = current.clone().flatten().unwrap_or_default();
@@ -1214,15 +1299,18 @@ impl TableTab {
                     }
                     if editable {
                         ui.horizontal(|ui| {
-                            if ui.small_button("NULL").clicked() {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if theme::toolbar_button(ui, None, "Set NULL", true).clicked() {
                                 self.set_value(r, c, None);
                             }
-                            if is_new && ui.small_button("DEFAULT").clicked() {
+                            if is_new
+                                && theme::toolbar_button(ui, None, "Set DEFAULT", true).clicked()
+                            {
                                 self.set_default(r, c);
                             }
                         });
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(8.0);
                 }
             });
     }
@@ -1240,41 +1328,50 @@ impl TableTab {
         let mut commit = false;
         let mut discard = false;
         let mut close = false;
-        let modal = egui::Modal::new(egui::Id::unique(("review", self.id))).show(ctx, |ui| {
+        let modal = theme::modal(ctx, egui::Id::unique(("review", self.id))).show(ctx, |ui| {
             ui.set_width(640.0);
-            ui.heading("Review changes");
-            ui.label(format!("{} statement(s) will run in one transaction. If one fails, none are applied.", statements.len()));
+            ui.label(theme::title("Review Changes", 15.0));
+            ui.add_space(2.0);
+            let n = statements.len();
+            ui.label(
+                RichText::new(format!(
+                    "{n} statement{} will run in one transaction. If one fails, nothing is changed.",
+                    if n == 1 { "" } else { "s" }
+                ))
+                .color(theme::secondary(ui)),
+            );
             if !has_pk && (!self.edits.is_empty() || !self.deleted.is_empty()) {
-                ui.colored_label(
-                    theme::error_color(ui),
+                ui.add_space(4.0);
+                theme::status_label(
+                    ui,
                     "This table has no primary key: rows are matched on all their values, so identical rows change together.",
+                    false,
                 );
             }
             if let Some(e) = &self.error {
-                ui.colored_label(theme::error_color(ui), e);
+                ui.add_space(4.0);
+                theme::status_label(ui, e, false);
             }
-            ui.add_space(4.0);
-            let mut text = statements.join("\n");
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut text).code_editor().desired_width(f32::INFINITY).interactive(true));
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!self.committing, egui::Button::new(RichText::new("Commit").strong())).clicked() {
+            ui.add_space(10.0);
+            theme::code_block(ui, &statements.join("\n"), 340.0);
+            theme::dialog_buttons(ui, |ui| {
+                if theme::primary_button(ui, "Commit", !self.committing).clicked() {
                     commit = true;
                 }
-                if ui.button("Copy SQL").clicked() {
-                    ui.ctx().copy_text(statements.join("\n"));
-                }
-                if ui.button("Discard changes").clicked() {
-                    discard = true;
-                }
-                if ui.button("Close").clicked() {
+                if theme::button(ui, "Cancel", true).clicked() {
                     close = true;
                 }
                 if self.committing {
                     ui.spinner();
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if theme::toolbar_button(ui, None, "Copy SQL", true).clicked() {
+                        ui.ctx().copy_text(statements.join("\n"));
+                    }
+                    if theme::toolbar_button(ui, None, "Discard All", true).clicked() {
+                        discard = true;
+                    }
+                });
             });
         });
         if commit {
@@ -1289,112 +1386,184 @@ impl TableTab {
     }
 
     fn structure_view(&mut self, ui: &mut egui::Ui, kind: DbKind) {
+        let p = theme::pal(ui);
         if self.structure_loading {
             ui.spinner();
         }
         if let Some(e) = &self.structure_error {
-            ui.colored_label(theme::error_color(ui), e);
+            theme::status_label(ui, e, false);
         }
         let Some(s) = &self.structure else { return };
         let editable = !self.read_only;
         let table = self.table.clone();
         let mut request = None;
+        let section =
+            |ui: &mut egui::Ui, title: &str, count: Option<usize>, add: Option<&str>| -> bool {
+                let mut clicked = false;
+                ui.horizontal(|ui| {
+                    ui.label(theme::title(title, 13.5));
+                    if let Some(n) = count {
+                        ui.label(RichText::new(n.to_string()).color(theme::pal(ui).tertiary));
+                    }
+                    if let Some(tip) = add {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            clicked =
+                                theme::toolbar_button(ui, Some(Icon::Plus), tip, true).clicked();
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                clicked
+            };
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Columns").strong());
-                    if editable && ui.small_button("＋ Column").clicked() {
-                        request = Some(Dialog::Column(ColumnEditor::new(table.clone(), None)));
-                    }
-                });
-                egui::Grid::new(("structure-cols", self.id))
-                    .striped(true)
-                    .num_columns(6)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        for h in ["name", "type", "nullable", "default", "key", ""] {
-                            ui.label(RichText::new(h).strong());
-                        }
-                        ui.end_row();
-                        for c in &s.columns {
-                            ui.label(RichText::new(&c.name).monospace());
-                            ui.label(RichText::new(&c.data_type).monospace());
-                            ui.label(if c.nullable { "YES" } else { "NO" });
-                            // Blank, not NULL: "no default" is not "DEFAULT NULL".
-                            ui.label(
-                                RichText::new(c.default.clone().unwrap_or_default()).monospace(),
-                            );
-                            ui.label(if c.primary_key { "PRIMARY KEY" } else { "" });
-                            ui.horizontal(|ui| {
-                                if editable && ui.small_button("Edit").clicked() {
-                                    request = Some(Dialog::Column(ColumnEditor::new(
-                                        table.clone(),
-                                        Some(c),
-                                    )));
-                                }
-                                if editable && ui.small_button("Drop").clicked() {
-                                    request = Some(Dialog::Sql {
-                                        title: format!("Drop column {}?", c.name),
-                                        statements: tablerustin::ddl::change_sql(
-                                            kind,
-                                            &table,
-                                            &tablerustin::ddl::Change::DropColumn(c.name.clone()),
-                                        )
-                                        .unwrap_or_default(),
-                                        danger: true,
-                                        after: After::RefreshTable(table.clone()),
-                                    });
-                                }
-                            });
+                if section(
+                    ui,
+                    "Columns",
+                    Some(s.columns.len()),
+                    editable.then_some("Add Column"),
+                ) {
+                    request = Some(Dialog::Column(ColumnEditor::new(table.clone(), None)));
+                }
+                theme::card(ui, |ui| {
+                    egui::Grid::new(("structure-cols", self.id))
+                        .striped(true)
+                        .num_columns(6)
+                        .min_col_width(60.0)
+                        .spacing([20.0, 8.0])
+                        .show(ui, |ui| {
+                            for h in ["Name", "Type", "Nullable", "Default", "Key", ""] {
+                                ui.label(
+                                    RichText::new(h)
+                                        .size(11.5)
+                                        .family(theme::semibold())
+                                        .color(p.secondary),
+                                );
+                            }
                             ui.end_row();
+                            for c in &s.columns {
+                                ui.label(RichText::new(&c.name).family(theme::semibold()));
+                                ui.label(
+                                    RichText::new(&c.data_type).monospace().color(p.secondary),
+                                );
+                                ui.label(
+                                    RichText::new(if c.nullable { "Yes" } else { "No" })
+                                        .color(p.secondary),
+                                );
+                                // Blank, not NULL: "no default" is not "DEFAULT NULL".
+                                ui.label(
+                                    RichText::new(c.default.clone().unwrap_or_default())
+                                        .monospace()
+                                        .color(p.secondary),
+                                );
+                                if c.primary_key {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let (r, _) = ui.allocate_exact_size(
+                                            egui::vec2(12.0, 12.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        icons::paint(ui.painter(), r, Icon::Key, p.orange);
+                                        ui.label(RichText::new("Primary").color(p.secondary));
+                                    });
+                                } else {
+                                    ui.label("");
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    if editable
+                                        && theme::toolbar_button(ui, None, "Edit", true).clicked()
+                                    {
+                                        request = Some(Dialog::Column(ColumnEditor::new(
+                                            table.clone(),
+                                            Some(c),
+                                        )));
+                                    }
+                                    if editable
+                                        && theme::icon_button(ui, Icon::Trash, "Drop column")
+                                            .clicked()
+                                    {
+                                        request = Some(Dialog::Sql {
+                                            title: format!("Drop column {}?", c.name),
+                                            statements: tablerustin::ddl::change_sql(
+                                                kind,
+                                                &table,
+                                                &tablerustin::ddl::Change::DropColumn(
+                                                    c.name.clone(),
+                                                ),
+                                            )
+                                            .unwrap_or_default(),
+                                            danger: true,
+                                            after: After::RefreshTable(table.clone()),
+                                        });
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                });
+                ui.add_space(20.0);
+                if section(
+                    ui,
+                    "Indexes",
+                    Some(s.indexes.len()),
+                    editable.then_some("Add Index"),
+                ) {
+                    request = Some(Dialog::Index(IndexEditor::new(table.clone(), &s.columns)));
+                }
+                theme::card(ui, |ui| {
+                    if s.indexes.is_empty() {
+                        ui.label(RichText::new("No indexes").color(p.tertiary));
+                    }
+                    egui::Grid::new(("structure-idx", self.id))
+                        .striped(true)
+                        .num_columns(3)
+                        .spacing([20.0, 8.0])
+                        .show(ui, |ui| {
+                            for i in &s.indexes {
+                                ui.label(RichText::new(&i.name).family(theme::semibold()));
+                                ui.label(
+                                    RichText::new(&i.definition).monospace().color(p.secondary),
+                                );
+                                // Indexes behind a primary key or constraint are dropped with it.
+                                if i.constraint {
+                                    ui.label(RichText::new("Constraint").small().color(p.tertiary));
+                                } else if editable {
+                                    if theme::icon_button(ui, Icon::Trash, "Drop index").clicked() {
+                                        request = Some(Dialog::Sql {
+                                            title: format!("Drop index {}?", i.name),
+                                            statements: tablerustin::ddl::change_sql(
+                                                kind,
+                                                &table,
+                                                &tablerustin::ddl::Change::DropIndex(
+                                                    i.name.clone(),
+                                                ),
+                                            )
+                                            .unwrap_or_default(),
+                                            danger: true,
+                                            after: After::RefreshTable(table.clone()),
+                                        });
+                                    }
+                                } else {
+                                    ui.label("");
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+                ui.add_space(20.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::title("Definition", 13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::toolbar_button(ui, None, "Copy", true).clicked() {
+                            ui.ctx().copy_text(s.ddl.clone());
                         }
                     });
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Indexes").strong());
-                    if editable && ui.small_button("＋ Index").clicked() {
-                        request = Some(Dialog::Index(IndexEditor::new(table.clone(), &s.columns)));
-                    }
                 });
-                if s.indexes.is_empty() {
-                    ui.label(RichText::new("None").weak());
-                }
-                for i in &s.indexes {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&i.name).monospace());
-                        ui.label(RichText::new(&i.definition).monospace().weak());
-                        // Indexes behind a primary key or constraint are dropped with it.
-                        if i.constraint {
-                            ui.label(RichText::new("(constraint)").small().weak());
-                        } else if editable && ui.small_button("Drop").clicked() {
-                            request = Some(Dialog::Sql {
-                                title: format!("Drop index {}?", i.name),
-                                statements: tablerustin::ddl::change_sql(
-                                    kind,
-                                    &table,
-                                    &tablerustin::ddl::Change::DropIndex(i.name.clone()),
-                                )
-                                .unwrap_or_default(),
-                                danger: true,
-                                after: After::RefreshTable(table.clone()),
-                            });
-                        }
-                    });
-                }
+                ui.add_space(4.0);
+                theme::code_block(ui, &s.ddl, f32::INFINITY);
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("DDL").strong());
-                    if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(s.ddl.clone());
-                    }
-                });
-                let mut ddl = s.ddl.clone();
-                ui.add(
-                    egui::TextEdit::multiline(&mut ddl)
-                        .code_editor()
-                        .desired_width(f32::INFINITY),
-                );
             });
         if request.is_some() {
             self.request = request;
