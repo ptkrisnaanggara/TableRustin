@@ -231,22 +231,14 @@ impl BackupsPage {
                     ui,
                     Some(Icon::Plus),
                     "New Backup",
-                    !connections.connections.is_empty(),
+                    connections.connections.iter().any(|c| c.kind.is_sql()),
                 )
                 .on_hover_text("Back up a connection on a schedule")
                 .clicked()
                 {
-                    let first = connections
-                        .connections
-                        .first()
-                        .map(|c| c.id.clone())
-                        .unwrap_or_default();
-                    let mut job = BackupJob::new(&first);
-                    job.name = connections
-                        .connections
-                        .first()
-                        .map(|c| c.display_name())
-                        .unwrap_or_default();
+                    let first = connections.connections.iter().find(|c| c.kind.is_sql());
+                    let mut job = BackupJob::new(&first.map(|c| c.id.clone()).unwrap_or_default());
+                    job.name = first.map(|c| c.display_name()).unwrap_or_default();
                     self.editor = Some(JobEditor {
                         job,
                         is_new: true,
@@ -687,7 +679,7 @@ impl BackupsPage {
                         .selected_text(current)
                         .width(320.0)
                         .show_ui(ui, |ui| {
-                            for c in &connections.connections {
+                            for c in connections.connections.iter().filter(|c| c.kind.is_sql()) {
                                 ui.selectable_value(
                                     &mut job.connection_id,
                                     c.id.clone(),
@@ -920,7 +912,7 @@ impl BackupsPage {
                         .selected_text(target.as_ref().map(|c| c.display_name()).unwrap_or_else(|| "Choose…".into()))
                         .width(300.0)
                         .show_ui(ui, |ui| {
-                            for c in &connections.connections {
+                            for c in connections.connections.iter().filter(|c| c.kind.is_sql()) {
                                 ui.selectable_value(&mut rs.connection_id, c.id.clone(), c.display_name());
                             }
                         });

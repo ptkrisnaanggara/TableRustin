@@ -2,11 +2,14 @@
 //! open connection with a table list, table tabs and SQL query tabs.
 
 mod backups;
+mod chrome;
 mod dialogs;
 mod grid;
 mod icons;
+mod mongo_ws;
 mod pick;
 mod query_tab;
+mod redis_ws;
 mod table_tab;
 mod theme;
 mod welcome;
@@ -27,7 +30,7 @@ use workspace::Workspace;
 pub enum Event {
     Connected {
         cfg: ConnectionConfig,
-        result: Result<(Arc<Database>, String), String>,
+        result: Result<(Conn, String), String>,
     },
     Tested(Result<String, String>),
     Tables(Result<Vec<TableInfo>, String>),
@@ -54,6 +57,45 @@ pub enum Event {
     /// The server's databases and the current one.
     Databases(Result<(Vec<String>, String), String>),
     Backups(backups::BackupEvent),
+    Redis(redis_ws::RedisEvent),
+    Mongo(mongo_ws::MongoEvent),
+}
+
+/// An open connection, by kind.
+pub enum Conn {
+    Sql(Arc<Database>),
+    Redis(Arc<tablerustin::redisdb::Redis>),
+    Mongo(Arc<tablerustin::mongo::Mongo>),
+}
+
+impl Conn {
+    pub async fn open(cfg: &ConnectionConfig) -> anyhow::Result<(Conn, String)> {
+        use tablerustin::config::DbKind;
+        Ok(match cfg.kind {
+            DbKind::Redis => {
+                let r = tablerustin::redisdb::Redis::connect(cfg).await?;
+                let v = r.server_version().await.unwrap_or_default();
+                (Conn::Redis(Arc::new(r)), v)
+            }
+            DbKind::MongoDb => {
+                let m = tablerustin::mongo::Mongo::connect(cfg).await?;
+                let v = m.server_version().await.unwrap_or_default();
+                (Conn::Mongo(Arc::new(m)), v)
+            }
+            _ => {
+                let db = Database::connect(cfg).await?;
+                let v = db.server_version().await.unwrap_or_default();
+                (Conn::Sql(db), v)
+            }
+        })
+    }
+}
+
+/// The workspace of the open connection.
+enum Session {
+    Sql(Workspace),
+    Redis(redis_ws::RedisWorkspace),
+    Mongo(mongo_ws::MongoWorkspace),
 }
 
 pub struct TableLoad {
@@ -119,7 +161,7 @@ pub fn err_text(e: anyhow::Error) -> String {
 pub struct TableRustinApp {
     worker: Worker,
     welcome: Welcome,
-    workspace: Option<Workspace>,
+    workspace: Option<Session>,
     /// Held while this window runs scheduled backups, because no
     /// background service is running.
     scheduler: Option<tablerustin::backup::jobs::SchedulerLock>,
@@ -184,9 +226,18 @@ impl TableRustinApp {
                 Event::Connected { cfg, result } => {
                     self.welcome.connecting = None;
                     match result {
-                        Ok((db, version)) => {
+                        Ok((conn, version)) => {
                             self.welcome.error = None;
-                            self.workspace = Some(Workspace::new(cfg, db, version, &self.worker));
+                            let w = &self.worker;
+                            self.workspace = Some(match conn {
+                                Conn::Sql(db) => Session::Sql(Workspace::new(cfg, db, version, w)),
+                                Conn::Redis(db) => Session::Redis(redis_ws::RedisWorkspace::new(
+                                    cfg, db, version, w,
+                                )),
+                                Conn::Mongo(db) => Session::Mongo(mongo_ws::MongoWorkspace::new(
+                                    cfg, db, version, w,
+                                )),
+                            });
                         }
                         Err(e) => {
                             self.welcome.error =
@@ -206,8 +257,18 @@ impl TableRustinApp {
                     }
                     self.welcome.backups.handle_event(e);
                 }
+                Event::Redis(e) => {
+                    if let Some(Session::Redis(ws)) = &mut self.workspace {
+                        ws.handle_event(e, &self.worker);
+                    }
+                }
+                Event::Mongo(e) => {
+                    if let Some(Session::Mongo(ws)) = &mut self.workspace {
+                        ws.handle_event(e, &self.worker);
+                    }
+                }
                 other => {
-                    if let Some(ws) = &mut self.workspace {
+                    if let Some(Session::Sql(ws)) = &mut self.workspace {
                         ws.handle_event(other, &self.worker);
                     }
                 }
@@ -219,13 +280,7 @@ impl TableRustinApp {
         self.welcome.connecting = Some(cfg.display_name());
         self.welcome.error = None;
         self.worker.spawn(async move {
-            let result = async {
-                let db = Database::connect(&cfg).await?;
-                let version = db.server_version().await.unwrap_or_default();
-                Ok::<_, anyhow::Error>((db, version))
-            }
-            .await
-            .map_err(err_text);
+            let result = Conn::open(&cfg).await.map_err(err_text);
             Event::Connected { cfg, result }
         });
     }
@@ -267,22 +322,39 @@ impl eframe::App for TableRustinApp {
         self.handle_events();
         self.schedule_tick(ui.ctx());
 
-        if let Some(ws) = &mut self.workspace {
-            ws.ui(ui, &self.worker);
-            if let Some(name) = ws.switch_db.take() {
-                // Reconnect to the chosen database with the same settings.
-                let mut cfg = ws.cfg.clone();
-                cfg.database = name;
-                let db = ws.db.clone();
-                self.worker.detach(async move { db.close().await });
+        if let Some(session) = &mut self.workspace {
+            // (reconnect with another database, disconnected)
+            let (switch, disconnected) = match session {
+                Session::Sql(ws) => {
+                    ws.ui(ui, &self.worker);
+                    (
+                        ws.switch_db.take().map(|n| (ws.cfg.clone(), n)),
+                        ws.disconnected,
+                    )
+                }
+                Session::Redis(ws) => {
+                    ws.ui(ui, &self.worker);
+                    (
+                        ws.switch_db.take().map(|n| (ws.cfg.clone(), n)),
+                        ws.disconnected,
+                    )
+                }
+                Session::Mongo(ws) => {
+                    ws.ui(ui, &self.worker);
+                    (None, ws.disconnected)
+                }
+            };
+            if switch.is_some() || disconnected {
+                if let Some(Session::Sql(ws)) = &self.workspace {
+                    let db = ws.db.clone();
+                    self.worker.detach(async move { db.close().await });
+                }
+                // Redis and MongoDB connections close when dropped.
                 self.workspace = None;
-                self.connect(cfg);
-                return;
             }
-            if ws.disconnected {
-                let db = ws.db.clone();
-                self.worker.detach(async move { db.close().await });
-                self.workspace = None;
+            if let Some((mut cfg, name)) = switch {
+                cfg.database = name;
+                self.connect(cfg);
             }
             return;
         }
@@ -292,11 +364,16 @@ impl eframe::App for TableRustinApp {
                 welcome::Action::Connect(cfg) => self.connect(cfg),
                 welcome::Action::Test(cfg) => {
                     self.worker.spawn(async move {
-                        Event::Tested(
-                            tablerustin::db::test_connection(&cfg)
-                                .await
-                                .map_err(err_text),
-                        )
+                        let result = match Conn::open(&cfg).await {
+                            Ok((Conn::Sql(db), v)) => {
+                                db.close().await;
+                                Ok(v)
+                            }
+                            // Redis and MongoDB connections close when dropped.
+                            Ok((_, v)) => Ok(v),
+                            Err(e) => Err(err_text(e)),
+                        };
+                        Event::Tested(result)
                     });
                 }
             }

@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
+
+/// Returned by the SQL-only paths for Redis and MongoDB connections.
+const NOT_SQL: &str = "This connection is not a SQL database.";
 use either::Either;
 use futures_util::TryStreamExt;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow};
@@ -207,6 +210,9 @@ macro_rules! transaction_on {
 /// An error and its causes on one line, skipping causes whose text the
 /// message already contains (sqlx repeats the database error as a cause).
 pub fn error_text(e: &anyhow::Error) -> String {
+    if let Some(text) = crate::mongo::error_text(e) {
+        return text;
+    }
     let mut out = e.to_string();
     for cause in e.chain().skip(1) {
         let c = cause.to_string();
@@ -351,6 +357,7 @@ fn version_label(engine: Engine, v: &str) -> String {
             .map(|w| w.trim_end_matches([',', ')']).to_string())
     };
     match engine {
+        Engine::Redis | Engine::MongoDb => v.to_string(),
         Engine::Postgres => format!("PostgreSQL {v}"),
         Engine::CockroachDb => format!("CockroachDB {}", after("CockroachDB").unwrap_or_default()),
         Engine::Redshift => format!("Redshift {}", after("Redshift").unwrap_or_default()),
@@ -379,6 +386,9 @@ fn version_label(engine: Engine, v: &str) -> String {
 impl Database {
     pub async fn connect(cfg: &ConnectionConfig) -> Result<Arc<Self>> {
         cfg.validate().map_err(|e| anyhow!(e))?;
+        if !cfg.kind.is_sql() {
+            bail!(NOT_SQL);
+        }
         let timeout = Duration::from_secs(10);
         let engine = cfg.engine();
         let tunnel = if cfg.ssh.enabled && engine.is_server() {
@@ -393,6 +403,7 @@ impl Database {
             None => (cfg.host.trim().to_string(), cfg.port),
         };
         let pool = match cfg.kind {
+            DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
             _ if engine == Engine::LibSql => {
                 Pool::LibSql(crate::libsql::LibSql::new(&cfg.host, &cfg.password)?)
             }
@@ -587,6 +598,7 @@ impl Database {
 
     pub async fn server_version(&self) -> Result<String> {
         let sql = match (self.engine, self.kind) {
+            (_, DbKind::Redis | DbKind::MongoDb) => bail!(NOT_SQL),
             (Engine::Postgres, _) => "SHOW server_version",
             (_, DbKind::Postgres) => "SELECT version()",
             (_, DbKind::MySql) => "SELECT VERSION()",
@@ -602,6 +614,7 @@ impl Database {
 
     pub async fn tables(&self) -> Result<Vec<TableInfo>> {
         let sql = match self.kind {
+            DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
             DbKind::Postgres if self.engine == Engine::CockroachDb => {
                 "SELECT table_schema, table_name, table_type FROM information_schema.tables \
                  WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
@@ -659,6 +672,7 @@ impl Database {
         let k = self.kind;
         let name = quote_literal(k, Some(&table.name));
         let sql = match k {
+            DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
             DbKind::Postgres if self.engine == Engine::Redshift => {
                 // Redshift has no usable pg_index; keys are informational.
                 let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("public")));
@@ -740,6 +754,7 @@ impl Database {
         let k = self.kind;
         let name = quote_literal(k, Some(&table.name));
         let sql = match k {
+            DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
             DbKind::Postgres if self.engine == Engine::Redshift => return Ok(Vec::new()),
             DbKind::Postgres => {
                 let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("public")));
@@ -815,6 +830,7 @@ impl Database {
     pub async fn ddl(&self, table: &TableRef, columns: &[ColumnInfo]) -> Result<String> {
         let k = self.kind;
         match k {
+            DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
             DbKind::DuckDb => {
                 let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("main")));
                 let name = quote_literal(k, Some(&table.name));
@@ -884,6 +900,7 @@ impl Database {
     /// Every column of every table, for autocomplete: (schema, table, column).
     pub async fn all_columns(&self) -> Result<Vec<(Option<String>, String, String)>> {
         let sql = match self.kind {
+            DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
             DbKind::Postgres => {
                 "SELECT table_schema, table_name, column_name FROM information_schema.columns \
                  WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
@@ -927,6 +944,7 @@ impl Database {
     /// The databases on the server, and the current one. Empty for SQLite.
     pub async fn databases(&self) -> Result<(Vec<String>, String)> {
         let (list, current) = match self.kind {
+            DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
             DbKind::Sqlite | DbKind::DuckDb => return Ok((Vec::new(), String::new())),
             DbKind::Postgres if self.engine == Engine::CockroachDb => (
                 "SELECT datname FROM pg_database WHERE datname <> 'system' ORDER BY datname",

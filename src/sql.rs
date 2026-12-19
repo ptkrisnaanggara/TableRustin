@@ -39,7 +39,7 @@ pub fn quote_ident(kind: DbKind, ident: &str) -> String {
     match kind {
         DbKind::MySql | DbKind::ClickHouse => format!("`{}`", ident.replace('`', "``")),
         DbKind::MsSql => format!("[{}]", ident.replace(']', "]]")),
-        DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb => {
+        DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb | DbKind::Redis | DbKind::MongoDb => {
             format!("\"{}\"", ident.replace('"', "\"\""))
         }
     }

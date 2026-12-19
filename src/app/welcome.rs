@@ -514,8 +514,15 @@ impl Welcome {
                     } else {
                         form_label(ui, "Host");
                         ui.horizontal(|ui| {
+                            let hint = if engine == Engine::MongoDb {
+                                "host, or a mongodb:// URI"
+                            } else {
+                                ""
+                            };
                             ui.add(
-                                egui::TextEdit::singleline(&mut form.cfg.host).desired_width(180.0),
+                                egui::TextEdit::singleline(&mut form.cfg.host)
+                                    .hint_text(hint)
+                                    .desired_width(180.0),
                             );
                             ui.label(RichText::new("Port").color(theme::secondary(ui)));
                             if ui
@@ -532,7 +539,16 @@ impl Welcome {
                         ui.end_row();
 
                         form_label(ui, "User");
-                        ui.add(egui::TextEdit::singleline(&mut form.cfg.user).desired_width(280.0));
+                        let hint = match engine {
+                            Engine::Redis => "optional, for ACL users",
+                            Engine::MongoDb => "optional",
+                            _ => "",
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.user)
+                                .hint_text(hint)
+                                .desired_width(280.0),
+                        );
                         ui.end_row();
 
                         form_label(ui, "Password");
@@ -544,9 +560,13 @@ impl Welcome {
                         ui.end_row();
 
                         form_label(ui, "Database");
+                        let hint = match engine {
+                            Engine::Redis => "number, such as 0",
+                            _ => "optional",
+                        };
                         ui.add(
                             egui::TextEdit::singleline(&mut form.cfg.database)
-                                .hint_text("optional")
+                                .hint_text(hint)
                                 .desired_width(280.0),
                         );
                         ui.end_row();
@@ -578,6 +598,23 @@ impl Welcome {
                                         form.port_text = to.to_string();
                                     }
                                 }
+                                ui.end_row();
+                            }
+                            Engine::Redis | Engine::MongoDb => {
+                                form_label(ui, "Encryption");
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut form.cfg.https, "Use TLS");
+                                    ui.add_enabled(
+                                        form.cfg.https,
+                                        egui::Checkbox::new(
+                                            &mut form.cfg.trust_server_cert,
+                                            "Trust server certificate",
+                                        ),
+                                    )
+                                    .on_hover_text(
+                                        "Accept a self-signed certificate without checking it.",
+                                    );
+                                });
                                 ui.end_row();
                             }
                             _ => {}

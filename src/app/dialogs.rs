@@ -119,6 +119,7 @@ impl CreateTable {
             DbKind::Sqlite | DbKind::DuckDb => "integer",
             DbKind::MsSql => "int IDENTITY(1, 1)",
             DbKind::ClickHouse => "UInt64",
+            DbKind::Redis | DbKind::MongoDb => "",
         };
         Self {
             schema: match kind {
@@ -281,6 +282,7 @@ fn default_path(name: &str, ext: &str) -> String {
 /// Common column types, offered in the column editor.
 fn type_suggestions(kind: DbKind) -> &'static [&'static str] {
     match kind {
+        DbKind::Redis | DbKind::MongoDb => &[],
         DbKind::Postgres => &[
             "integer",
             "bigint",

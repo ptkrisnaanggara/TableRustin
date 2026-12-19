@@ -6,6 +6,7 @@
 mod app;
 
 fn main() -> eframe::Result {
+    tablerustin::init_tls();
     if std::env::args().any(|a| a == tablerustin::backup::service::SERVICE_ARG) {
         return run_backup_service();
     }

@@ -56,6 +56,7 @@ impl BackupFormat {
 
     pub fn label(self, kind: DbKind) -> &'static str {
         match (self, kind) {
+            (BackupFormat::Native, DbKind::Redis | DbKind::MongoDb) => "",
             (BackupFormat::Sql, _) => "SQL script",
             (BackupFormat::Native, DbKind::Postgres) => "pg_dump",
             (BackupFormat::Native, DbKind::MySql) => "mysqldump",
@@ -67,6 +68,7 @@ impl BackupFormat {
 
     pub fn extension(self, kind: DbKind) -> &'static str {
         match (self, kind) {
+            (BackupFormat::Native, DbKind::Redis | DbKind::MongoDb) => "",
             (BackupFormat::Sql, _) => "sql.gz",
             (BackupFormat::Native, DbKind::Postgres) => "dump",
             (BackupFormat::Native, DbKind::MySql) => "sql.gz",
@@ -78,6 +80,7 @@ impl BackupFormat {
 
     pub fn describe(self, kind: DbKind) -> &'static str {
         match (self, kind) {
+            (_, DbKind::Redis | DbKind::MongoDb) => "",
             (BackupFormat::Sql, DbKind::Postgres) => {
                 "Tables, data, sequences, indexes, constraints and views, written by TableRustin. \
                  Custom types and functions are not included: use pg_dump for those."
@@ -180,6 +183,9 @@ pub async fn backup_to_file(
             .with_context(|| format!("could not create {}", dir.display()))?;
     }
     let mut stats = match (format, db.kind) {
+        (_, DbKind::Redis | DbKind::MongoDb) => {
+            bail!("Backups are not available for this database.")
+        }
         (BackupFormat::Sql, _) => {
             let file = std::fs::File::create(path)
                 .with_context(|| format!("could not create {}", path.display()))?;
@@ -232,6 +238,7 @@ pub async fn backup_to_file(
 /// The name of the database `db` is connected to.
 pub async fn current_database(db: &Database) -> Result<String> {
     let sql = match db.kind {
+        DbKind::Redis | DbKind::MongoDb => bail!("Backups are not available for this database."),
         DbKind::Postgres => "SELECT current_database()",
         DbKind::MySql => "SELECT DATABASE()",
         DbKind::Sqlite => return Ok("main".into()),
@@ -261,6 +268,7 @@ pub async fn write_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
     )?;
     match db.kind {
+        DbKind::Redis | DbKind::MongoDb => bail!("Backups are not available for this database."),
         DbKind::Sqlite => sqlite_sql(db, out).await,
         DbKind::MySql => mysql_sql(db, out).await,
         DbKind::Postgres => pg_sql(db, out).await,
