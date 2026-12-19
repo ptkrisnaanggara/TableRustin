@@ -3,6 +3,7 @@
 
 mod dialogs;
 mod grid;
+mod icons;
 mod query_tab;
 mod table_tab;
 mod theme;

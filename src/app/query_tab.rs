@@ -11,6 +11,7 @@ use tablerustin::history::QueryLog;
 use tablerustin::sql;
 
 use super::dialogs::{Dialog, ExportDialog, ExportSource};
+use super::icons::Icon;
 use super::{grid, theme, Event, Worker};
 
 /// The open autocomplete list.
@@ -59,6 +60,7 @@ pub struct QueryTab {
 
 impl QueryTab {
     pub fn new(id: u64, number: usize, kind: DbKind, sql: String) -> Self {
+        let cursor = sql.chars().count();
         Self {
             id,
             title: format!("Query {number}"),
@@ -74,7 +76,8 @@ impl QueryTab {
             request: None,
             completion: None,
             editor_id: None,
-            move_cursor: None,
+            // Focus the editor when the tab opens.
+            move_cursor: Some(cursor),
             side: SidePanel::None,
             history_filter: String::new(),
             save_name: None,
@@ -226,63 +229,83 @@ impl QueryTab {
             }
         }
 
-        ui.horizontal(|ui| {
-            let label = if self
-                .selection
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                "▶ Run selection"
-            } else {
-                "▶ Run all"
-            };
-            let run = ui
-                .add_enabled(
-                    !self.running,
-                    egui::Button::new(RichText::new(label).strong()),
-                )
-                .on_hover_text("Ctrl+Enter");
-            if (run.clicked() || run_key) && !self.running {
-                self.run(worker, db, safe_mode);
-            }
-            if self.running {
-                ui.spinner();
-                ui.label("Running…");
-            }
-            if ui.button("Format").on_hover_text("Ctrl+Shift+F").clicked() || format_key {
-                self.sql = tablerustin::format_sql(&self.sql);
-                self.completion = None;
-            }
-            if ui
-                .button("Save…")
-                .on_hover_text("Save this query by name")
-                .clicked()
-            {
-                self.save_name = Some(if self.title.starts_with("Query ") {
-                    String::new()
-                } else {
-                    self.title.clone()
+        let p = theme::pal(ui);
+        egui::Frame::new()
+            .fill(p.content)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let label = if self
+                        .selection
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        "Run Selection"
+                    } else {
+                        "Run"
+                    };
+                    let run = theme::primary_button(ui, label, !self.running)
+                        .on_hover_text("Ctrl+Enter. With text selected, runs only the selection.");
+                    if (run.clicked() || run_key) && !self.running {
+                        self.run(worker, db, safe_mode);
+                    }
+                    ui.add_space(6.0);
+                    if theme::toolbar_button(ui, Some(Icon::Wand), "Format", true)
+                        .on_hover_text("Ctrl+Shift+F")
+                        .clicked()
+                        || format_key
+                    {
+                        self.sql = tablerustin::format_sql(&self.sql);
+                        self.completion = None;
+                    }
+                    if theme::toolbar_button(ui, Some(Icon::Bookmark), "Save…", true)
+                        .on_hover_text("Save this query by name")
+                        .clicked()
+                    {
+                        self.save_name = Some(if self.title.starts_with("Query ") {
+                            String::new()
+                        } else {
+                            self.title.clone()
+                        });
+                    }
+                    if self.running {
+                        ui.add_space(8.0);
+                        ui.spinner();
+                        ui.label(RichText::new("Running…").color(p.secondary));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let saved_on = self.side == SidePanel::Saved;
+                        if theme::icon_toggle(ui, Icon::Bookmark, saved_on, "Saved queries")
+                            .clicked()
+                        {
+                            self.side = if saved_on {
+                                SidePanel::None
+                            } else {
+                                SidePanel::Saved
+                            };
+                        }
+                        let hist_on = self.side == SidePanel::History;
+                        if theme::icon_toggle(ui, Icon::Clock, hist_on, "History").clicked() {
+                            self.side = if hist_on {
+                                SidePanel::None
+                            } else {
+                                SidePanel::History
+                            };
+                        }
+                        if safe_mode != SafeMode::Off {
+                            ui.add_space(6.0);
+                            theme::capsule(ui, Icon::Lock, safe_mode.label());
+                        }
+                        if let Some(s) = &self.status {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(s).color(p.secondary));
+                        }
+                    });
                 });
-            }
-            ui.selectable_value(&mut self.side, SidePanel::History, "History");
-            ui.selectable_value(&mut self.side, SidePanel::Saved, "Saved");
-            if self.side != SidePanel::None
-                && ui
-                    .small_button("✕")
-                    .on_hover_text("Hide the side panel")
-                    .clicked()
-            {
-                self.side = SidePanel::None;
-            }
-            if safe_mode != SafeMode::Off {
-                ui.label(RichText::new(format!("🔒 Safe mode: {}", safe_mode.label())).weak());
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(s) = &self.status {
-                    ui.label(RichText::new(s).weak());
-                }
             });
-        });
+        theme::hairline(ui);
 
         if let Some(sql) = self.side_panel(ui, log) {
             self.sql = sql;
@@ -291,6 +314,11 @@ impl QueryTab {
         let kind = self.kind;
         let mut editor_output = None;
         egui::Panel::top(("editor", self.id))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.content)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
             .resizable(true)
             .default_size(ui.available_height() * 0.4)
             .size_range(80.0..=ui.available_height() - 80.0)
@@ -304,6 +332,7 @@ impl QueryTab {
                     let output = egui::TextEdit::multiline(&mut self.sql)
                         .id_salt(("sql", self.id))
                         .code_editor()
+                        .frame(egui::Frame::NONE)
                         .lock_focus(true)
                         .desired_width(f32::INFINITY)
                         .desired_rows(4)
@@ -383,9 +412,9 @@ impl QueryTab {
                                                 RichText::new(&item.text).monospace(),
                                             );
                                             ui.label(
-                                                RichText::new(format!("{tag} {}", item.detail))
-                                                    .small()
-                                                    .weak(),
+                                                RichText::new(format!("{tag}  {}", item.detail))
+                                                    .size(11.0)
+                                                    .color(theme::pal(ui).tertiary),
                                             );
                                             r
                                         });
@@ -409,13 +438,24 @@ impl QueryTab {
         }
         self.save_window(ui.ctx(), log);
 
-        egui::CentralPanel::default().show(ui, |ui| self.results(ui));
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(p.content)
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
+            .show(ui, |ui| self.results(ui));
         self.confirm_window(ui.ctx(), worker, db);
     }
 
     fn results(&mut self, ui: &mut egui::Ui) {
         if self.outcomes.is_empty() {
-            ui.label(RichText::new("Results appear here.").weak());
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Run a query to see results").color(theme::pal(ui).tertiary),
+                );
+            });
             return;
         }
         if self.outcomes.len() > 1 {
@@ -442,23 +482,28 @@ impl QueryTab {
         };
         match &o.result {
             Err(e) => {
-                ui.colored_label(theme::error_color(ui), RichText::new(e).monospace());
-                ui.label(RichText::new(&o.sql).monospace().weak());
+                theme::status_label(ui, e, false);
+                ui.add_space(6.0);
+                theme::code_block(ui, &o.sql, 200.0);
             }
             Ok(rs) if rs.returned_rows => {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     ui.label(
                         RichText::new(format!(
-                            "{} row(s) · {} ms",
+                            "{} {}  ·  {} ms",
                             rs.rows.len(),
+                            if rs.rows.len() == 1 { "row" } else { "rows" },
                             rs.elapsed.as_millis()
                         ))
-                        .weak(),
+                        .color(theme::secondary(ui)),
                     );
-                    if ui.small_button("Copy CSV").clicked() {
+                    ui.add_space(8.0);
+                    if theme::toolbar_button(ui, None, "Copy CSV", true).clicked() {
                         ui.ctx().copy_text(sql::to_csv(&rs.columns, &rs.rows));
                     }
-                    if ui.small_button("Export…").clicked() {
+                    if theme::toolbar_button(ui, Some(Icon::Download), "Export…", true).clicked()
+                    {
                         self.request = Some(Dialog::Export(ExportDialog::new(
                             "result",
                             ExportSource::Rows {
@@ -477,15 +522,18 @@ impl QueryTab {
                 );
             }
             Ok(rs) => {
-                ui.colored_label(
-                    theme::ok_color(ui),
-                    format!(
-                        "✔ Done. {} row(s) affected · {} ms",
+                theme::status_label(
+                    ui,
+                    &format!(
+                        "Done. {} {} affected  ·  {} ms",
                         rs.rows_affected,
+                        if rs.rows_affected == 1 { "row" } else { "rows" },
                         rs.elapsed.as_millis()
                     ),
+                    true,
                 );
-                ui.label(RichText::new(&o.sql).monospace().weak());
+                ui.add_space(6.0);
+                theme::code_block(ui, &o.sql, 200.0);
             }
         }
     }
@@ -496,21 +544,22 @@ impl QueryTab {
         };
         let mut run = false;
         let mut close = false;
-        let modal = egui::Modal::new(egui::Id::unique(("confirm-writes", self.id))).show(ctx, |ui| {
+        let modal = theme::modal(ctx, egui::Id::unique(("confirm-writes", self.id))).show(ctx, |ui| {
             ui.set_width(560.0);
-            ui.heading("Run statements that change data?");
-            ui.label("Safe mode is on for this connection. These statements may change data or schema:");
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                for s in statements.iter().filter(|s| sql::is_write(s)) {
-                    ui.label(RichText::new(s).monospace());
-                    ui.separator();
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new("Run").strong()).clicked() {
+            ui.label(theme::title("Run statements that change data?", 15.0));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("This connection asks before writing. These statements may change data or schema:")
+                    .color(theme::secondary(ui)),
+            );
+            ui.add_space(10.0);
+            let writes: Vec<String> = statements.iter().filter(|s| sql::is_write(s)).cloned().collect();
+            theme::code_block(ui, &writes.join("\n"), 260.0);
+            theme::dialog_buttons(ui, |ui| {
+                if theme::primary_button(ui, "Run", true).clicked() {
                     run = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if theme::button(ui, "Cancel", true).clicked() {
                     close = true;
                 }
             });
@@ -531,83 +580,84 @@ impl QueryTab {
             return None;
         }
         let mut chosen = None;
+        let p = theme::pal(ui);
         egui::Panel::right(("query-side", self.id))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.chrome)
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
             .resizable(true)
             .default_size(300.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.history_filter)
-                            .hint_text("Search")
-                            .desired_width(180.0),
+                    theme::section_title(
+                        ui,
+                        if self.side == SidePanel::History {
+                            "History"
+                        } else {
+                            "Saved Queries"
+                        },
                     );
-                    if self.side == SidePanel::History && ui.small_button("Clear").clicked() {
-                        log.clear_history();
-                        let _ = log.save();
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.side == SidePanel::History
+                            && theme::toolbar_button(ui, None, "Clear", !log.history().is_empty())
+                                .clicked()
+                        {
+                            log.clear_history();
+                            let _ = log.save();
+                        }
+                    });
                 });
-                ui.label(
-                    RichText::new("Click an entry to put it in the editor.")
-                        .small()
-                        .weak(),
-                );
+                ui.add_space(4.0);
+                theme::search_field(ui, &mut self.history_filter, "Search");
+                ui.add_space(6.0);
                 let needle = self.history_filter.to_lowercase();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.side == SidePanel::History {
                             if log.history().is_empty() {
-                                ui.label(RichText::new("No queries run yet.").weak());
+                                ui.label(RichText::new("No queries run yet").color(p.tertiary));
                             }
                             for e in log
                                 .history()
                                 .iter()
                                 .filter(|e| e.sql.to_lowercase().contains(&needle))
                             {
-                                ui.label(
-                                    RichText::new(format!("{} · {}", e.at, e.connection))
-                                        .small()
-                                        .weak(),
-                                );
-                                if ui
-                                    .add(
-                                        egui::Label::new(RichText::new(short(&e.sql)).monospace())
-                                            .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text(&e.sql)
-                                    .clicked()
+                                if theme::list_entry(
+                                    ui,
+                                    &short(&e.sql),
+                                    &format!("{} · {}", e.at, e.connection),
+                                    true,
+                                )
+                                .on_hover_text(&e.sql)
+                                .clicked()
                                 {
                                     chosen = Some(e.sql.clone());
                                 }
-                                ui.separator();
                             }
                         } else {
                             if log.saved().is_empty() {
-                                ui.label(
-                                    RichText::new("No saved queries. Use Save… to keep one.")
-                                        .weak(),
-                                );
+                                ui.label(RichText::new("No saved queries").color(p.tertiary));
                             }
                             let mut delete = None;
                             for q in log.saved().iter().filter(|q| {
                                 q.name.to_lowercase().contains(&needle)
                                     || q.sql.to_lowercase().contains(&needle)
                             }) {
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .link(RichText::new(&q.name).strong())
-                                        .on_hover_text(&q.sql)
-                                        .clicked()
-                                    {
-                                        chosen = Some(q.sql.clone());
-                                        self.title = q.name.clone();
-                                    }
-                                    if ui.small_button("🗑").on_hover_text("Delete").clicked() {
+                                let resp = theme::list_entry(ui, &q.name, &short(&q.sql), false)
+                                    .on_hover_text(&q.sql);
+                                if resp.clicked() {
+                                    chosen = Some(q.sql.clone());
+                                    self.title = q.name.clone();
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button(RichText::new("Delete").color(p.red)).clicked() {
                                         delete = Some(q.name.clone());
+                                        ui.close();
                                     }
                                 });
-                                ui.label(RichText::new(short(&q.sql)).monospace().small().weak());
-                                ui.separator();
                             }
                             if let Some(name) = delete {
                                 log.delete_saved(&name);
@@ -625,13 +675,14 @@ impl QueryTab {
         };
         let mut save = false;
         let mut close = false;
-        let modal = egui::Modal::new(egui::Id::unique(("save-query", self.id))).show(ctx, |ui| {
+        let modal = theme::modal(ctx, egui::Id::unique(("save-query", self.id))).show(ctx, |ui| {
             ui.set_width(360.0);
-            ui.heading("Save query");
+            ui.label(theme::title("Save Query", 15.0));
+            ui.add_space(8.0);
             let r = ui.add(
                 egui::TextEdit::singleline(name)
                     .hint_text("Name")
-                    .desired_width(320.0),
+                    .desired_width(f32::INFINITY),
             );
             if !r.has_focus() && !r.lost_focus() {
                 r.request_focus();
@@ -646,14 +697,11 @@ impl QueryTab {
                         .weak(),
                 );
             }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!name.trim().is_empty(), egui::Button::new("Save"))
-                    .clicked()
-                {
+            theme::dialog_buttons(ui, |ui| {
+                if theme::primary_button(ui, "Save", !name.trim().is_empty()).clicked() {
                     save = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if theme::button(ui, "Cancel", true).clicked() {
                     close = true;
                 }
             });

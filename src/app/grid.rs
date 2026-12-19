@@ -21,9 +21,13 @@ pub fn preview(value: &str) -> String {
 /// Shows a value, `NULL` or `DEFAULT` the way the grid does.
 pub fn cell_label(ui: &mut egui::Ui, value: Option<&Cell>) {
     let text = match value {
-        None => RichText::new("DEFAULT").italics().weak(),
-        Some(None) => RichText::new("NULL").italics().weak(),
-        Some(Some(v)) => RichText::new(preview(v)),
+        None => RichText::new("DEFAULT")
+            .italics()
+            .color(super::theme::pal(ui).tertiary),
+        Some(None) => RichText::new("NULL")
+            .italics()
+            .color(super::theme::pal(ui).tertiary),
+        Some(Some(v)) => RichText::new(preview(v)).color(super::theme::pal(ui).text),
     };
     ui.add(egui::Label::new(text).truncate().selectable(false));
 }
@@ -69,11 +73,22 @@ pub fn result_grid(
     builder
         .header(ROW_HEIGHT + 2.0, |mut header| {
             header.col(|ui| {
-                ui.label(RichText::new("#").weak());
+                header_bg(ui);
+                ui.label(
+                    RichText::new("#")
+                        .size(11.5)
+                        .color(super::theme::pal(ui).tertiary),
+                );
             });
             for c in columns {
                 header.col(|ui| {
-                    ui.add(egui::Label::new(RichText::new(c).strong()).truncate());
+                    header_bg(ui);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(c).size(12.0).family(super::theme::semibold()),
+                        )
+                        .truncate(),
+                    );
                 });
             }
         })
@@ -82,7 +97,11 @@ pub fn result_grid(
                 let r = row.index();
                 row.set_selected(selected.is_some_and(|(sr, _)| sr == r));
                 row.col(|ui| {
-                    ui.label(RichText::new((r + 1).to_string()).weak().small());
+                    ui.label(
+                        RichText::new((r + 1).to_string())
+                            .size(11.0)
+                            .color(super::theme::pal(ui).tertiary),
+                    );
                 });
                 for (c, value) in rows[r].iter().enumerate() {
                     let (_, resp) = row.col(|ui| cell_label(ui, Some(value)));
@@ -109,4 +128,11 @@ pub fn result_grid(
 
 pub fn row_number_width(rows: usize) -> f32 {
     (rows.max(1).to_string().len() as f32 * 8.0 + 16.0).max(36.0)
+}
+
+/// Paints the header cell background of a grid.
+pub fn header_bg(ui: &mut egui::Ui) {
+    let rect = ui.max_rect().expand2(egui::vec2(4.0, 0.0));
+    ui.painter()
+        .rect_filled(rect, 0.0, super::theme::pal(ui).chrome);
 }

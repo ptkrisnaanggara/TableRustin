@@ -13,6 +13,7 @@ use tablerustin::history::QueryLog;
 use super::dialogs::{
     After, CreateTable, Dialog, DialogState, ExportDialog, ExportSource, ImportDialog, Next,
 };
+use super::icons::{self, Icon};
 use super::query_tab::QueryTab;
 use super::table_tab::{TableTab, View};
 use super::{err_text, theme, Event, Worker};
@@ -327,7 +328,13 @@ impl Workspace {
         self.shortcuts(ui, worker);
         self.top_bar(ui);
         self.status_bar(ui);
+        let p = theme::pal(ui);
         egui::Panel::left("tables")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.sidebar)
+                    .inner_margin(egui::Margin::symmetric(8, 8)),
+            )
             .resizable(true)
             .default_size(240.0)
             .size_range(160.0..=480.0)
@@ -335,42 +342,47 @@ impl Workspace {
                 self.sidebar(ui, worker);
             });
         let mut request: Option<Dialog> = None;
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.tab_strip(ui);
-            ui.separator();
-            let db = self.db.clone();
-            let safe_mode = self.safe_mode();
-            match self
-                .active
-                .and_then(|id| self.tabs.iter_mut().find(|t| t.id() == id))
-            {
-                Some(Tab::Table(t)) => {
-                    t.ui(ui, worker, &db);
-                    if let Some(s) = t.status.take() {
-                        self.status = Some(s);
-                    }
-                    if let Some(d) = t.request.take() {
-                        request = Some(d);
-                    }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.content))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if !self.tabs.is_empty() {
+                    self.tab_strip(ui);
                 }
-                Some(Tab::Query(q)) => {
-                    let name = self.cfg.display_name();
-                    q.ui(
-                        ui,
-                        worker,
-                        &db,
-                        safe_mode,
-                        &self.catalog,
-                        &mut self.log,
-                        &name,
-                    );
-                    if let Some(d) = q.request.take() {
-                        request = Some(d);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let db = self.db.clone();
+                let safe_mode = self.safe_mode();
+                match self
+                    .active
+                    .and_then(|id| self.tabs.iter_mut().find(|t| t.id() == id))
+                {
+                    Some(Tab::Table(t)) => {
+                        t.ui(ui, worker, &db);
+                        if let Some(s) = t.status.take() {
+                            self.status = Some(s);
+                        }
+                        if let Some(d) = t.request.take() {
+                            request = Some(d);
+                        }
                     }
+                    Some(Tab::Query(q)) => {
+                        let name = self.cfg.display_name();
+                        q.ui(
+                            ui,
+                            worker,
+                            &db,
+                            safe_mode,
+                            &self.catalog,
+                            &mut self.log,
+                            &name,
+                        );
+                        if let Some(d) = q.request.take() {
+                            request = Some(d);
+                        }
+                    }
+                    None => self.empty_state(ui),
                 }
-                None => self.empty_state(ui),
-            }
-        });
+            });
         if let Some(d) = request {
             self.open_dialog(d);
         }
@@ -433,31 +445,39 @@ impl Workspace {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
         let color = theme::tag_color(self.cfg.tag);
         egui::Panel::top("connection-bar")
             .frame(
-                egui::Frame::side_top_panel(ui.style())
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                egui::Frame::new()
+                    .fill(p.chrome)
+                    .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(4.0, 22.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 2.0, color);
-                    ui.label(RichText::new(self.cfg.display_name()).strong());
-                    theme::tag_badge(ui, self.cfg.tag);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    theme::dot(ui, color, 4.5);
+                    ui.label(theme::title(self.cfg.display_name(), 13.5));
                     ui.label(
-                        RichText::new(format!("{} · {}", self.version, self.cfg.summary())).weak(),
+                        RichText::new(format!(
+                            "{} · {}",
+                            self.version.split(" (").next().unwrap_or_default(),
+                            self.cfg.summary()
+                        ))
+                        .size(12.0)
+                        .color(p.secondary),
                     );
                     if self.cfg.safe_mode != SafeMode::Off {
-                        ui.label(
-                            RichText::new(format!("🔒 {}", self.cfg.safe_mode.label())).weak(),
-                        );
+                        theme::capsule(ui, Icon::Lock, self.cfg.safe_mode.label());
                     }
                     if self.databases.len() > 1 {
+                        ui.add_space(4.0);
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        icons::paint(ui.painter(), r, Icon::Database, p.secondary);
                         let mut picked = None;
                         egui::ComboBox::from_id_salt("database-switcher")
-                            .selected_text(format!("🗄 {}", self.current_db))
+                            .selected_text(&self.current_db)
                             .show_ui(ui, |ui| {
                                 for d in &self.databases {
                                     if ui.selectable_label(*d == self.current_db, d).clicked() {
@@ -479,10 +499,17 @@ impl Workspace {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Disconnect").clicked() {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if theme::toolbar_button(ui, None, "Disconnect", true)
+                            .on_hover_text("Close this connection")
+                            .clicked()
+                        {
                             self.request_disconnect();
                         }
-                        if ui.button("＋ SQL query").on_hover_text("Ctrl+T").clicked() {
+                        if theme::toolbar_button(ui, Some(Icon::Query), "New Query", true)
+                            .on_hover_text("Open a SQL editor (Ctrl+T)")
+                            .clicked()
+                        {
                             self.new_query(String::new());
                         }
                     });
@@ -491,53 +518,65 @@ impl Workspace {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("status-bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let n = self.tables.len();
-                ui.label(RichText::new(format!("{n} table(s)")).small().weak());
-                if let Some(s) = &self.status {
-                    ui.separator();
-                    ui.label(RichText::new(s).small());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let p = theme::pal(ui);
+        egui::Panel::bottom("status-bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.chrome)
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let n = self.tables.len();
+                    let noun = if n == 1 { "table" } else { "tables" };
                     ui.label(
-                        RichText::new("Ctrl+T new query · Ctrl+Enter run · Ctrl+Space complete · Ctrl+S commit · Ctrl+R reload · Ctrl+W close tab")
+                        RichText::new(format!("{n} {noun}"))
                             .small()
-                            .weak(),
+                            .color(p.secondary),
                     );
+                    if let Some(s) = &self.status {
+                        ui.label(RichText::new(s).small().color(p.text));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let label = if self.current_db.is_empty() {
+                            "Connected"
+                        } else {
+                            self.current_db.as_str()
+                        };
+                        ui.label(RichText::new(label).small().color(p.secondary));
+                        theme::dot(ui, p.green, 3.0);
+                    });
                 });
             });
-        });
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui, worker: &Worker) {
-        // Right-to-left so the search box takes exactly the space left over;
-        // sizing it from available_width() made the panel creep wider.
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                if ui
-                    .button("⟳")
-                    .on_hover_text("Reload the table list")
-                    .clicked()
+        let p = theme::pal(ui);
+        let read_only = self.cfg.safe_mode == SafeMode::ReadOnly;
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            theme::section_title(ui, "Tables");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if theme::icon_button(ui, Icon::Reload, "Reload the table list (Ctrl+R)").clicked()
                 {
                     self.load_tables(worker);
                 }
-                if self.cfg.safe_mode != SafeMode::ReadOnly
-                    && ui.button("＋").on_hover_text("New table").clicked()
-                {
+                if !read_only && theme::icon_button(ui, Icon::Plus, "New table").clicked() {
                     self.open_dialog(Dialog::CreateTable(CreateTable::new(self.db.kind)));
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search tables")
-                        .desired_width(ui.available_width()),
-                );
-            },
-        );
+            });
+        });
+        ui.add_space(2.0);
+        theme::search_field(ui, &mut self.search, "Search");
+        ui.add_space(6.0);
         if self.tables_loading {
-            ui.spinner();
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.spinner();
+            });
         }
         if let Some(e) = &self.tables_error {
             ui.colored_label(theme::error_color(ui), e);
@@ -566,44 +605,47 @@ impl Workspace {
         let mut query: Option<String> = None;
         let mut dialog: Option<Dialog> = None;
         let kind = self.db.kind;
-        let read_only = self.cfg.safe_mode == SafeMode::ReadOnly;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 if visible.is_empty() && !self.tables_loading {
-                    ui.label(
-                        RichText::new(if self.tables.is_empty() {
-                            "No tables."
-                        } else {
-                            "No match."
-                        })
-                        .weak(),
-                    );
+                    ui.add_space(12.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(if self.tables.is_empty() {
+                                "No tables"
+                            } else {
+                                "No results"
+                            })
+                            .color(p.tertiary),
+                        );
+                    });
                 }
-                let mut table_row = |ui: &mut egui::Ui, t: &TableInfo| {
-                    let icon = if t.is_view { "👁" } else { "▦" };
+                let mut table_row = |ui: &mut egui::Ui, t: &TableInfo, indent: f32| {
+                    let icon = if t.is_view { Icon::View } else { Icon::Table };
                     let selected = active_table.as_ref() == Some(&t.table_ref());
-                    let resp = ui.selectable_label(selected, format!("{icon}  {}", t.name));
+                    let resp = theme::sidebar_row(ui, icon, &t.name, selected, indent);
                     if resp.clicked() {
                         open = Some((t.clone(), View::Data));
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Open data").clicked() {
+                        if ui.button("Open Data").clicked() {
                             open = Some((t.clone(), View::Data));
                             ui.close();
                         }
-                        if ui.button("Open structure").clicked() {
+                        if ui.button("Open Structure").clicked() {
                             open = Some((t.clone(), View::Structure));
                             ui.close();
                         }
-                        if ui.button("Query in new tab").clicked() {
+                        if ui.button("Query in New Tab").clicked() {
                             query = Some(format!(
                                 "SELECT * FROM {} LIMIT 100;",
                                 t.table_ref().qualified(self.db.kind)
                             ));
                             ui.close();
                         }
-                        if ui.button("Copy name").clicked() {
+                        if ui.button("Copy Name").clicked() {
                             ui.ctx().copy_text(t.name.clone());
                             ui.close();
                         }
@@ -627,6 +669,7 @@ impl Workspace {
                                 }));
                                 ui.close();
                             }
+                            ui.separator();
                             if ui.button("Rename…").clicked() {
                                 dialog = Some(Dialog::RenameTable {
                                     table: t.table_ref(),
@@ -647,10 +690,14 @@ impl Workspace {
                                 ui.close();
                             }
                         }
-                        let what = if t.is_view { "view" } else { "table" };
-                        if !read_only && ui.button(format!("Drop {what}…")).clicked() {
+                        let what = if t.is_view { "View" } else { "Table" };
+                        if !read_only
+                            && ui
+                                .button(RichText::new(format!("Drop {what}…")).color(p.red))
+                                .clicked()
+                        {
                             dialog = Some(Dialog::Sql {
-                                title: format!("Drop {what} {}?", t.name),
+                                title: format!("Drop {} {}?", what.to_lowercase(), t.name),
                                 statements: vec![tablerustin::ddl::drop_sql(
                                     kind,
                                     &t.table_ref(),
@@ -666,18 +713,33 @@ impl Workspace {
                 if grouped {
                     for schema in &schemas {
                         let name = schema.clone().unwrap_or_default();
-                        egui::CollapsingHeader::new(RichText::new(&name).strong())
-                            .id_salt(("schema", &name))
-                            .default_open(name == "public" || !needle.is_empty())
-                            .show(ui, |ui| {
-                                for t in visible.iter().filter(|t| &t.schema == schema) {
-                                    table_row(ui, t);
-                                }
-                            });
+                        let id = ui.make_persistent_id(("schema", &name));
+                        let default_open = name == "public" || !needle.is_empty();
+                        let mut state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                id,
+                                default_open,
+                            );
+                        if !needle.is_empty() {
+                            state.set_open(true);
+                        }
+                        let open_now = state.is_open();
+                        let resp = theme::group_row(ui, &name, open_now);
+                        if resp.clicked() {
+                            state.toggle(ui);
+                        }
+                        state.store(ui.ctx());
+                        if open_now {
+                            for t in visible.iter().filter(|t| &t.schema == schema) {
+                                table_row(ui, t, 12.0);
+                            }
+                        }
+                        ui.add_space(4.0);
                     }
                 } else {
                     for t in &visible {
-                        table_row(ui, t);
+                        table_row(ui, t, 0.0);
                     }
                 }
             });
@@ -692,50 +754,163 @@ impl Workspace {
         }
     }
 
+    /// Safari-style tabs: equal widths, the active tab merges into the
+    /// content below, the close button shows on hover at the left.
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        let h = 30.0;
         let mut close = None;
-        egui::ScrollArea::horizontal()
-            .id_salt("tab-strip")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for tab in &self.tabs {
-                        let id = tab.id();
-                        let icon = match tab {
-                            Tab::Table(t) if t.is_view => "👁",
-                            Tab::Table(_) => "▦",
-                            Tab::Query(q) if q.running => "⏳",
-                            Tab::Query(_) => "⌨",
-                        };
-                        let selected = self.active == Some(id);
-                        let resp = ui.selectable_label(selected, format!("{icon} {}", tab.title()));
-                        if resp.clicked() {
-                            self.active = Some(id);
-                        }
-                        if resp.middle_clicked() {
-                            close = Some(id);
-                        }
-                        if ui
-                            .small_button("✕")
-                            .on_hover_text("Close (Ctrl+W)")
-                            .clicked()
-                        {
-                            close = Some(id);
-                        }
-                        ui.add_space(6.0);
-                    }
-                });
-            });
+        let mut activate = None;
+        let n = self.tabs.len().max(1);
+        let avail = ui.available_width();
+        let w = (avail / n as f32).clamp(120.0, 240.0);
+        let (strip, _) = ui.allocate_exact_size(egui::vec2(avail, h), egui::Sense::hover());
+        let painter = ui.painter_at(strip);
+        painter.rect_filled(strip, 0.0, p.chrome);
+        painter.hline(
+            strip.x_range(),
+            strip.bottom() - 0.5,
+            egui::Stroke::new(1.0, p.separator),
+        );
+        let scroll_id = ui.make_persistent_id("tab-scroll");
+        let mut offset: f32 = ui.data(|d| d.get_temp(scroll_id)).unwrap_or(0.0);
+        let total = w * self.tabs.len() as f32;
+        let max_off = (total - avail).max(0.0);
+        if ui.rect_contains_pointer(strip) {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            offset -= d.x + d.y;
+        }
+        offset = offset.clamp(0.0, max_off);
+        ui.data_mut(|d| d.insert_temp(scroll_id, offset));
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let id = tab.id();
+            let selected = self.active == Some(id);
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(strip.left() + i as f32 * w - offset, strip.top()),
+                egui::vec2(w, h),
+            );
+            if !rect.intersects(strip) {
+                continue;
+            }
+            let resp = ui.interact(
+                rect.intersect(strip),
+                ui.scope_id().with(("tab", id)),
+                egui::Sense::click(),
+            );
+            if selected {
+                painter.rect_filled(rect, 0.0, p.content);
+                painter.vline(
+                    rect.left(),
+                    rect.y_range(),
+                    egui::Stroke::new(1.0, p.separator),
+                );
+                painter.vline(
+                    rect.right(),
+                    rect.y_range(),
+                    egui::Stroke::new(1.0, p.separator),
+                );
+            } else {
+                if resp.hovered() {
+                    painter.rect_filled(rect.shrink2(egui::vec2(0.0, 0.0)), 0.0, p.hover);
+                }
+                let next_selected = self
+                    .tabs
+                    .get(i + 1)
+                    .is_some_and(|t| self.active == Some(t.id()));
+                if !next_selected {
+                    painter.vline(
+                        rect.right(),
+                        (rect.top() + 8.0)..=(rect.bottom() - 8.0),
+                        egui::Stroke::new(1.0, p.separator),
+                    );
+                }
+            }
+            if resp.clicked() {
+                activate = Some(id);
+            }
+            if resp.middle_clicked() {
+                close = Some(id);
+            }
+            // Title with icon, centred.
+            let icon = match tab {
+                Tab::Table(t) if t.is_view => Icon::View,
+                Tab::Table(_) => Icon::Table,
+                Tab::Query(q) if q.running => Icon::Clock,
+                Tab::Query(_) => Icon::Query,
+            };
+            let fg = if selected { p.text } else { p.secondary };
+            let font = egui::FontId::proportional(12.5);
+            let max_text = w - 64.0;
+            let mut title = tab.title();
+            let mut galley = painter.layout_no_wrap(title.clone(), font.clone(), fg);
+            while galley.size().x > max_text && title.chars().count() > 2 {
+                title.pop();
+                let t = format!("{}…", title.trim_end());
+                galley = painter.layout_no_wrap(t, font.clone(), fg);
+            }
+            let content_w = 18.0 + galley.size().x;
+            let x0 = rect.center().x - content_w / 2.0;
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(x0 + 6.0, rect.center().y),
+                egui::vec2(12.0, 12.0),
+            );
+            let icon_color = if selected { p.accent } else { p.secondary };
+            icons::paint(&painter, icon_rect, icon, icon_color);
+            painter.galley(
+                egui::pos2(x0 + 18.0, rect.center().y - galley.size().y / 2.0),
+                galley,
+                fg,
+            );
+            if tab.pending() > 0 {
+                painter.circle_filled(
+                    egui::pos2(rect.right() - 14.0, rect.center().y),
+                    3.5,
+                    p.orange,
+                );
+            }
+            // Close button on hover.
+            let close_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 15.0, rect.center().y),
+                egui::vec2(18.0, 18.0),
+            );
+            let close_resp = ui.interact(
+                close_rect.intersect(strip),
+                ui.scope_id().with(("tab-close", id)),
+                egui::Sense::click(),
+            );
+            let row_hovered = resp.hovered() || close_resp.hovered();
+            if row_hovered {
+                if close_resp.hovered() {
+                    painter.rect_filled(close_rect, 4.0, p.hover);
+                }
+                icons::paint(&painter, close_rect.shrink(5.0), Icon::Close, p.secondary);
+            }
+            if close_resp.on_hover_text("Close tab (Ctrl+W)").clicked() {
+                close = Some(id);
+            }
+        }
+        if let Some(id) = activate {
+            self.active = Some(id);
+        }
         if let Some(id) = close {
             self.request_close(id);
         }
     }
 
     fn empty_state(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(60.0);
+        let p = theme::pal(ui);
+        ui.add_space((ui.available_height() / 2.0 - 80.0).max(40.0));
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("Pick a table on the left, or open a SQL query.").weak());
-            ui.add_space(8.0);
-            if ui.button("＋ SQL query").clicked() {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+            icons::paint(ui.painter(), r, Icon::Table, p.tertiary);
+            ui.add_space(10.0);
+            ui.label(theme::title("No Table Selected", 15.0).color(p.secondary));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Choose a table in the sidebar, or write a query.").color(p.tertiary),
+            );
+            ui.add_space(12.0);
+            if theme::button(ui, "New Query", true).clicked() {
                 self.new_query(String::new());
             }
         });
@@ -744,23 +919,31 @@ impl Workspace {
     fn closing_window(&mut self, ctx: &egui::Context) {
         let Some(closing) = self.closing else { return };
         let mut done = false;
-        let modal = egui::Modal::new(egui::Id::unique("discard-changes")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.heading("Discard unsaved changes?");
-            ui.label(match closing {
-                Closing::Tab(_) => "This tab has changes that were not committed.",
-                Closing::Disconnect => "Some tabs have changes that were not committed.",
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Discard").clicked() {
+        let modal = theme::modal(ctx, egui::Id::unique("discard-changes")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(theme::title("Discard unsaved changes?", 15.0));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(match closing {
+                    Closing::Tab(_) => {
+                        "This tab has edits that were not committed. They will be lost."
+                    }
+                    Closing::Disconnect => {
+                        "Some tabs have edits that were not committed. They will be lost."
+                    }
+                })
+                .color(theme::secondary(ui)),
+            );
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::destructive_button(ui, "Discard", true).clicked() {
                     match closing {
                         Closing::Tab(id) => self.close_tab(id),
                         Closing::Disconnect => self.disconnected = true,
                     }
                     done = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if theme::button(ui, "Cancel", true).clicked() {
                     done = true;
                 }
             });

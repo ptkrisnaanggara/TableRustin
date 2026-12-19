@@ -139,6 +139,21 @@ cargo test
 | `src/complete.rs` | Autocomplete for the SQL editor |
 | `src/history.rs` | Query history and saved queries |
 | `src/app/` | The GUI: welcome screen, workspace, table and query tabs |
+| `src/app/theme.rs` | Light and dark palettes, fonts, and the shared widgets (segmented control, toolbar buttons, sidebar rows, dialogs) |
+| `src/app/icons.rs` | The line icons, drawn with vector strokes (no icon font or emoji) |
+| `assets/fonts/` | Inter and JetBrains Mono, embedded in the binary |
+
+## Look and feel
+
+The interface follows macOS conventions: a sidebar with selection pills,
+Safari-style tabs, segmented controls, sheets with Cancel next to a blue
+default button on the right (red when the action destroys data), and
+right-aligned form labels. Light and dark themes switch with the system,
+or from the welcome screen (Auto / Light / Dark).
+
+Text is set in [Inter](https://github.com/rsms/inter) (SIL Open Font
+License 1.1) and code in [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)
+(Apache 2.0). Both are bundled in `assets/fonts/` with their licenses.
 
 ## How values are handled
 
