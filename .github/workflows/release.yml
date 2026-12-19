@@ -1,11 +1,14 @@
 # Builds TableRustin for Linux, macOS and Windows when a version tag (v1.2.3)
 # is pushed, and publishes the downloads as a GitHub release. Releases are
-# only made from commits on main.
+# only made from commits on main. To build again for an existing tag, run
+# this workflow by hand from the Actions tab and pick the tag under
+# "Use workflow from".
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -23,6 +26,10 @@ jobs:
           fetch-depth: 0
       - name: Refuse tags that are not on main
         run: |
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            echo "::error::Pick a version tag (v1.2.3) under \"Use workflow from\", not a branch."
+            exit 1
+          fi
           git fetch origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::$GITHUB_REF_NAME is not on main. Merge into main first, then tag main."
