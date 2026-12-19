@@ -528,6 +528,62 @@ impl Database {
         }
     }
 
+    /// Every column of every table, for autocomplete: (schema, table, column).
+    pub async fn all_columns(&self) -> Result<Vec<(Option<String>, String, String)>> {
+        let sql = match self.kind {
+            DbKind::Postgres => {
+                "SELECT table_schema, table_name, column_name FROM information_schema.columns \
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+                 ORDER BY table_schema, table_name, ordinal_position"
+            }
+            DbKind::MySql => {
+                "SELECT NULL, table_name, column_name FROM information_schema.columns \
+                 WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position"
+            }
+            DbKind::Sqlite => {
+                "SELECT NULL, m.name, p.name FROM sqlite_master m, pragma_table_info(m.name) p \
+                 WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' \
+                 ORDER BY m.name, p.cid"
+            }
+        };
+        let rs = self.run(sql).await?;
+        Ok(rs
+            .rows
+            .into_iter()
+            .map(|mut r| {
+                let col = r[2].take().unwrap_or_default();
+                let table = r[1].take().unwrap_or_default();
+                (r[0].take(), table, col)
+            })
+            .collect())
+    }
+
+    /// The databases on the server, and the current one. Empty for SQLite.
+    pub async fn databases(&self) -> Result<(Vec<String>, String)> {
+        let (list, current) = match self.kind {
+            DbKind::Sqlite => return Ok((Vec::new(), String::new())),
+            DbKind::Postgres => (
+                "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname",
+                "SELECT current_database()",
+            ),
+            DbKind::MySql => ("SHOW DATABASES", "SELECT DATABASE()"),
+        };
+        let names = self
+            .run(list)
+            .await?
+            .rows
+            .into_iter()
+            .filter_map(|mut r| r.first_mut()?.take())
+            .collect();
+        let current = self
+            .run(current)
+            .await?
+            .cell(0, 0)
+            .unwrap_or("")
+            .to_string();
+        Ok((names, current))
+    }
+
     /// Whether the SSH tunnel, if any, has dropped.
     pub fn tunnel_closed(&self) -> bool {
         self.tunnel.as_ref().is_some_and(|t| t.is_closed())
@@ -559,6 +615,128 @@ mod tests {
         let mut c = ConnectionConfig::new(DbKind::Sqlite);
         c.database = path.into();
         c
+    }
+
+    /// Creates, changes, empties and drops a table on `db` with the SQL
+    /// from `ddl`, checking the catalog queries along the way.
+    async fn structure_round_trip(db: &Database, schema: Option<&str>) {
+        use crate::ddl::{change_sql, create_table_sql, drop_sql, truncate_sql, Change, ColumnDef};
+        let k = db.kind;
+        let t = TableRef::new(schema, "tr_ddl");
+        let _ = db
+            .run(&drop_sql(k, &t, false).replace("DROP TABLE", "DROP TABLE IF EXISTS"))
+            .await;
+        let _ = db
+            .run(
+                &drop_sql(k, &TableRef::new(schema, "tr_ddl2"), false)
+                    .replace("DROP TABLE", "DROP TABLE IF EXISTS"),
+            )
+            .await;
+        let id = ColumnDef {
+            name: "id".into(),
+            data_type: "integer".into(),
+            primary_key: true,
+            ..Default::default()
+        };
+        let name = ColumnDef {
+            name: "name".into(),
+            data_type: "varchar(50)".into(),
+            nullable: true,
+            default: "'x'".into(),
+            ..Default::default()
+        };
+        db.run(&create_table_sql(k, &t, &[id, name.clone()]).unwrap())
+            .await
+            .unwrap();
+        let mut stmts = Vec::new();
+        let age = ColumnDef {
+            name: "age".into(),
+            data_type: "integer".into(),
+            nullable: true,
+            ..Default::default()
+        };
+        for c in [
+            Change::AddColumn(age.clone()),
+            Change::RenameColumn {
+                from: "name".into(),
+                to: "full_name".into(),
+            },
+            Change::AddIndex {
+                name: String::new(),
+                columns: vec!["age".into()],
+                unique: false,
+            },
+        ] {
+            stmts.extend(change_sql(k, &t, &c).unwrap());
+        }
+        if k != DbKind::Sqlite {
+            let mut bigger = age.clone();
+            bigger.data_type = "bigint".into();
+            bigger.nullable = false;
+            bigger.default = "0".into();
+            stmts.extend(
+                change_sql(
+                    k,
+                    &t,
+                    &Change::AlterColumn {
+                        old: age,
+                        new: bigger,
+                    },
+                )
+                .unwrap(),
+            );
+        }
+        db.run_transaction(stmts).await.unwrap();
+        db.run("INSERT INTO tr_ddl (id, age) VALUES (1, 5)")
+            .await
+            .unwrap();
+        let cols = db.columns(&t).await.unwrap();
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "full_name", "age"]);
+        if k != DbKind::Sqlite {
+            assert!(!cols[2].nullable, "{:?}", cols[2]);
+            assert!(cols[2].data_type.starts_with("bigint"), "{:?}", cols[2]);
+        }
+        let idx = db.indexes(&t).await.unwrap();
+        assert!(idx.iter().any(|i| i.name == "tr_ddl_age_idx"), "{idx:?}");
+        let all = db.all_columns().await.unwrap();
+        assert!(all
+            .iter()
+            .any(|(_, tb, c)| tb == "tr_ddl" && c == "full_name"));
+        let more = [
+            change_sql(k, &t, &Change::DropIndex("tr_ddl_age_idx".into())).unwrap(),
+            change_sql(k, &t, &Change::DropColumn("age".into())).unwrap(),
+            change_sql(k, &t, &Change::RenameTable("tr_ddl2".into())).unwrap(),
+        ]
+        .concat();
+        db.run_transaction(more).await.unwrap();
+        let t2 = TableRef::new(schema, "tr_ddl2");
+        db.run(&truncate_sql(k, &t2)).await.unwrap();
+        let rs = db
+            .run(&format!("SELECT COUNT(*) FROM {}", t2.qualified(k)))
+            .await
+            .unwrap();
+        assert_eq!(rs.cell(0, 0), Some("0"));
+        assert_eq!(db.columns(&t2).await.unwrap().len(), 2);
+        db.run(&drop_sql(k, &t2, false)).await.unwrap();
+        let (dbs, current) = db.databases().await.unwrap();
+        if k != DbKind::Sqlite {
+            assert!(dbs.contains(&current), "{dbs:?} {current}");
+        }
+    }
+
+    #[tokio::test]
+    async fn structure_changes() {
+        let db = Database::connect(&sqlite_cfg(":memory:")).await.unwrap();
+        structure_round_trip(&db, None).await;
+        if let Some(cfg) = server_from_env("TABLERUSTIN_TEST_PG", DbKind::Postgres) {
+            let db = Database::connect(&cfg).await.unwrap();
+            structure_round_trip(&db, Some("public")).await;
+        }
+        if let Some(cfg) = server_from_env("TABLERUSTIN_TEST_MYSQL", DbKind::MySql) {
+            let db = Database::connect(&cfg).await.unwrap();
+            structure_round_trip(&db, None).await;
+        }
     }
 
     #[tokio::test]
