@@ -11,7 +11,8 @@ use tablerustin::complete::Catalog;
 use tablerustin::history::QueryLog;
 
 use super::dialogs::{
-    After, CreateTable, Dialog, DialogState, ExportDialog, ExportSource, ImportDialog, Next,
+    After, BackupDialog, CreateTable, Dialog, DialogState, ExportDialog, ExportSource,
+    ImportDialog, Next, RestoreDialog,
 };
 use super::icons::{self, Icon};
 use super::query_tab::QueryTab;
@@ -150,6 +151,13 @@ impl Workspace {
         let db = self.db.clone();
         match after {
             After::Nothing => {}
+            After::RefreshAll => {
+                for tab in &mut self.tabs {
+                    if let Tab::Table(t) = tab {
+                        t.reload_all(worker, &db);
+                    }
+                }
+            }
             After::RefreshTable(table) => {
                 for tab in &mut self.tabs {
                     if let Tab::Table(t) = tab {
@@ -244,7 +252,7 @@ impl Workspace {
                     self.current_db = current;
                 }
             }
-            Event::Connected { .. } | Event::Tested(_) => {}
+            Event::Connected { .. } | Event::Tested(_) | Event::Backups(_) => {}
         }
     }
 
@@ -511,6 +519,30 @@ impl Workspace {
                             .clicked()
                         {
                             self.new_query(String::new());
+                        }
+                        let read_only = self.cfg.safe_mode == SafeMode::ReadOnly;
+                        if theme::toolbar_button(ui, Some(Icon::Upload), "Restore", !read_only)
+                            .on_hover_text(if read_only {
+                                "Read-only connection"
+                            } else {
+                                "Restore a backup into this database"
+                            })
+                            .clicked()
+                        {
+                            if self.tabs.iter().any(|t| t.pending() > 0) {
+                                self.status =
+                                    Some("Commit or discard your changes before restoring.".into());
+                            } else {
+                                let d = RestoreDialog::new(self.cfg.clone(), &self.current_db);
+                                self.open_dialog(Dialog::Restore(d));
+                            }
+                        }
+                        if theme::toolbar_button(ui, Some(Icon::Download), "Back Up", true)
+                            .on_hover_text("Save this database to a backup file")
+                            .clicked()
+                        {
+                            let d = BackupDialog::new(self.cfg.clone(), &self.current_db);
+                            self.open_dialog(Dialog::Backup(d));
                         }
                     });
                 });

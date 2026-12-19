@@ -30,10 +30,12 @@ pub struct SshConfig {
     pub port: u16,
     pub user: String,
     pub auth: SshAuth,
+    #[serde(with = "crate::secret::serde_secret")]
     pub password: String,
     /// Path to a private key file (OpenSSH, PEM or PuTTY format).
     pub key_path: String,
     /// Passphrase for an encrypted key; empty if the key has none.
+    #[serde(with = "crate::secret::serde_secret")]
     pub key_passphrase: String,
 }
 
@@ -73,7 +75,7 @@ impl SshConfig {
 /// Checks the server's host key: against `~/.ssh/known_hosts` first, then
 /// against TableRustin's own file. A host seen for the first time is
 /// trusted and remembered in TableRustin's file; a changed key is refused.
-struct HostCheck {
+pub struct HostCheck {
     host: String,
     port: u16,
     own_known_hosts: PathBuf,
@@ -168,15 +170,18 @@ impl Tunnel {
     }
 }
 
-/// Connects and authenticates to the SSH host, then forwards a local port
-/// to `target_host:target_port` as reached from that host.
-pub async fn open(
-    ssh: &SshConfig,
-    target_host: &str,
-    target_port: u16,
-    own_known_hosts: &Path,
-) -> Result<Tunnel> {
-    ssh.validate().map_err(|e| anyhow!(e))?;
+/// An authenticated SSH session, its host key checked.
+pub type Session = client::Handle<HostCheck>;
+
+/// Connects and authenticates to the SSH host, checking its key against
+/// `~/.ssh/known_hosts` and `own_known_hosts`.
+pub async fn connect(ssh: &SshConfig, own_known_hosts: &Path) -> Result<Session> {
+    if ssh.host.trim().is_empty() {
+        bail!("SSH host is required.");
+    }
+    if ssh.user.trim().is_empty() {
+        bail!("SSH user is required.");
+    }
     let config = Arc::new(client::Config {
         nodelay: true,
         inactivity_timeout: None,
@@ -223,6 +228,20 @@ pub async fn open(
     if !auth.success() {
         bail!("SSH authentication failed for {}@{}", ssh.user, ssh.host);
     }
+
+    Ok(session)
+}
+
+/// Connects and authenticates to the SSH host, then forwards a local port
+/// to `target_host:target_port` as reached from that host.
+pub async fn open(
+    ssh: &SshConfig,
+    target_host: &str,
+    target_port: u16,
+    own_known_hosts: &Path,
+) -> Result<Tunnel> {
+    ssh.validate().map_err(|e| anyhow!(e))?;
+    let session = connect(ssh, own_known_hosts).await?;
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let local_port = listener.local_addr()?.port();
