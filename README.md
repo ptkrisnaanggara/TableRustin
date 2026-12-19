@@ -1,17 +1,50 @@
 # TableRustin
 
 A fast, native database client written in Rust, in the spirit of TablePlus.
-It connects to **PostgreSQL**, **MySQL / MariaDB** and **SQLite**, and lets you
+It connects to **PostgreSQL**, **MySQL**, **MariaDB**, **SQLite**, **DuckDB**,
+**LibSQL (Turso)**, **CockroachDB**, **Amazon Redshift**, **Greenplum** and
+**SingleStore**, and lets you
 browse, filter and edit data, review every change as SQL before it is
 committed, and run queries in a highlighted SQL editor.
 
-Built with [egui/eframe](https://github.com/emilk/egui) for the UI and
-[sqlx](https://github.com/launchbadge/sqlx) for the databases.
+Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
+[sqlx](https://github.com/launchbadge/sqlx) for the server databases and
+[duckdb-rs](https://github.com/duckdb/duckdb-rs) for DuckDB.
+
+## Supported databases
+
+| Database | How it connects | Native backup | Tested here |
+|---|---|---|---|
+| PostgreSQL | sqlx | pg_dump | yes |
+| MySQL, MariaDB | sqlx | mysqldump / mariadb-dump | MariaDB |
+| SQLite | sqlx, local file | file copy | yes |
+| DuckDB | embedded, local file | file copy (`COPY FROM DATABASE`) | yes |
+| LibSQL / Turso | Hrana over HTTP (URL + auth token) | – | local sqld |
+| CockroachDB | PostgreSQL protocol | – | yes |
+| Greenplum | PostgreSQL protocol | pg_dump | no |
+| Amazon Redshift | PostgreSQL protocol | – | no (experimental) |
+| SingleStore | MySQL protocol | mysqldump | no (experimental) |
+
+Every engine has the built-in *SQL script* backup. Engines on another
+engine's protocol use its SQL dialect, with their own catalog queries where
+they differ (CockroachDB hides its system views and `system` database;
+Redshift reads columns from `information_schema`).
+
+Known limits:
+- CockroachDB cannot change a column's type inside a transaction, so the
+  structure editor's type change fails there with CockroachDB's message.
+- DuckDB cannot change or drop an indexed column: drop the index first,
+  commit, then change the column.
+- LibSQL runs each request on a fresh connection, so settings such as
+  `PRAGMA foreign_keys` do not carry over between queries.
 
 ## Features
 
 **Connections**
-- Saved connections for PostgreSQL, MySQL/MariaDB and SQLite, with a Test button.
+- *Create Connection…* opens a grid of databases to choose from (arrow keys
+  and Enter work, and it can be searched); the form then shows only the
+  fields that database needs. *Change…* switches a saved connection to
+  another database. Every connection has a Test button.
 - Environment tags (Local, Development, Testing, Staging, Production), each
   with its own colour shown on the connection list and the workspace bar.
 - Safe mode per connection:
@@ -22,11 +55,12 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI and
   checked against `~/.ssh/known_hosts` and TableRustin's own list; a host
   seen for the first time is remembered, and a changed key is refused.
 - Switch to another database on the same server from the top bar.
-- `tablerustin path/to/file.sqlite` opens a SQLite file straight away.
+- `tablerustin path/to/file.sqlite` (or `.duckdb`) opens the file straight
+  away; *Open Database File…* recognises SQLite and DuckDB files by content.
 - *Choose…* buttons open the system's file and folder dialogs.
 
 **Browsing data**
-- Table list with search; PostgreSQL schemas are grouped.
+- Table list with search; PostgreSQL and DuckDB schemas are grouped.
 - Paged data grid (100 to 5000 rows per page) with total row count.
 - Click a column header to sort (ascending, descending, off).
 - Filter bar: any number of `column / operator / value` conditions
@@ -96,11 +130,12 @@ On macOS, Ctrl is Cmd.
   - *SQL script* (`.sql.gz`), written by TableRustin: tables, data,
     indexes, constraints, sequences and views; triggers too on SQLite.
   - *Native*: `pg_dump` custom format, `mysqldump`, or a copy of the SQLite
-    file. Needs the database's command-line tools on the computer.
+    or DuckDB file. pg_dump and mysqldump must be installed on the computer.
 - *Restore* reads TableRustin backups, plain `.sql` / `.sql.gz` scripts,
   `pg_dump` archives (through `pg_restore`), `mysqldump` files and SQLite
-  database files; the kind is detected from the file. PostgreSQL and SQLite
-  restore in one transaction, so a failed restore changes nothing.
+  and DuckDB database files; the kind is detected from the file. Every
+  engine except MySQL restores in one transaction, so a failed restore
+  changes nothing.
 - Backup jobs (welcome screen → *Backups*) keep backups in a local folder,
   on S3 or any S3-compatible service (MinIO, R2, B2, Spaces…), over SFTP,
   or on an FTP / FTPS server, and delete all but the latest *N*.
@@ -119,7 +154,9 @@ On macOS, Ctrl is Cmd.
 
 ## Build and run
 
-Requires a recent stable Rust toolchain.
+Requires a recent stable Rust toolchain and a C++ compiler: DuckDB is
+compiled from source and linked in, which makes the first build take
+several minutes.
 
 ```bash
 cargo run --release
@@ -169,13 +206,27 @@ above, which needs the `sftp` subsystem. The PostgreSQL and MySQL backup
 tests drop and recreate tables in the database you give them: use a
 scratch database.
 
+DuckDB tests always run (DuckDB is embedded). CockroachDB and LibSQL run
+when given:
+
+```bash
+TABLERUSTIN_TEST_COCKROACH=127.0.0.1:26257:root::scratch \
+TABLERUSTIN_TEST_LIBSQL="http://127.0.0.1:8080" \
+cargo test
+```
+
+`TABLERUSTIN_TEST_LIBSQL` takes the sqld URL, optionally followed by a
+space and an auth token.
+
 ## Layout
 
 | Path | What it holds |
 |---|---|
-| `src/config.rs` | Saved connections, tags, safe mode |
+| `src/config.rs` | Saved connections, engines, tags, safe mode |
 | `src/sql.rs` | Quoting, filters, generated edit SQL, statement splitting |
-| `src/db.rs` | The three database drivers: queries, schema, transactions |
+| `src/db.rs` | The database drivers: queries, schema, transactions |
+| `src/duck.rs` | DuckDB, embedded, behind a blocking thread |
+| `src/libsql.rs` | LibSQL / Turso over HTTP (Hrana v2 pipelines and batches) |
 | `src/ssh.rs` | SSH tunnels and host key checks |
 | `src/ddl.rs` | SQL for structure changes and table management |
 | `src/export.rs` | CSV / JSON / SQL export, CSV import |
@@ -208,6 +259,7 @@ License 1.1) and code in [JetBrains Mono](https://github.com/JetBrains/JetBrains
 ## How values are handled
 
 Queries run over the databases' text protocol, so every value is shown in the
-server's own text form (dates, numerics, JSON, arrays, …). Edits are written
+server's own text form (dates, numerics, JSON, arrays, …). DuckDB queries
+are wrapped in `SELECT COLUMNS(*)::VARCHAR FROM (…)` to the same effect. Edits are written
 back as quoted literals, which the server converts to the column type. The SQL
 in the review window is exactly what runs. Binary values are shown as hex.

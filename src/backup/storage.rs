@@ -542,23 +542,22 @@ impl Destination {
             .context("FTP login failed")?;
         ftp.transfer_type(suppaftp::types::FileType::Binary)?;
         let dir = folder.trim().trim_end_matches('/');
-        if !dir.is_empty()
-            && ftp.cwd(dir).is_err() {
-                if !create {
-                    bail!("The FTP folder {dir} does not exist.");
-                }
-                let mut path = String::new();
-                if dir.starts_with('/') {
-                    path.push('/');
-                }
-                for part in dir.split('/').filter(|p| !p.is_empty()) {
-                    path.push_str(part);
-                    let _ = ftp.mkdir(&path);
-                    path.push('/');
-                }
-                ftp.cwd(dir)
-                    .with_context(|| format!("could not open FTP folder {dir}"))?;
+        if !dir.is_empty() && ftp.cwd(dir).is_err() {
+            if !create {
+                bail!("The FTP folder {dir} does not exist.");
             }
+            let mut path = String::new();
+            if dir.starts_with('/') {
+                path.push('/');
+            }
+            for part in dir.split('/').filter(|p| !p.is_empty()) {
+                path.push_str(part);
+                let _ = ftp.mkdir(&path);
+                path.push('/');
+            }
+            ftp.cwd(dir)
+                .with_context(|| format!("could not open FTP folder {dir}"))?;
+        }
         Ok(ftp)
     }
 }

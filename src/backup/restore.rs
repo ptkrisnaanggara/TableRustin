@@ -5,7 +5,7 @@
 //! * SQL scripts, plain or gzip-compressed: TableRustin backups,
 //!   `mysqldump` output, `pg_dump` plain output, any `.sql` file.
 //! * `pg_dump` custom-format archives (restored with `pg_restore`).
-//! * SQLite database files (their contents are copied in).
+//! * SQLite and DuckDB database files (their contents are copied in).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ pub enum SourceKind {
     Sql { gzip: bool },
     PgCustom,
     SqliteFile,
+    DuckDbFile,
 }
 
 impl SourceKind {
@@ -32,6 +33,7 @@ impl SourceKind {
             SourceKind::Sql { gzip: true } => "SQL script (gzip)",
             SourceKind::PgCustom => "pg_dump archive",
             SourceKind::SqliteFile => "SQLite database file",
+            SourceKind::DuckDbFile => "DuckDB database file",
         }
     }
 }
@@ -49,6 +51,8 @@ pub fn detect(path: &Path) -> Result<SourceKind> {
         SourceKind::PgCustom
     } else if head.starts_with(b"SQLite format 3\0") {
         SourceKind::SqliteFile
+    } else if crate::duck::is_duckdb_file(head) {
+        SourceKind::DuckDbFile
     } else {
         SourceKind::Sql { gzip: false }
     })
@@ -131,6 +135,21 @@ pub async fn restore_file(
             let script = String::from_utf8(buf)?;
             run_builtin(db, &script).await
         }
+        SourceKind::DuckDbFile => {
+            if db.kind != DbKind::DuckDb {
+                bail!("A DuckDB database file can only be restored into DuckDB.");
+            }
+            let path_text = path.display().to_string();
+            let duck =
+                tokio::task::spawn_blocking(move || crate::duck::Duck::open_read_only(&path_text))
+                    .await??;
+            let src = Database::from_duck(duck);
+            let mut buf: Vec<u8> = Vec::new();
+            dump::write_sql(&src, &mut buf).await?;
+            drop(src);
+            let script = String::from_utf8(buf)?;
+            run_builtin(db, &script).await
+        }
         SourceKind::Sql { gzip } => {
             let bytes = read_bytes(path, gzip)?;
             let script = match String::from_utf8(bytes) {
@@ -173,7 +192,7 @@ pub async fn run_builtin(db: &Database, script: &str) -> Result<RestoreReport> {
         bail!("The file has no SQL statements.");
     }
     match db.kind {
-        DbKind::Postgres | DbKind::Sqlite => {
+        DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb => {
             db.run_transaction(statements).await?;
         }
         DbKind::MySql => {

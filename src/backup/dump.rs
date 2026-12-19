@@ -35,12 +35,32 @@ pub enum BackupFormat {
 impl BackupFormat {
     pub const ALL: [BackupFormat; 2] = [BackupFormat::Sql, BackupFormat::Native];
 
+    /// The formats `engine` supports.
+    pub fn available(engine: crate::config::Engine) -> Vec<BackupFormat> {
+        if engine.native_backup() {
+            Self::ALL.to_vec()
+        } else {
+            vec![BackupFormat::Sql]
+        }
+    }
+
+    /// Like [`BackupFormat::describe`], for one engine.
+    pub fn describe_for(self, engine: crate::config::Engine) -> &'static str {
+        match (self, engine.kind()) {
+            (BackupFormat::Sql, DbKind::Postgres) if !engine.native_backup() => {
+                "Tables, data, sequences, indexes, constraints and views, written by TableRustin."
+            }
+            (_, kind) => self.describe(kind),
+        }
+    }
+
     pub fn label(self, kind: DbKind) -> &'static str {
         match (self, kind) {
             (BackupFormat::Sql, _) => "SQL script",
             (BackupFormat::Native, DbKind::Postgres) => "pg_dump",
             (BackupFormat::Native, DbKind::MySql) => "mysqldump",
             (BackupFormat::Native, DbKind::Sqlite) => "Database file",
+            (BackupFormat::Native, DbKind::DuckDb) => "Database file",
         }
     }
 
@@ -50,6 +70,7 @@ impl BackupFormat {
             (BackupFormat::Native, DbKind::Postgres) => "dump",
             (BackupFormat::Native, DbKind::MySql) => "sql.gz",
             (BackupFormat::Native, DbKind::Sqlite) => "sqlite",
+            (BackupFormat::Native, DbKind::DuckDb) => "duckdb",
         }
     }
 
@@ -64,6 +85,12 @@ impl BackupFormat {
             }
             (BackupFormat::Sql, DbKind::Sqlite) => {
                 "Tables, data, indexes, views and triggers as a SQL script."
+            }
+            (BackupFormat::Sql, DbKind::DuckDb) => {
+                "Schemas, sequences, tables, data, indexes and views as a SQL script."
+            }
+            (BackupFormat::Native, DbKind::DuckDb) => {
+                "A copy of the database in a new DuckDB file (COPY FROM DATABASE)."
             }
             (BackupFormat::Native, DbKind::Postgres) => {
                 "Runs pg_dump (custom format). Needs the PostgreSQL client tools installed."
@@ -164,6 +191,22 @@ pub async fn backup_to_file(
                 ..Default::default()
             }
         }
+        (BackupFormat::Native, _) if !db.engine.native_backup() => bail!(
+            "{} has no native backup here. Choose the SQL script format.",
+            db.engine.label()
+        ),
+        (BackupFormat::Native, DbKind::DuckDb) => {
+            let _ = std::fs::remove_file(path);
+            let duck = db
+                .duck()
+                .ok_or_else(|| anyhow!("not a DuckDB connection"))?;
+            duck.copy_to_file(path).await?;
+            DumpStats {
+                tables: db.tables().await?.iter().filter(|t| !t.is_view).count(),
+                tool: Some("file copy".into()),
+                ..Default::default()
+            }
+        }
         (BackupFormat::Native, DbKind::Postgres) => pg_dump(db, cfg, path).await?,
         (BackupFormat::Native, DbKind::MySql) => mysqldump(db, cfg, path).await?,
     };
@@ -177,6 +220,7 @@ pub async fn current_database(db: &Database) -> Result<String> {
         DbKind::Postgres => "SELECT current_database()",
         DbKind::MySql => "SELECT DATABASE()",
         DbKind::Sqlite => return Ok("main".into()),
+        DbKind::DuckDb => "SELECT current_database()",
     };
     db.run(sql)
         .await?
@@ -196,14 +240,117 @@ pub async fn write_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
     writeln!(
         out,
         "-- TableRustin backup\n-- Engine: {}\n-- Database: {name}\n-- Created: {}\n",
-        db.kind.label(),
+        db.engine.label(),
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
     )?;
     match db.kind {
         DbKind::Sqlite => sqlite_sql(db, out).await,
         DbKind::MySql => mysql_sql(db, out).await,
         DbKind::Postgres => pg_sql(db, out).await,
+        DbKind::DuckDb => duck_sql(db, out).await,
     }
+}
+
+fn statement(sql: &str) -> String {
+    let mut s = sql.trim();
+    while let Some(rest) = s.strip_suffix(';') {
+        s = rest.trim_end();
+    }
+    format!("{s};")
+}
+
+async fn duck_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
+    let k = DbKind::DuckDb;
+    let mut stats = DumpStats::default();
+    let here = "database_name = current_database() AND NOT internal AND NOT temporary";
+    let q = |s: &str, n: &str| format!("{}.{}", quote_ident(k, s), quote_ident(k, n));
+    let field = |r: &Vec<Option<String>>, i: usize| r[i].clone().unwrap_or_default();
+    let tables = db
+        .run(&format!(
+            "SELECT schema_name, table_name, sql FROM duckdb_tables() WHERE {here} ORDER BY table_oid"
+        ))
+        .await?;
+    let views = db
+        .run(&format!(
+            "SELECT schema_name, view_name, sql FROM duckdb_views() WHERE {here} ORDER BY view_oid"
+        ))
+        .await?;
+    let sequences = db
+        .run(
+            "SELECT schema_name, sequence_name, COALESCE(last_value + increment_by, start_value), \
+             increment_by, min_value, max_value, cycle FROM duckdb_sequences() \
+             WHERE database_name = current_database() AND NOT temporary ORDER BY sequence_oid",
+        )
+        .await?;
+    let schemas = db
+        .run(
+            "SELECT schema_name FROM duckdb_schemas() WHERE database_name = current_database() \
+             AND NOT internal AND schema_name <> 'main' ORDER BY oid",
+        )
+        .await?;
+    let indexes = db
+        .run(
+            "SELECT sql FROM duckdb_indexes() WHERE database_name = current_database() \
+             AND sql IS NOT NULL ORDER BY index_oid",
+        )
+        .await?;
+
+    for r in views.rows.iter().rev() {
+        writeln!(
+            out,
+            "DROP VIEW IF EXISTS {};",
+            q(&field(r, 0), &field(r, 1))
+        )?;
+    }
+    for r in tables.rows.iter().rev() {
+        writeln!(
+            out,
+            "DROP TABLE IF EXISTS {};",
+            q(&field(r, 0), &field(r, 1))
+        )?;
+    }
+    for r in &sequences.rows {
+        writeln!(
+            out,
+            "DROP SEQUENCE IF EXISTS {};",
+            q(&field(r, 0), &field(r, 1))
+        )?;
+    }
+    writeln!(out)?;
+    for r in &schemas.rows {
+        writeln!(
+            out,
+            "CREATE SCHEMA IF NOT EXISTS {};",
+            quote_ident(k, &field(r, 0))
+        )?;
+    }
+    for r in &sequences.rows {
+        let cycle = if field(r, 6) == "true" { " CYCLE" } else { "" };
+        writeln!(
+            out,
+            "CREATE SEQUENCE {} START WITH {} INCREMENT BY {} MINVALUE {} MAXVALUE {}{cycle};",
+            q(&field(r, 0), &field(r, 1)),
+            field(r, 2),
+            field(r, 3),
+            field(r, 4),
+            field(r, 5)
+        )?;
+    }
+    for r in &tables.rows {
+        let (schema, name) = (field(r, 0), field(r, 1));
+        writeln!(out, "\n-- Table {schema}.{name}")?;
+        writeln!(out, "{}", statement(&field(r, 2)))?;
+        insert_rows(db, &TableRef::new(Some(&schema), &name), out, &mut stats).await?;
+        stats.tables += 1;
+    }
+    writeln!(out)?;
+    for r in &indexes.rows {
+        writeln!(out, "{}", statement(&field(r, 0)))?;
+    }
+    for r in &views.rows {
+        writeln!(out, "{}", statement(&field(r, 2)))?;
+    }
+    Ok(stats)
 }
 
 /// Appends multi-row INSERTs for every row of `table`.
@@ -381,7 +528,7 @@ async fn pg_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
         .collect();
     let sequences = db
         .run(&format!(
-            "SELECT schemaname, sequencename, data_type::text, start_value, increment_by, \
+            "SELECT schemaname, sequencename, format_type(data_type::oid, NULL), start_value, increment_by, \
              last_value FROM pg_sequences WHERE {} ORDER BY 1, 2",
             not_system("schemaname")
         ))

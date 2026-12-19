@@ -35,7 +35,7 @@ pub fn sql_files() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
         (
             "Backups",
-            vec!["sql", "gz", "dump", "backup", "sqlite", "db"],
+            vec!["sql", "gz", "dump", "backup", "sqlite", "db", "duckdb"],
         ),
         ("All files", vec!["*"]),
     ]

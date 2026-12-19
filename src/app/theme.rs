@@ -7,7 +7,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Response,
     RichText, Sense, Shadow, Stroke, TextStyle, Vec2,
 };
-use tablerustin::config::Tag;
+use tablerustin::config::{Engine, Tag};
 
 use super::icons::{self, Icon};
 
@@ -756,6 +756,77 @@ fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
     tex
 }
 
+/// The engine's badge: a rounded square in its colour with its initials,
+/// like an app icon.
+pub fn engine_badge(painter: &egui::Painter, rect: egui::Rect, engine: Engine) {
+    let [r, g, b] = engine.rgb();
+    let radius = (rect.height() * 0.25).round() as u8;
+    painter.rect_filled(rect, CornerRadius::same(radius), Color32::from_rgb(r, g, b));
+    // A soft sheen on the upper half.
+    let top = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.center().y));
+    painter.rect_filled(
+        top,
+        CornerRadius {
+            nw: radius,
+            ne: radius,
+            sw: 0,
+            se: 0,
+        },
+        Color32::from_white_alpha(22),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.0, Color32::from_black_alpha(28)),
+        egui::StrokeKind::Inside,
+    );
+    // DuckDB's yellow needs dark text.
+    let text = if engine == Engine::DuckDb {
+        Color32::from_rgb(28, 28, 30)
+    } else {
+        Color32::WHITE
+    };
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        engine.badge(),
+        FontId::new((rect.height() * 0.4).round(), semibold()),
+        text,
+    );
+}
+
+/// One tile of the engine picker: badge over name, as in Finder's icon
+/// view. Selection draws a tinted rounded square behind it.
+pub fn engine_tile(ui: &mut egui::Ui, engine: Engine, selected: bool) -> Response {
+    let p = pal(ui);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(100.0, 92.0), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, CornerRadius::same(10), p.accent.gamma_multiply(0.16));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(10), p.hover);
+    }
+    let badge = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + 32.0),
+        Vec2::splat(44.0),
+    );
+    engine_badge(painter, badge, engine);
+    painter.text(
+        egui::pos2(rect.center().x, badge.bottom() + 16.0),
+        egui::Align2::CENTER_CENTER,
+        engine.label(),
+        FontId::new(12.5, semibold()),
+        p.text,
+    );
+    resp.on_hover_text(engine.blurb())
+}
+
 pub struct ConnectionRow {
     pub response: Response,
     /// The "…" button, shown on hover or when selected.
@@ -784,12 +855,11 @@ pub fn connection_row(
     } else {
         (p.text, p.secondary)
     };
-    // Engine badge in the tag colour.
     let badge = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 28.0, rect.center().y),
         Vec2::splat(32.0),
     );
-    painter.rect_filled(badge, CornerRadius::same(8), tag_color(cfg.tag));
+    engine_badge(&painter, badge, cfg.engine());
     if selected {
         painter.rect_stroke(
             badge,
@@ -798,13 +868,6 @@ pub fn connection_row(
             egui::StrokeKind::Inside,
         );
     }
-    painter.text(
-        badge.center(),
-        egui::Align2::CENTER_CENTER,
-        cfg.kind.short(),
-        FontId::new(13.0, semibold()),
-        Color32::WHITE,
-    );
     // Right side: tag, safe mode, "…".
     let mut right = rect.right() - 10.0;
     let show_more = hovered || selected;
@@ -875,7 +938,7 @@ pub fn connection_row(
     tp.text(
         egui::pos2(text_left, rect.center().y + 9.0),
         egui::Align2::LEFT_CENTER,
-        format!("{}  ·  {}", cfg.kind.label(), cfg.summary()),
+        format!("{}  ·  {}", cfg.engine().label(), cfg.summary()),
         FontId::proportional(12.0),
         fg2,
     );

@@ -1,7 +1,7 @@
 //! The welcome screen: saved connections and the connection form.
 
 use eframe::egui::{self, RichText};
-use tablerustin::config::{ConnectionConfig, ConnectionStore, DbKind, SafeMode, Tag};
+use tablerustin::config::{ConnectionConfig, ConnectionStore, Engine, SafeMode, Tag};
 
 use super::icons::{self, Icon};
 use super::theme;
@@ -17,6 +17,14 @@ pub struct ConnectionForm {
     pub testing: bool,
     pub test_result: Option<Result<String, String>>,
     port_text: String,
+    /// Showing the engine grid instead of the form.
+    choosing: bool,
+    /// The engine highlighted in the grid.
+    picked: Engine,
+    /// The grid was opened from the form's "Change…" button, so Cancel
+    /// goes back to the form rather than closing.
+    back_to_form: bool,
+    engine_search: String,
 }
 
 impl ConnectionForm {
@@ -26,13 +34,35 @@ impl ConnectionForm {
         } else {
             cfg.port.to_string()
         };
+        let picked = cfg.engine();
         Self {
             cfg,
             is_new,
             testing: false,
             test_result: None,
             port_text,
+            choosing: false,
+            picked,
+            back_to_form: false,
+            engine_search: String::new(),
         }
+    }
+
+    /// A new connection that starts at the engine grid.
+    fn choose_engine() -> Self {
+        let mut f = Self::new(ConnectionConfig::for_engine(Engine::Postgres), true);
+        f.choosing = true;
+        f
+    }
+
+    fn set_engine(&mut self, engine: Engine) {
+        self.cfg.set_engine(engine);
+        self.port_text = if self.cfg.port == 0 {
+            String::new()
+        } else {
+            self.cfg.port.to_string()
+        };
+        self.test_result = None;
     }
 }
 
@@ -167,12 +197,13 @@ impl Welcome {
             ui.add_space(16.0);
             let w = ui.available_width();
             if ui
-                .add_sized([w, 28.0], egui::Button::new("Open SQLite File…"))
+                .add_sized([w, 28.0], egui::Button::new("Open Database File…"))
+                .on_hover_text("SQLite or DuckDB")
                 .clicked()
             {
                 self.page = Page::Connections;
                 self.form = Some(ConnectionForm::new(
-                    ConnectionConfig::new(DbKind::Sqlite),
+                    ConnectionConfig::for_engine(Engine::Sqlite),
                     true,
                 ));
             }
@@ -182,10 +213,7 @@ impl Welcome {
                 .clicked()
             {
                 self.page = Page::Connections;
-                self.form = Some(ConnectionForm::new(
-                    ConnectionConfig::new(DbKind::Postgres),
-                    true,
-                ));
+                self.form = Some(ConnectionForm::choose_engine());
             }
         });
     }
@@ -262,7 +290,7 @@ impl Welcome {
                 ui.label(theme::title("No Connections", 15.0).color(p.secondary));
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Create one for PostgreSQL, MySQL, MariaDB or SQLite.")
+                    RichText::new("Create one for PostgreSQL, MySQL, SQLite, DuckDB and more.")
                         .color(p.tertiary),
                 );
             });
@@ -280,7 +308,7 @@ impl Welcome {
                         "{} {} {}",
                         cfg.display_name(),
                         cfg.summary(),
-                        cfg.kind.label()
+                        cfg.engine().label()
                     )
                     .to_lowercase();
                     needle.is_empty() || hay.contains(&needle)
@@ -375,6 +403,10 @@ impl Welcome {
     }
 
     fn form_ui(&mut self, ctx: &egui::Context) -> Option<Action> {
+        if self.form.as_ref()?.choosing {
+            self.engine_grid_ui(ctx);
+            return None;
+        }
         let form = self.form.as_mut()?;
         let mut action = None;
         let mut close = false;
@@ -405,34 +437,19 @@ impl Welcome {
                     ui.end_row();
 
                     form_label(ui, "Type");
-                    let before = form.cfg.kind;
-                    egui::ComboBox::from_id_salt("kind")
-                        .selected_text(form.cfg.kind.label())
-                        .width(280.0)
-                        .show_ui(ui, |ui| {
-                            for k in DbKind::ALL {
-                                ui.selectable_value(&mut form.cfg.kind, k, k.label());
-                            }
-                        });
-                    if before != form.cfg.kind {
-                        // Swap in the new engine's defaults, keeping what is shared.
-                        let fresh = ConnectionConfig::new(form.cfg.kind);
-                        form.cfg.port = fresh.port;
-                        form.port_text = if fresh.port == 0 {
-                            String::new()
-                        } else {
-                            fresh.port.to_string()
-                        };
-                        if form.cfg.user.is_empty()
-                            || ConnectionConfig::new(before).user == form.cfg.user
-                        {
-                            form.cfg.user = fresh.user;
+                    ui.horizontal(|ui| {
+                        let engine = form.cfg.engine();
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                        theme::engine_badge(ui.painter(), r, engine);
+                        ui.label(RichText::new(engine.label()).strong());
+                        ui.add_space(4.0);
+                        if ui.link("Change…").clicked() {
+                            form.picked = engine;
+                            form.back_to_form = true;
+                            form.choosing = true;
                         }
-                        if form.cfg.host.is_empty() && !form.cfg.kind.is_file_based() {
-                            form.cfg.host = fresh.host;
-                        }
-                        form.cfg.database = fresh.database;
-                    }
+                    });
                     ui.end_row();
 
                     form_label(ui, "Tag");
@@ -443,18 +460,55 @@ impl Welcome {
                     });
                     ui.end_row();
 
-                    if form.cfg.kind.is_file_based() {
+                    let engine = form.cfg.engine();
+                    if engine.is_file_based() {
                         form_label(ui, "File");
+                        let hint = if engine == Engine::DuckDb {
+                            "/path/to/database.duckdb  or  :memory:"
+                        } else {
+                            "/path/to/database.sqlite  or  :memory:"
+                        };
+                        let before = form.cfg.database.clone();
                         super::pick::path_field(
                             ui,
-                            "sqlite-file",
+                            "db-file",
                             &mut form.cfg.database,
-                            "/path/to/database.sqlite  or  :memory:",
+                            hint,
                             300.0,
                             super::pick::Mode::Open(vec![
-                                ("SQLite", vec!["sqlite", "sqlite3", "db", "db3"]),
+                                (
+                                    "Database files",
+                                    vec!["sqlite", "sqlite3", "db", "db3", "duckdb", "ddb"],
+                                ),
                                 ("All files", vec!["*"]),
                             ]),
+                        );
+                        // A DuckDB file picked in a SQLite form (or the
+                        // other way round) switches the engine.
+                        if form.cfg.database != before && form.cfg.database.trim() != ":memory:" {
+                            let detected = Engine::for_file(&form.cfg.database);
+                            if detected != engine
+                                && std::path::Path::new(form.cfg.database.trim()).exists()
+                            {
+                                form.set_engine(detected);
+                            }
+                        }
+                        ui.end_row();
+                    } else if engine.is_url_based() {
+                        form_label(ui, "URL");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.host)
+                                .hint_text("libsql://my-db-org.turso.io")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+
+                        form_label(ui, "Auth token");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.password)
+                                .password(true)
+                                .hint_text("not needed for a local sqld")
+                                .desired_width(280.0),
                         );
                         ui.end_row();
                     } else {
@@ -504,7 +558,7 @@ impl Welcome {
                     theme::segmented(ui, &mut form.cfg.safe_mode, &opts);
                     ui.end_row();
 
-                    if !form.cfg.kind.is_file_based() {
+                    if engine.is_server() {
                         ssh_rows(ui, &mut form.cfg.ssh);
                     }
                 });
@@ -523,11 +577,26 @@ impl Welcome {
                 .size(11.5)
                 .color(theme::pal(ui).tertiary),
             );
-            if !form.cfg.kind.is_file_based() {
+            let engine = form.cfg.engine();
+            if matches!(engine, Engine::Redshift | Engine::SingleStore) {
                 ui.label(
-                    RichText::new("Passwords are stored encrypted.")
-                        .size(11.5)
-                        .color(theme::pal(ui).tertiary),
+                    RichText::new(format!(
+                        "{} support is experimental: it has not been tested against a live server.",
+                        engine.label()
+                    ))
+                    .size(11.5)
+                    .color(theme::pal(ui).orange),
+                );
+            }
+            if !engine.is_file_based() {
+                ui.label(
+                    RichText::new(if engine.is_url_based() {
+                        "The auth token is stored encrypted."
+                    } else {
+                        "Passwords are stored encrypted."
+                    })
+                    .size(11.5)
+                    .color(theme::pal(ui).tertiary),
                 );
             }
 
@@ -585,6 +654,136 @@ impl Welcome {
             self.form = None;
         }
         action
+    }
+
+    /// The first step of a new connection: a grid of engines to pick from.
+    fn engine_grid_ui(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.form.as_mut() else {
+            return;
+        };
+        let mut cont = false;
+        let mut cancel = false;
+        let modal = theme::modal(ctx, egui::Id::unique("engine-grid")).show(ctx, |ui| {
+            ui.set_width(548.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::title("Choose a Database", 15.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui(egui::vec2(180.0, 24.0), |ui| {
+                        theme::search_field(ui, &mut form.engine_search, "Search");
+                    });
+                });
+            });
+            ui.add_space(14.0);
+            let needle = form.engine_search.trim().to_lowercase();
+            let shown: Vec<Engine> = Engine::ALL
+                .into_iter()
+                .filter(|e| {
+                    needle.is_empty()
+                        || e.label().to_lowercase().contains(&needle)
+                        || e.blurb().to_lowercase().contains(&needle)
+                })
+                .collect();
+            if !shown.contains(&form.picked) {
+                if let Some(first) = shown.first() {
+                    form.picked = *first;
+                }
+            }
+            // Arrow keys move through the grid, Enter continues.
+            let cols = 5;
+            if let Some(pos) = shown.iter().position(|e| *e == form.picked) {
+                let step = ui.input(|i| {
+                    if i.key_pressed(egui::Key::ArrowRight) {
+                        1
+                    } else if i.key_pressed(egui::Key::ArrowLeft) {
+                        -1
+                    } else if i.key_pressed(egui::Key::ArrowDown) {
+                        cols as i32
+                    } else if i.key_pressed(egui::Key::ArrowUp) {
+                        -(cols as i32)
+                    } else {
+                        0
+                    }
+                });
+                let next = pos as i32 + step;
+                if step != 0 && next >= 0 && (next as usize) < shown.len() {
+                    form.picked = shown[next as usize];
+                }
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !shown.is_empty() {
+                cont = true;
+            }
+            // Room for every row, so the sheet keeps its size while searching.
+            let rows = Engine::ALL.len().div_ceil(cols) as f32;
+            let top = ui.cursor().top();
+            egui::Grid::new("engine-grid-tiles")
+                .spacing([9.0, 9.0])
+                .show(ui, |ui| {
+                    for (i, engine) in shown.iter().enumerate() {
+                        let r = theme::engine_tile(ui, *engine, form.picked == *engine);
+                        if r.clicked() {
+                            form.picked = *engine;
+                        }
+                        if r.double_clicked() {
+                            form.picked = *engine;
+                            cont = true;
+                        }
+                        if (i + 1) % cols == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            if shown.is_empty() {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("No matching database").color(theme::pal(ui).tertiary));
+                });
+            }
+            let used = ui.cursor().top() - top;
+            ui.add_space((rows * 92.0 + (rows - 1.0) * 9.0 - used).max(0.0));
+            ui.add_space(12.0);
+            theme::hairline(ui);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                theme::engine_badge(ui.painter(), r, form.picked);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(RichText::new(form.picked.label()).strong());
+                    ui.label(
+                        RichText::new(form.picked.description())
+                            .size(11.5)
+                            .color(theme::pal(ui).secondary),
+                    );
+                });
+            });
+            theme::dialog_buttons(ui, |ui| {
+                if theme::primary_button(ui, "Continue", !shown.is_empty()).clicked() {
+                    cont = true;
+                }
+                if theme::button(ui, if form.back_to_form { "Back" } else { "Cancel" }, true)
+                    .clicked()
+                {
+                    cancel = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if cont {
+            let engine = form.picked;
+            form.set_engine(engine);
+            form.choosing = false;
+            form.back_to_form = false;
+            form.engine_search.clear();
+        } else if cancel {
+            if form.back_to_form {
+                form.choosing = false;
+                form.back_to_form = false;
+            } else {
+                self.form = None;
+            }
+        }
     }
 
     fn confirm_delete_ui(&mut self, ctx: &egui::Context) {

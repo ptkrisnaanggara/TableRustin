@@ -116,13 +116,13 @@ impl CreateTable {
         let id_type = match kind {
             DbKind::Postgres => "bigserial",
             DbKind::MySql => "bigint AUTO_INCREMENT",
-            DbKind::Sqlite => "integer",
+            DbKind::Sqlite | DbKind::DuckDb => "integer",
         };
         Self {
-            schema: if kind == DbKind::Postgres {
-                "public".into()
-            } else {
-                String::new()
+            schema: match kind {
+                DbKind::Postgres => "public".into(),
+                DbKind::DuckDb => "main".into(),
+                _ => String::new(),
             },
             name: String::new(),
             columns: vec![ColumnDef {
@@ -307,6 +307,21 @@ fn type_suggestions(kind: DbKind) -> &'static [&'static str] {
             "blob",
         ],
         DbKind::Sqlite => &["integer", "real", "text", "blob", "numeric"],
+        DbKind::DuckDb => &[
+            "integer",
+            "bigint",
+            "double",
+            "decimal(12,2)",
+            "varchar",
+            "boolean",
+            "date",
+            "timestamp",
+            "timestamptz",
+            "uuid",
+            "json",
+            "varchar[]",
+            "blob",
+        ],
     }
 }
 
@@ -494,7 +509,7 @@ impl Dialog {
                     ui.set_width(720.0);
                     dialog_title(ui, "New table");
                     ui.horizontal(|ui| {
-                        if kind == DbKind::Postgres {
+                        if matches!(kind, DbKind::Postgres | DbKind::DuckDb) {
                             ui.label(RichText::new("Schema").color(theme::secondary(ui)));
                             ui.add(egui::TextEdit::singleline(&mut ct.schema).desired_width(100.0));
                         }
@@ -772,12 +787,17 @@ impl Dialog {
                         .show(ui, |ui| {
                             form_label(ui, "Format");
                             ui.vertical(|ui| {
-                                let opts: Vec<(BackupFormat, &str)> = BackupFormat::ALL
-                                    .iter()
-                                    .map(|f| (*f, f.label(kind)))
-                                    .collect();
+                                let opts: Vec<(BackupFormat, &str)> =
+                                    BackupFormat::available(b.cfg.engine())
+                                        .into_iter()
+                                        .map(|f| (f, f.label(kind)))
+                                        .collect();
                                 let before = b.format;
-                                theme::segmented(ui, &mut b.format, &opts);
+                                if opts.len() > 1 {
+                                    theme::segmented(ui, &mut b.format, &opts);
+                                } else {
+                                    ui.label(opts[0].1);
+                                }
                                 if before != b.format {
                                     // Keep the folder, swap the extension.
                                     let p = std::path::Path::new(b.path.trim());
@@ -785,7 +805,7 @@ impl Dialog {
                                     b.path = dir.join(b.file_name()).display().to_string();
                                 }
                                 ui.label(
-                                    RichText::new(b.format.describe(kind))
+                                    RichText::new(b.format.describe_for(b.cfg.engine()))
                                         .size(11.5)
                                         .color(theme::pal(ui).tertiary),
                                 );
