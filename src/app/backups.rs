@@ -1020,9 +1020,9 @@ fn destination_rows(ui: &mut egui::Ui, dest: &mut Destination) {
         } => {
             form_label(ui, "Bucket");
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(bucket).desired_width(170.0));
+                ui.add(egui::TextEdit::singleline(bucket).desired_width(150.0));
                 ui.label(RichText::new("Region").color(theme::secondary(ui)));
-                ui.add(egui::TextEdit::singleline(region).desired_width(90.0));
+                ui.add(egui::TextEdit::singleline(region).desired_width(112.0));
             });
             ui.end_row();
             form_label(ui, "Folder");

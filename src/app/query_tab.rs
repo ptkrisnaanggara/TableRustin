@@ -396,8 +396,14 @@ impl QueryTab {
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.set_min_width(220.0);
+                            // Size the list from its rows: an area keeps last
+                            // frame's size, so a list that grows while typing
+                            // would otherwise stay clipped to its old height.
+                            let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                            let height = (c.items.len().min(8) as f32 * row).min(220.0);
                             egui::ScrollArea::vertical()
-                                .max_height(220.0)
+                                .min_scrolled_height(height)
+                                .max_height(height)
                                 .show(ui, |ui| {
                                     for (i, item) in c.items.iter().enumerate() {
                                         let tag = match item.kind {

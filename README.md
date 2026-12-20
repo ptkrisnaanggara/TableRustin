@@ -15,6 +15,11 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
 [redis-rs](https://github.com/redis-rs/redis-rs) for Redis and the official
 [MongoDB Rust driver](https://github.com/mongodb/mongo-rust-driver).
 
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/connections-light.png">
+  <img alt="The connection list, with connections grouped into Development, Production and Staging and each database shown with its logo" src="docs/screenshots/connections.png">
+</picture>
+
 ## Download
 
 Get the latest build for macOS, Windows or Linux from the
@@ -107,6 +112,9 @@ Known limits:
   away; *Open Database File…* recognises SQLite and DuckDB files by content.
 - *Choose…* buttons open the system's file and folder dialogs.
 
+
+![Choose a Database: a grid of the supported databases, each with its logo](docs/screenshots/engine-picker.png)
+
 **Browsing data**
 - Table list with search; PostgreSQL, DuckDB and SQL Server schemas are grouped.
 - Paged data grid (100 to 5000 rows per page) with total row count.
@@ -117,6 +125,9 @@ Known limits:
 - Row details panel showing the selected row as a form.
 - Copy a value, a row or the whole page as CSV.
 
+
+![The orders table filtered to status = pending and total > 500, sorted by total](docs/screenshots/filter.png)
+
 **Structure and tables**
 - Structure view: columns (type, nullable, default, primary key), indexes and DDL.
 - Add, edit (rename, type, NULL, default) and drop columns; add and drop
@@ -125,6 +136,9 @@ Known limits:
   or drop a table from the table list's right-click menu.
 - Every structure change shows its SQL first and runs only when you apply it.
   Read-only connections hide these actions.
+
+
+![Structure view of the orders table: columns, indexes and the CREATE TABLE statement](docs/screenshots/structure.png)
 
 **Import and export**
 - Export a whole table, the rows matching the current filter, or a query
@@ -141,6 +155,11 @@ Known limits:
 - Rows are matched by primary key; for tables without one, by all their
   values (the review window warns about this).
 
+
+| Pending changes in the grid | Review Changes before committing |
+|---|---|
+| ![An edited cell shown in yellow and a row marked for deletion in red](docs/screenshots/editing.png) | ![The Review Changes window listing the DELETE and UPDATE statements that will run in one transaction](docs/screenshots/review-changes.png) |
+
 **SQL editor**
 - Syntax highlighting; Ctrl+Enter runs the script, or only the selection.
 - Scripts are split into statements correctly (quotes, comments,
@@ -152,6 +171,11 @@ Known limits:
 - *History* keeps the last 500 queries you ran; *Save…* keeps a query under
   a name, listed under *Saved*. Both live in `queries.json` next to the
   connections file.
+
+
+| Formatted query with results | Autocomplete through a table alias |
+|---|---|
+| ![A formatted SELECT with a join, and its results below](docs/screenshots/sql-editor.png) | ![Typing p. after FROM products p lists the columns of products](docs/screenshots/autocomplete.png) |
 
 **Redis**
 - Key browser: search by pattern (a plain word matches anywhere in the key),
@@ -166,6 +190,9 @@ Known limits:
   history on the Up and Down keys.
 - Binary values are shown with `\xHH` escapes and written back the same way.
 
+
+![The Redis key browser with a session hash open, showing its fields and time to live](docs/screenshots/redis.png)
+
 **MongoDB**
 - Collections in the sidebar; create, rename and drop them.
 - Documents in a grid (one column per field), with a filter and a sort in
@@ -179,6 +206,8 @@ Known limits:
   `updateOne/Many`, `replaceOne`, `deleteOne/Many`, `createIndex`,
   `dropIndex`, `getIndexes`, `drop`, `stats`, `db.runCommand(…)`,
   `show dbs` and `show collections`. Results show as a table or as JSON.
+
+![MongoDB documents filtered with { stock: { $gt: 20 } }, sorted by price, with one document open in the editor](docs/screenshots/mongodb.png)
 
 Safe mode works for both: *Read-only* refuses writes, *Confirm writes* shows
 the commands before they run.
@@ -229,6 +258,10 @@ On macOS, Ctrl is Cmd.
   sign-in entry on Windows. Without it, the app runs them while it is open.
 - Every run is listed under *Recent Activity*, with *Restore…* to put that
   backup back into any saved connection.
+
+| Jobs and recent activity | A job that backs up to S3 |
+|---|---|
+| ![The Backups page: two scheduled jobs and the recent runs, each with Restore](docs/screenshots/backups.png) | ![The New Backup window with S3 chosen: bucket, region, folder, keys, schedule and retention](docs/screenshots/backup-s3.png) |
 
 ## Build and run
 
@@ -378,6 +411,7 @@ cargo test
 | `assets/fonts/` | Inter and JetBrains Mono, embedded in the binary |
 | `assets/icon/` | The app icon and logo |
 | `assets/engines/` | The database icons (SVG), with their sources and licence |
+| `docs/screenshots/` | The screenshots in this README (2× PNG, taken from a demo setup) |
 
 ## Look and feel
 
