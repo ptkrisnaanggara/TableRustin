@@ -174,6 +174,8 @@ pub struct TableRustinApp {
 impl TableRustinApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
+        // The engine icons are SVGs.
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         // If the saved list cannot be read, back it up before starting empty,
         // so a later save does not destroy it.
         let (store, load_error) = match ConnectionStore::load_default() {

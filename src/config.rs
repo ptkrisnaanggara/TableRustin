@@ -397,6 +397,9 @@ pub struct ConnectionConfig {
     /// ClickHouse: talk HTTPS instead of HTTP. Redis and MongoDB: use TLS.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub https: bool,
+    /// The group the connection is listed under; empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
 
 impl Default for ConnectionConfig {
@@ -431,6 +434,7 @@ impl ConnectionConfig {
             ssh: crate::ssh::SshConfig::default(),
             trust_server_cert: false,
             https: false,
+            group: String::new(),
         }
     }
 
@@ -552,6 +556,15 @@ pub fn libsql_host(url: &str) -> &str {
 pub struct ConnectionStore {
     path: PathBuf,
     pub connections: Vec<ConnectionConfig>,
+    /// Groups folded shut in the list, kept in `groups.json` beside the
+    /// connections file.
+    pub collapsed: std::collections::BTreeSet<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct GroupState {
+    #[serde(default)]
+    collapsed: std::collections::BTreeSet<String>,
 }
 
 impl ConnectionStore {
@@ -583,7 +596,17 @@ impl ConnectionStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
         };
-        Ok(Self { path, connections })
+        // Only how the list looks: a missing or broken file is ignored.
+        let collapsed = std::fs::read_to_string(path.with_file_name("groups.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<GroupState>(&t).ok())
+            .unwrap_or_default()
+            .collapsed;
+        Ok(Self {
+            path,
+            connections,
+            collapsed,
+        })
     }
 
     /// True when the file on disk still holds a secret in plain text
@@ -599,6 +622,7 @@ impl ConnectionStore {
         Self {
             path,
             connections: Vec::new(),
+            collapsed: Default::default(),
         }
     }
 
@@ -616,7 +640,51 @@ impl ConnectionStore {
         std::fs::write(&tmp, text)?;
         restrict_permissions(&tmp);
         std::fs::rename(&tmp, &self.path)?;
+        let groups = self.groups();
+        let state = GroupState {
+            collapsed: self
+                .collapsed
+                .iter()
+                .filter(|g| groups.contains(g))
+                .cloned()
+                .collect(),
+        };
+        std::fs::write(
+            self.path.with_file_name("groups.json"),
+            serde_json::to_string_pretty(&state)?,
+        )?;
         Ok(())
+    }
+
+    /// The groups in use, sorted by name (ignoring case).
+    pub fn groups(&self) -> Vec<String> {
+        let mut groups: Vec<String> = self
+            .connections
+            .iter()
+            .filter(|c| !c.group.is_empty())
+            .map(|c| c.group.clone())
+            .collect();
+        groups.sort_by_key(|g| g.to_lowercase());
+        groups.dedup();
+        groups
+    }
+
+    /// Renames a group, merging it into another if that name is taken.
+    pub fn rename_group(&mut self, from: &str, to: &str) {
+        let to = to.trim();
+        for c in &mut self.connections {
+            if c.group == from {
+                c.group = to.to_string();
+            }
+        }
+        if self.collapsed.remove(from) && !to.is_empty() {
+            self.collapsed.insert(to.to_string());
+        }
+    }
+
+    /// Moves a group's connections out of it; the connections stay.
+    pub fn ungroup(&mut self, name: &str) {
+        self.rename_group(name, "");
     }
 
     /// Inserts a new connection or replaces the one with the same id.
@@ -685,6 +753,41 @@ mod tests {
         assert!(!lib.engine().is_server() && !lib.engine().is_file_based());
         assert_eq!(Engine::for_file("notes.ddb"), Engine::DuckDb);
         assert_eq!(Engine::for_file("notes.db"), Engine::Sqlite);
+    }
+
+    #[test]
+    fn groups_rename_ungroup_and_remember_folding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let mut store = ConnectionStore::empty(path.clone());
+        for (name, group) in [("a", "Work"), ("b", "work"), ("c", ""), ("d", "Clients")] {
+            let mut c = ConnectionConfig::new(DbKind::Sqlite);
+            c.name = name.into();
+            c.group = group.into();
+            store.upsert(c);
+        }
+        assert_eq!(store.groups(), ["Clients", "Work", "work"]);
+        store.collapsed.insert("Work".into());
+        store.collapsed.insert("Gone".into());
+        store.save().unwrap();
+        let loaded = ConnectionStore::load(path.clone()).unwrap();
+        // Folding of groups that no longer exist is dropped.
+        assert_eq!(loaded.collapsed.iter().collect::<Vec<_>>(), ["Work"]);
+        assert_eq!(loaded.connections[0].group, "Work");
+
+        let mut store = loaded;
+        store.rename_group("Work", "work");
+        assert_eq!(store.groups(), ["Clients", "work"]);
+        assert!(store.collapsed.contains("work"));
+        store.ungroup("Clients");
+        assert_eq!(store.groups(), ["work"]);
+        assert!(store
+            .connections
+            .iter()
+            .any(|c| c.name == "d" && c.group.is_empty()));
+        // Old files without groups still load.
+        let old: ConnectionConfig = serde_json::from_str(r#"{"kind": "Sqlite"}"#).unwrap();
+        assert!(old.group.is_empty());
     }
 
     #[test]

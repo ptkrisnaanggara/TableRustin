@@ -25,7 +25,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 rust_decimal = "1"
 eframe = "0.38"
-egui_extras = "0.38"
+egui_extras = { version = "0.38", features = ["svg"] }
 russh = "0.66"
 sqlformat = "0.5"
 csv = "1"

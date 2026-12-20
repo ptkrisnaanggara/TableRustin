@@ -759,43 +759,54 @@ fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
     tex
 }
 
-/// The engine's badge: a rounded square in its colour with its initials,
-/// like an app icon.
-pub fn engine_badge(painter: &egui::Painter, rect: egui::Rect, engine: Engine) {
-    let [r, g, b] = engine.rgb();
-    let radius = (rect.height() * 0.25).round() as u8;
-    painter.rect_filled(rect, CornerRadius::same(radius), Color32::from_rgb(r, g, b));
-    // A soft sheen on the upper half.
-    let top = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.center().y));
-    painter.rect_filled(
-        top,
-        CornerRadius {
-            nw: radius,
-            ne: radius,
-            sw: 0,
-            se: 0,
-        },
-        Color32::from_white_alpha(22),
-    );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(radius),
-        Stroke::new(1.0, Color32::from_black_alpha(28)),
-        egui::StrokeKind::Inside,
-    );
-    // DuckDB's and ClickHouse's yellows need dark text.
-    let text = if matches!(engine, Engine::DuckDb | Engine::ClickHouse) {
-        Color32::from_rgb(28, 28, 30)
-    } else {
-        Color32::WHITE
+/// The engine's icon: its logo on a rounded square in its colour, like an
+/// app icon. The tiles are SVGs in `assets/engines/`, rasterised at the
+/// size they are drawn.
+pub fn engine_badge(ui: &egui::Ui, rect: egui::Rect, engine: Engine) {
+    let (name, svg): (&str, &'static [u8]) = match engine {
+        Engine::Postgres => (
+            "postgres",
+            include_bytes!("../../assets/engines/postgres.svg"),
+        ),
+        Engine::Redshift => (
+            "redshift",
+            include_bytes!("../../assets/engines/redshift.svg"),
+        ),
+        Engine::CockroachDb => (
+            "cockroachdb",
+            include_bytes!("../../assets/engines/cockroachdb.svg"),
+        ),
+        Engine::Greenplum => (
+            "greenplum",
+            include_bytes!("../../assets/engines/greenplum.svg"),
+        ),
+        Engine::MySql => ("mysql", include_bytes!("../../assets/engines/mysql.svg")),
+        Engine::MariaDb => (
+            "mariadb",
+            include_bytes!("../../assets/engines/mariadb.svg"),
+        ),
+        Engine::SingleStore => (
+            "singlestore",
+            include_bytes!("../../assets/engines/singlestore.svg"),
+        ),
+        Engine::Sqlite => ("sqlite", include_bytes!("../../assets/engines/sqlite.svg")),
+        Engine::LibSql => ("libsql", include_bytes!("../../assets/engines/libsql.svg")),
+        Engine::DuckDb => ("duckdb", include_bytes!("../../assets/engines/duckdb.svg")),
+        Engine::SqlServer => (
+            "sqlserver",
+            include_bytes!("../../assets/engines/sqlserver.svg"),
+        ),
+        Engine::ClickHouse => (
+            "clickhouse",
+            include_bytes!("../../assets/engines/clickhouse.svg"),
+        ),
+        Engine::Redis => ("redis", include_bytes!("../../assets/engines/redis.svg")),
+        Engine::MongoDb => (
+            "mongodb",
+            include_bytes!("../../assets/engines/mongodb.svg"),
+        ),
     };
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        engine.badge(),
-        FontId::new((rect.height() * 0.4).round(), semibold()),
-        text,
-    );
+    egui::Image::from_bytes(format!("bytes://engine/{name}.svg"), svg).paint_at(ui, rect);
 }
 
 /// One tile of the engine picker: badge over name, as in Finder's icon
@@ -819,7 +830,7 @@ pub fn engine_tile(ui: &mut egui::Ui, engine: Engine, selected: bool) -> Respons
         egui::pos2(rect.center().x, rect.top() + 32.0),
         Vec2::splat(44.0),
     );
-    engine_badge(painter, badge, engine);
+    engine_badge(ui, badge, engine);
     painter.text(
         egui::pos2(rect.center().x, badge.bottom() + 16.0),
         egui::Align2::CENTER_CENTER,
@@ -828,6 +839,45 @@ pub fn engine_tile(ui: &mut egui::Ui, engine: Engine, selected: bool) -> Respons
         p.text,
     );
     resp.on_hover_text(engine.blurb())
+}
+
+/// The header of a group in the connection list: a disclosure chevron,
+/// a folder, the name and how many connections it holds.
+pub fn group_header(ui: &mut egui::Ui, name: &str, count: usize, open: bool) -> Response {
+    let p = pal(ui);
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(6), p.hover);
+    }
+    let chevron = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14.0, rect.center().y),
+        Vec2::splat(10.0),
+    );
+    let icon = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    icons::paint(painter, chevron, icon, p.secondary);
+    let folder = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 34.0, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    icons::paint(painter, folder, Icon::Folder, p.accent);
+    let galley = painter.layout_no_wrap(name.to_string(), FontId::new(13.0, semibold()), p.text);
+    let text_pos = egui::pos2(rect.left() + 50.0, rect.center().y - galley.size().y / 2.0);
+    let name_width = galley.size().x;
+    painter.galley(text_pos, galley, p.text);
+    painter.text(
+        egui::pos2(text_pos.x + name_width + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        count.to_string(),
+        FontId::proportional(12.0),
+        p.tertiary,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub struct ConnectionRow {
@@ -862,7 +912,7 @@ pub fn connection_row(
         egui::pos2(rect.left() + 28.0, rect.center().y),
         Vec2::splat(32.0),
     );
-    engine_badge(&painter, badge, cfg.engine());
+    engine_badge(ui, badge, cfg.engine());
     if selected {
         painter.rect_stroke(
             badge,

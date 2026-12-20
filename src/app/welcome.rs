@@ -3,6 +3,7 @@
 use eframe::egui::{self, RichText};
 use tablerustin::config::{ConnectionConfig, ConnectionStore, Engine, SafeMode, Tag};
 
+use super::chrome;
 use super::icons::{self, Icon};
 use super::theme;
 
@@ -82,6 +83,20 @@ pub struct Welcome {
     selected: Option<String>,
     confirm_delete: Option<String>,
     search: String,
+    group_sheet: Option<GroupSheet>,
+}
+
+/// A sheet that names a group.
+enum GroupSheet {
+    /// Puts one connection into a new group.
+    New {
+        id: String,
+        name: String,
+    },
+    Rename {
+        from: String,
+        name: String,
+    },
 }
 
 impl Welcome {
@@ -96,6 +111,7 @@ impl Welcome {
             selected: None,
             confirm_delete: None,
             search: String::new(),
+            group_sheet: None,
         }
     }
 
@@ -142,6 +158,7 @@ impl Welcome {
             action = Some(a);
         }
         self.confirm_delete_ui(ui.ctx());
+        self.group_sheet_ui(ui.ctx());
         action
     }
 
@@ -297,26 +314,57 @@ impl Welcome {
             return action;
         }
 
-        // Enter connects the selected row; arrows move the selection.
-        let visible: Vec<ConnectionConfig> = {
-            let needle = self.search.to_lowercase();
+        // Groups first, by name, like folders; then the ungrouped. While
+        // searching, every group is open.
+        let needle = self.search.to_lowercase();
+        let searching = !needle.is_empty();
+        let matches = |cfg: &ConnectionConfig| {
+            let hay = format!(
+                "{} {} {} {}",
+                cfg.display_name(),
+                cfg.summary(),
+                cfg.engine().label(),
+                cfg.group
+            )
+            .to_lowercase();
+            !searching || hay.contains(&needle)
+        };
+        let mut sections: Vec<(Option<String>, Vec<ConnectionConfig>)> = Vec::new();
+        for group in self.store.groups() {
+            let members: Vec<ConnectionConfig> = self
+                .store
+                .connections
+                .iter()
+                .filter(|c| c.group == group && matches(c))
+                .cloned()
+                .collect();
+            if !members.is_empty() {
+                sections.push((Some(group), members));
+            }
+        }
+        sections.push((
+            None,
             self.store
                 .connections
                 .iter()
-                .filter(|cfg| {
-                    let hay = format!(
-                        "{} {} {}",
-                        cfg.display_name(),
-                        cfg.summary(),
-                        cfg.engine().label()
-                    )
-                    .to_lowercase();
-                    needle.is_empty() || hay.contains(&needle)
-                })
+                .filter(|c| c.group.is_empty() && matches(c))
                 .cloned()
-                .collect()
+                .collect(),
+        ));
+        let is_open = |group: &Option<String>| match group {
+            Some(g) => searching || !self.store.collapsed.contains(g),
+            None => true,
         };
-        let modal_open = self.form.is_some() || self.confirm_delete.is_some();
+        // Enter connects the selected row; arrows move the selection.
+        let visible: Vec<ConnectionConfig> = sections
+            .iter()
+            .filter(|(g, _)| is_open(g))
+            .flat_map(|(_, members)| members.iter().cloned())
+            .collect();
+        let open: Vec<bool> = sections.iter().map(|(g, _)| is_open(g)).collect();
+        let all_groups = self.store.groups();
+        let modal_open =
+            self.form.is_some() || self.confirm_delete.is_some() || self.group_sheet.is_some();
         if !modal_open && ui.memory(|m| m.focused().is_none()) && !visible.is_empty() {
             let pos = self
                 .selected
@@ -348,7 +396,7 @@ impl Welcome {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                if visible.is_empty() {
+                if sections.iter().all(|(_, m)| m.is_empty()) {
                     ui.add_space(20.0);
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new("No results").color(p.tertiary));
@@ -356,39 +404,138 @@ impl Welcome {
                 }
                 let mut edit = None;
                 let mut duplicate = None;
-                for cfg in &visible {
-                    let selected = self.selected.as_deref() == Some(cfg.id.as_str());
-                    let row = theme::connection_row(ui, cfg, selected);
-                    if row.response.clicked() || row.response.secondary_clicked() {
-                        self.selected = Some(cfg.id.clone());
+                let mut new_in_group = None;
+                let mut toggle = None;
+                let mut move_to: Option<(String, String)> = None;
+                for ((group, members), open) in sections.iter().zip(open) {
+                    if group.is_none() && !members.is_empty() && sections.len() > 1 {
+                        ui.add_space(8.0);
                     }
-                    if row.response.double_clicked() && !busy {
-                        action = Some(Action::Connect(cfg.clone()));
+                    if let Some(name) = group {
+                        ui.add_space(4.0);
+                        let header = theme::group_header(ui, name, members.len(), open);
+                        if header.clicked() && !searching {
+                            toggle = Some(name.clone());
+                        }
+                        header.context_menu(|ui| {
+                            if ui.button("New Connection in Group…").clicked() {
+                                new_in_group = Some(name.clone());
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Rename Group…").clicked() {
+                                self.group_sheet = Some(GroupSheet::Rename {
+                                    from: name.clone(),
+                                    name: name.clone(),
+                                });
+                                ui.close();
+                            }
+                            if ui
+                                .button("Ungroup")
+                                .on_hover_text("The connections stay, outside any group.")
+                                .clicked()
+                            {
+                                self.store.ungroup(name);
+                                self.save_store();
+                                ui.close();
+                            }
+                        });
+                        if !open {
+                            continue;
+                        }
                     }
-                    let mut menu = |ui: &mut egui::Ui| {
-                        if ui.button("Connect").clicked() {
+                    for cfg in members {
+                        let selected = self.selected.as_deref() == Some(cfg.id.as_str());
+                        // Rows in a group sit under its header, indented.
+                        let row = if group.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(18.0);
+                                theme::connection_row(ui, cfg, selected)
+                            })
+                            .inner
+                        } else {
+                            theme::connection_row(ui, cfg, selected)
+                        };
+                        if row.response.clicked() || row.response.secondary_clicked() {
+                            self.selected = Some(cfg.id.clone());
+                        }
+                        if row.response.double_clicked() && !busy {
                             action = Some(Action::Connect(cfg.clone()));
-                            ui.close();
                         }
-                        ui.separator();
-                        if ui.button("Edit…").clicked() {
-                            edit = Some(cfg.clone());
-                            ui.close();
+                        let mut menu = |ui: &mut egui::Ui| {
+                            if ui.button("Connect").clicked() {
+                                action = Some(Action::Connect(cfg.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Edit…").clicked() {
+                                edit = Some(cfg.clone());
+                                ui.close();
+                            }
+                            if ui.button("Duplicate").clicked() {
+                                duplicate = Some(cfg.clone());
+                                ui.close();
+                            }
+                            ui.menu_button("Move to Group", |ui| {
+                                for g in &all_groups {
+                                    let current = *g == cfg.group;
+                                    if ui
+                                        .add_enabled(
+                                            !current,
+                                            egui::Button::new(g.as_str()).selected(current),
+                                        )
+                                        .clicked()
+                                    {
+                                        move_to = Some((cfg.id.clone(), g.clone()));
+                                        ui.close();
+                                    }
+                                }
+                                if !all_groups.is_empty() {
+                                    ui.separator();
+                                }
+                                if ui.button("New Group…").clicked() {
+                                    self.group_sheet = Some(GroupSheet::New {
+                                        id: cfg.id.clone(),
+                                        name: String::new(),
+                                    });
+                                    ui.close();
+                                }
+                                if !cfg.group.is_empty() && ui.button("Remove from Group").clicked()
+                                {
+                                    move_to = Some((cfg.id.clone(), String::new()));
+                                    ui.close();
+                                }
+                            });
+                            ui.separator();
+                            if ui.button(RichText::new("Delete…").color(p.red)).clicked() {
+                                self.confirm_delete = Some(cfg.id.clone());
+                                ui.close();
+                            }
+                        };
+                        if let Some(more) = &row.more {
+                            egui::Popup::menu(more).show(&mut menu);
                         }
-                        if ui.button("Duplicate").clicked() {
-                            duplicate = Some(cfg.clone());
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button(RichText::new("Delete…").color(p.red)).clicked() {
-                            self.confirm_delete = Some(cfg.id.clone());
-                            ui.close();
-                        }
-                    };
-                    if let Some(more) = &row.more {
-                        egui::Popup::menu(more).show(&mut menu);
+                        row.response.context_menu(menu);
                     }
-                    row.response.context_menu(menu);
+                }
+                if let Some(g) = toggle {
+                    if !self.store.collapsed.remove(&g) {
+                        self.store.collapsed.insert(g);
+                    }
+                    self.save_store();
+                }
+                if let Some((id, group)) = move_to {
+                    if let Some(c) = self.store.connections.iter_mut().find(|c| c.id == id) {
+                        c.group = group;
+                    }
+                    self.save_store();
+                }
+                if let Some(group) = new_in_group {
+                    let mut cfg = ConnectionConfig::new(tablerustin::config::DbKind::Postgres);
+                    cfg.group = group;
+                    let mut form = ConnectionForm::new(cfg, true);
+                    form.choosing = true;
+                    self.form = Some(form);
                 }
                 if let Some(cfg) = edit {
                     self.form = Some(ConnectionForm::new(cfg, false));
@@ -407,6 +554,7 @@ impl Welcome {
             self.engine_grid_ui(ctx);
             return None;
         }
+        let groups = self.store.groups();
         let form = self.form.as_mut()?;
         let mut action = None;
         let mut close = false;
@@ -441,13 +589,42 @@ impl Welcome {
                         let engine = form.cfg.engine();
                         let (r, _) =
                             ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-                        theme::engine_badge(ui.painter(), r, engine);
+                        theme::engine_badge(ui, r, engine);
                         ui.label(RichText::new(engine.label()).strong());
                         ui.add_space(4.0);
                         if ui.link("Change…").clicked() {
                             form.picked = engine;
                             form.back_to_form = true;
                             form.choosing = true;
+                        }
+                    });
+                    ui.end_row();
+
+                    form_label(ui, "Group");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.group)
+                                .hint_text("None")
+                                .desired_width(252.0),
+                        );
+                        if !groups.is_empty() {
+                            let pick = theme::icon_button(ui, Icon::ChevronDown, "Choose a group");
+                            egui::Popup::menu(&pick).show(|ui| {
+                                for g in &groups {
+                                    if ui
+                                        .selectable_label(form.cfg.group == *g, g.as_str())
+                                        .clicked()
+                                    {
+                                        form.cfg.group = g.clone();
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("No Group").clicked() {
+                                    form.cfg.group.clear();
+                                    ui.close();
+                                }
+                            });
                         }
                     });
                     ui.end_row();
@@ -711,6 +888,7 @@ impl Welcome {
         }
 
         if save {
+            form.cfg.group = form.cfg.group.trim().to_string();
             let cfg = form.cfg.clone();
             self.selected = Some(cfg.id.clone());
             self.store.upsert(cfg.clone());
@@ -814,7 +992,7 @@ impl Welcome {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                theme::engine_badge(ui.painter(), r, form.picked);
+                theme::engine_badge(ui, r, form.picked);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(RichText::new(form.picked.label()).strong());
@@ -853,6 +1031,48 @@ impl Welcome {
                 self.form = None;
             }
         }
+    }
+
+    fn group_sheet_ui(&mut self, ctx: &egui::Context) {
+        let Some(sheet) = &mut self.group_sheet else {
+            return;
+        };
+        let (title, text, value, action) = match sheet {
+            GroupSheet::New { name, .. } => (
+                "New Group",
+                "The connection moves into the new group.",
+                name,
+                "Create",
+            ),
+            GroupSheet::Rename { name, .. } => (
+                "Rename Group",
+                "Using the name of another group merges the two.",
+                name,
+                "Rename",
+            ),
+        };
+        let Some(answer) =
+            chrome::prompt(ctx, "group", title, text, "Name", value, "", action, None)
+        else {
+            return;
+        };
+        let sheet = self.group_sheet.take();
+        let Some(name) = answer
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+        else {
+            return;
+        };
+        match sheet {
+            Some(GroupSheet::New { id, .. }) => {
+                if let Some(c) = self.store.connections.iter_mut().find(|c| c.id == id) {
+                    c.group = name;
+                }
+            }
+            Some(GroupSheet::Rename { from, .. }) => self.store.rename_group(&from, &name),
+            None => return,
+        }
+        self.save_store();
     }
 
     fn confirm_delete_ui(&mut self, ctx: &egui::Context) {

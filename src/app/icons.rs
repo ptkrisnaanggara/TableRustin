@@ -35,6 +35,7 @@ pub enum Icon {
     Download,
     Wand,
     Ellipsis,
+    Folder,
 }
 
 /// Draws `icon` to fit inside `rect`.
@@ -51,6 +52,18 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         let _ = p.add(Shape::line(pts, st));
     };
     match icon {
+        Icon::Folder => {
+            poly(vec![
+                at(0.06, 0.80),
+                at(0.06, 0.20),
+                at(0.38, 0.20),
+                at(0.48, 0.32),
+                at(0.94, 0.32),
+                at(0.94, 0.80),
+                at(0.06, 0.80),
+            ]);
+            line(at(0.06, 0.42), at(0.94, 0.42));
+        }
         Icon::Table => {
             let b = Rect::from_min_max(at(0.06, 0.14), at(0.94, 0.86));
             p.rect_stroke(b, CornerRadius::same(2), st, StrokeKind::Inside);

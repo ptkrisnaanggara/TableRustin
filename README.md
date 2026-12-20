@@ -87,6 +87,12 @@ Known limits:
   and Enter work, and it can be searched); the form then shows only the
   fields that database needs. *Change…* switches a saved connection to
   another database. Every connection has a Test button.
+- Groups: put connections into folders from the right-click menu (*Move to
+  Group*) or the form's *Group* field. Groups are listed first and fold
+  open and shut (remembered between runs); right-click a group to rename it,
+  ungroup it, or create a connection inside it. Search looks inside folded
+  groups.
+- Each database is shown with its logo, as an app-style icon.
 - Environment tags (Local, Development, Testing, Staging, Production), each
   with its own colour shown on the connection list and the workspace bar.
 - Safe mode per connection:
@@ -272,7 +278,8 @@ Actions*) and the release workflow signs and notarizes automatically:
 
 Saved connections live in a JSON file in your platform's config directory
 (for example `~/.config/tablerustin/connections.json` on Linux), next to
-`backups.json` (backup jobs) and `backup_log.json` (their runs). Set
+`groups.json` (which groups are folded), `backups.json` (backup jobs) and
+`backup_log.json` (their runs). Set
 `TABLERUSTIN_CONFIG_DIR` to use another directory.
 
 Passwords, SSH passwords, key passphrases and S3 secret keys are encrypted
@@ -370,6 +377,7 @@ cargo test
 | `src/app/icons.rs` | The line icons, drawn with vector strokes (no icon font or emoji) |
 | `assets/fonts/` | Inter and JetBrains Mono, embedded in the binary |
 | `assets/icon/` | The app icon and logo |
+| `assets/engines/` | The database icons (SVG), with their sources and licence |
 
 ## Look and feel
 
