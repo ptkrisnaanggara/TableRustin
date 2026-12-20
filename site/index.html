@@ -219,45 +219,87 @@
     </div>
   </section>
 
-  <section id="download">
+  <section id="download" class="get">
     <div class="wrap">
       <div class="center">
         <p class="eyebrow">Download</p>
         <h2>Get TableRustin</h2>
-        <p class="section-lead" id="dl-version">Free for personal and commercial use. Pick your platform below.</p>
-      </div>
-      <div class="downloads">
-        <div class="dl" data-os="mac">
-          <h4>macOS</h4>
-          <div class="sub">Apple silicon and Intel · macOS 11 or later</div>
-          <div class="links">
-            <a class="btn primary" data-asset="macos-universal.dmg" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">Download .dmg</a>
-            <a class="btn" data-asset="macos-universal.zip" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">.zip</a>
-          </div>
-        </div>
-        <div class="dl" data-os="windows">
-          <h4>Windows</h4>
-          <div class="sub">64-bit · Windows 10 or later</div>
-          <div class="links">
-            <a class="btn primary" data-asset="windows-x86_64.zip" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">Download .zip</a>
-          </div>
-        </div>
-        <div class="dl" data-os="linux">
-          <h4>Linux</h4>
-          <div class="sub">glibc 2.35 or later (Ubuntu 22.04 and newer)</div>
-          <div class="links">
-            <a class="btn primary" data-asset="linux-x86_64.tar.gz" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">x86_64 .tar.gz</a>
-            <a class="btn" data-asset="linux-aarch64.tar.gz" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">arm64 .tar.gz</a>
-          </div>
+        <p class="section-lead">Free for personal and commercial use. No account, no sign-up.</p>
+        <div class="release">
+          <span class="pill" id="dl-version">Latest release</span>
+          <a href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">Release notes</a>
+          <span class="sep">·</span>
+          <a href="https://github.com/ptkrisnaanggara/TableRustin/releases">All versions</a>
         </div>
       </div>
-      <div class="note">
-        <b>First launch on macOS:</b> if macOS says the app could not be verified, choose
-        <em>Done</em>, then open <em>System Settings → Privacy &amp; Security</em> and click
-        <em>Open Anyway</em>. On Windows, choose <em>More info → Run anyway</em> if SmartScreen
-        appears. Checksums are in <code>SHA256SUMS.txt</code> on the
-        <a href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">release page</a>,
-        and you can always <a href="https://github.com/ptkrisnaanggara/TableRustin#build-and-run">build it from source</a>.
+
+      <div class="platforms">
+        <article class="platform" data-os="mac">
+          <span class="badge">Recommended for you</span>
+          <div class="os-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="11" rx="1.6"/><path d="M2 19h20M9 19l.6-2h4.8l.6 2"/></svg>
+          </div>
+          <h3>macOS</h3>
+          <p class="req">macOS 11 Big Sur or later<br>Apple silicon and Intel</p>
+          <a class="btn primary wide" data-asset="macos-universal.dmg" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+            Download .dmg
+          </a>
+          <p class="file" data-size-of="macos-universal.dmg">Universal disk image</p>
+          <p class="alt">Also as <a data-asset="macos-universal.zip" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">.zip</a></p>
+        </article>
+
+        <article class="platform" data-os="windows">
+          <span class="badge">Recommended for you</span>
+          <div class="os-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="1.6"/><path d="M3 8.5h18M6 6.3h.01M8.5 6.3h.01"/></svg>
+          </div>
+          <h3>Windows</h3>
+          <p class="req">Windows 10 or 11<br>64-bit (x64)</p>
+          <a class="btn primary wide" data-asset="windows-x86_64.zip" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+            Download .zip
+          </a>
+          <p class="file" data-size-of="windows-x86_64.zip">Portable, no installer needed</p>
+          <p class="alt">Unzip and run <code>TableRustin.exe</code></p>
+        </article>
+
+        <article class="platform" data-os="linux">
+          <span class="badge">Recommended for you</span>
+          <div class="os-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="1.6"/><path d="m7 9 3 3-3 3M12.5 15H17"/></svg>
+          </div>
+          <h3>Linux</h3>
+          <p class="req">Ubuntu 22.04 or newer<br>or any distro with glibc 2.35+</p>
+          <a class="btn primary wide" data-asset="linux-x86_64.tar.gz" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+            Download x86_64
+          </a>
+          <p class="file" data-size-of="linux-x86_64.tar.gz">.tar.gz with an install script</p>
+          <p class="alt">For ARM: <a data-asset="linux-aarch64.tar.gz" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">arm64 .tar.gz</a></p>
+        </article>
+      </div>
+
+      <div class="help">
+        <div>
+          <h4>First launch on macOS</h4>
+          <p>If macOS says the app could not be verified, choose <em>Done</em>, then
+            <em>System Settings → Privacy &amp; Security → Open Anyway</em>.</p>
+        </div>
+        <div>
+          <h4>Windows SmartScreen</h4>
+          <p>If a blue warning appears, choose <em>More info</em>, then <em>Run anyway</em>.</p>
+        </div>
+        <div>
+          <h4>Verify your download</h4>
+          <p>Compare with <a href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest"><code>SHA256SUMS.txt</code></a>:
+            <code>shasum -a 256 &lt;file&gt;</code></p>
+        </div>
+        <div>
+          <h4>Build from source</h4>
+          <p>Rust and a C++ compiler, then <code>cargo run --release</code>.
+            <a href="https://github.com/ptkrisnaanggara/TableRustin#build-and-run">Instructions</a></p>
+        </div>
       </div>
     </div>
   </section>

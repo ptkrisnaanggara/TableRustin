@@ -11,7 +11,7 @@
     : null;
   var names = { mac: "macOS", windows: "Windows", linux: "Linux" };
 
-  var card = os && document.querySelector('.dl[data-os="' + os + '"]');
+  var card = os && document.querySelector('.platform[data-os="' + os + '"]');
   if (card) card.classList.add("recommended");
   var hero = document.getElementById("hero-download");
   if (os) hero.querySelector("span").textContent = "Download for " + names[os];
@@ -35,10 +35,14 @@
           a.title = asset.name + " · " + (asset.size / 1048576).toFixed(1) + " MB";
         }
       });
+      document.querySelectorAll("[data-size-of]").forEach(function (p) {
+        var asset = find(p.getAttribute("data-size-of"));
+        if (asset) p.textContent += " · " + (asset.size / 1048576).toFixed(0) + " MB";
+      });
       var version = (rel.tag_name || "").replace(/^v/, "");
-      var date = rel.published_at ? new Date(rel.published_at).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" }) : "";
+      var date = rel.published_at ? new Date(rel.published_at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
       document.getElementById("dl-version").textContent =
-        "Version " + version + (date ? ", released " + date : "") + ". Free for personal and commercial use.";
+        "Version " + version + (date ? " · " + date : "");
       document.getElementById("hero-meta").textContent =
         "Version " + version + " · Free and open source · macOS, Windows and Linux";
       if (card) {
