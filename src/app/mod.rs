@@ -1,6 +1,7 @@
 //! The GUI: a welcome screen with saved connections, and a workspace per
 //! open connection with a table list, table tabs and SQL query tabs.
 
+mod about;
 mod backups;
 mod chrome;
 mod dialogs;
@@ -161,6 +162,7 @@ pub fn err_text(e: anyhow::Error) -> String {
 pub struct TableRustinApp {
     worker: Worker,
     welcome: Welcome,
+    about: about::About,
     workspace: Option<Session>,
     /// Held while this window runs scheduled backups, because no
     /// background service is running.
@@ -206,6 +208,7 @@ impl TableRustinApp {
         let mut app = Self {
             worker: Worker::new(cc.egui_ctx.clone()),
             welcome,
+            about: about::About::default(),
             workspace: None,
             scheduler: None,
             next_tick: std::time::Instant::now() + std::time::Duration::from_secs(5),
@@ -323,6 +326,10 @@ impl eframe::App for TableRustinApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.schedule_tick(ui.ctx());
+        if std::mem::take(&mut self.welcome.show_about) {
+            self.about.show();
+        }
+        self.about.ui(ui.ctx());
 
         if let Some(session) = &mut self.workspace {
             // (reconnect with another database, disconnected)

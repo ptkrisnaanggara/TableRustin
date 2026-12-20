@@ -15,6 +15,9 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
 [redis-rs](https://github.com/redis-rs/redis-rs) for Redis and the official
 [MongoDB Rust driver](https://github.com/mongodb/mongo-rust-driver).
 
+Made by [ptkrisnaanggara](https://github.com/ptkrisnaanggara). Free and open
+source under the [MIT License](LICENSE).
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/connections-light.png">
   <img alt="The connection list, with connections grouped into Development, Production and Staging and each database shown with its logo" src="docs/screenshots/connections.png">
@@ -221,6 +224,7 @@ the commands before they run.
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+R or F5 | Reload |
 | Ctrl+Enter | Run query (or the selection) |
+| F1 | About TableRustin (author, license, terms, acknowledgements) |
 | Ctrl+Space | Autocomplete |
 | Ctrl+Shift+F | Format SQL |
 | Ctrl+S | Commit changes |
@@ -407,11 +411,14 @@ cargo test
 | `src/app/` | The GUI: welcome screen, workspace, table and query tabs |
 | `src/app/redis_ws.rs`, `src/app/mongo_ws.rs` | The Redis and MongoDB workspaces |
 | `src/app/theme.rs` | Light and dark palettes, fonts, and the shared widgets (segmented control, toolbar buttons, sidebar rows, dialogs) |
+| `src/app/about.rs` | The About window: author, license, terms and privacy, acknowledgements (F1) |
 | `src/app/icons.rs` | The line icons, drawn with vector strokes (no icon font or emoji) |
 | `assets/fonts/` | Inter and JetBrains Mono, embedded in the binary |
 | `assets/icon/` | The app icon and logo |
 | `assets/engines/` | The database icons (SVG), with their sources and licence |
 | `docs/screenshots/` | The screenshots in this README (2× PNG, taken from a demo setup) |
+| `LICENSE`, `TERMS.md`, `THIRD_PARTY_NOTICES.md` | The MIT License, the terms of use and privacy notes, and the third-party licences (all shown in the About window) |
+| `scripts/third_party_notices.py` | Regenerates `THIRD_PARTY_NOTICES.md` from `cargo metadata` |
 
 ## Look and feel
 
@@ -432,3 +439,26 @@ server's own text form (dates, numerics, JSON, arrays, …). DuckDB queries
 are wrapped in `SELECT COLUMNS(*)::VARCHAR FROM (…)` to the same effect. Edits are written
 back as quoted literals, which the server converts to the column type. The SQL
 in the review window is exactly what runs. Binary values are shown as hex.
+
+## About, license and terms
+
+- **Author:** [ptkrisnaanggara](https://github.com/ptkrisnaanggara).
+- **License:** [MIT](LICENSE). You may use, copy, change and share
+  TableRustin, including for commercial work, as long as the copyright
+  notice is kept. It comes with no warranty.
+- **Terms of use and privacy:** [TERMS.md](TERMS.md). In short: no account,
+  no telemetry; TableRustin connects only to the databases, SSH hosts and
+  backup destinations you set up, and stores its settings (with encrypted
+  passwords) on your own computer. You are responsible for the changes you
+  make to your databases and for testing your backups.
+- **Third-party software:** [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+  lists the fonts, icons and every Rust crate with its licence. Regenerate it
+  after changing dependencies with `python3 scripts/third_party_notices.py`.
+- **Trademarks:** database names and logos belong to their owners.
+  TableRustin is an independent project and is not affiliated with or
+  endorsed by them.
+
+All of this is also in the app: click *About TableRustin* under the version
+on the welcome screen, click the app icon, or press F1.
+
+![The About window: TableRustin's version, author ptkrisnaanggara, MIT License, links to the source, releases and issues, and the privacy and trademark notes](docs/screenshots/about.png)

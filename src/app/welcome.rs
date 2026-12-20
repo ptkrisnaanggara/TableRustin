@@ -84,6 +84,8 @@ pub struct Welcome {
     confirm_delete: Option<String>,
     search: String,
     group_sheet: Option<GroupSheet>,
+    /// Set when the About window should open.
+    pub show_about: bool,
 }
 
 /// A sheet that names a group.
@@ -112,6 +114,7 @@ impl Welcome {
             confirm_delete: None,
             search: String::new(),
             group_sheet: None,
+            show_about: false,
         }
     }
 
@@ -166,7 +169,16 @@ impl Welcome {
         let p = theme::pal(ui);
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
-            theme::app_icon(ui, 104.0);
+            let icon = ui
+                .scope(|ui| theme::app_icon(ui, 104.0))
+                .response
+                .interact(egui::Sense::click());
+            if icon
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.show_about = true;
+            }
             ui.add_space(14.0);
             ui.label(theme::title("TableRustin", 21.0));
             ui.add_space(2.0);
@@ -175,6 +187,22 @@ impl Welcome {
                     .size(12.0)
                     .color(p.secondary),
             );
+            ui.add_space(2.0);
+            if ui
+                .add(
+                    egui::Label::new(
+                        RichText::new("About TableRustin")
+                            .size(12.0)
+                            .color(p.accent),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Author, license, terms and privacy (F1)")
+                .clicked()
+            {
+                self.show_about = true;
+            }
         });
         ui.add_space(28.0);
         if theme::sidebar_row(

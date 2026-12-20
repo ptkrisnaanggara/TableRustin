@@ -6,7 +6,12 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon/icon.ico")
             .set("ProductName", "TableRustin")
-            .set("FileDescription", "TableRustin database client");
+            .set("FileDescription", "TableRustin database client")
+            .set("CompanyName", "ptkrisnaanggara")
+            .set(
+                "LegalCopyright",
+                "Copyright (c) 2026 ptkrisnaanggara. MIT License.",
+            );
         if let Err(e) = res.compile() {
             println!("cargo:warning=could not embed the Windows icon: {e}");
         }

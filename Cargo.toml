@@ -3,6 +3,11 @@ name = "tablerustin"
 version = "0.1.1"
 edition = "2021"
 description = "A fast, native database client for SQL and NoSQL databases"
+authors = ["ptkrisnaanggara"]
+license = "MIT"
+repository = "https://github.com/ptkrisnaanggara/TableRustin"
+homepage = "https://github.com/ptkrisnaanggara/TableRustin"
+readme = "README.md"
 
 [lib]
 name = "tablerustin"

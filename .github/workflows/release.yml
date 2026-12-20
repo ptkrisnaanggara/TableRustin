@@ -103,7 +103,7 @@ jobs:
           dir="TableRustin-$VERSION-linux-$arch"
           mkdir -p "dist/$dir"
           cp "target/$target/release/tablerustin" "dist/$dir/"
-          cp packaging/linux/tablerustin.desktop packaging/linux/install.sh README.md "dist/$dir/"
+          cp packaging/linux/tablerustin.desktop packaging/linux/install.sh README.md LICENSE TERMS.md THIRD_PARTY_NOTICES.md "dist/$dir/"
           cp assets/icon/icon-256.png "dist/$dir/tablerustin-256.png"
           cp assets/icon/icon-512.png "dist/$dir/tablerustin-512.png"
           strip "dist/$dir/tablerustin"
@@ -167,6 +167,7 @@ jobs:
           fi
           staging=$(mktemp -d)
           cp -R "$app" "$staging/"
+          cp LICENSE TERMS.md THIRD_PARTY_NOTICES.md "$staging/"
           ln -s /Applications "$staging/Applications"
           hdiutil create -volname TableRustin -srcfolder "$staging" -ov -format UDZO "$dmg"
           if [ -n "$APPLE_CERTIFICATE" ]; then
@@ -189,7 +190,7 @@ jobs:
           $dir = "TableRustin-$env:VERSION-windows-x86_64"
           New-Item -ItemType Directory -Force "dist/$dir" | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/tablerustin.exe "dist/$dir/TableRustin.exe"
-          Copy-Item README.md "dist/$dir/"
+          Copy-Item README.md, LICENSE, TERMS.md, THIRD_PARTY_NOTICES.md "dist/$dir/"
           Compress-Archive -Path "dist/$dir/*" -DestinationPath "dist/$dir.zip"
           Remove-Item -Recurse "dist/$dir"
 
