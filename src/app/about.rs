@@ -8,6 +8,7 @@ use super::theme;
 pub const AUTHOR: &str = "ptkrisnaanggara";
 pub const AUTHOR_URL: &str = "https://github.com/ptkrisnaanggara";
 pub const REPO_URL: &str = "https://github.com/ptkrisnaanggara/TableRustin";
+pub const WEBSITE_URL: &str = "https://ptkrisnaanggara.github.io/TableRustin/";
 const RELEASES_URL: &str = "https://github.com/ptkrisnaanggara/TableRustin/releases";
 const ISSUES_URL: &str = "https://github.com/ptkrisnaanggara/TableRustin/issues";
 
@@ -229,7 +230,9 @@ fn overview(ui: &mut egui::Ui, height: f32) {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 let w = ui.available_width();
-                ui.add_space(((w - 330.0) / 2.0).max(0.0));
+                ui.add_space(((w - 400.0) / 2.0).max(0.0));
+                link(ui, "Website", WEBSITE_URL);
+                ui.label(RichText::new("·").color(p.tertiary));
                 link(ui, "Source code", REPO_URL);
                 ui.label(RichText::new("·").color(p.tertiary));
                 link(ui, "Releases", RELEASES_URL);

@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TableRustin: a fast, native database client</title>
+  <meta name="description" content="TableRustin is a free, open-source desktop client for PostgreSQL, MySQL, SQL Server, SQLite, DuckDB, ClickHouse, Redis, MongoDB and more, with scheduled backups. For macOS, Windows and Linux.">
+  <meta name="author" content="ptkrisnaanggara">
+  <meta property="og:title" content="TableRustin">
+  <meta property="og:description" content="A fast, native database client for SQL and NoSQL databases. Free and open source.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="screenshots/connections.png">
+  <meta name="theme-color" content="#141416" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f6f6f8" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/png" href="img/icon-256.png">
+  <link rel="apple-touch-icon" href="img/icon-256.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="img/icon-256.png" alt="">TableRustin</a>
+    <nav>
+      <a class="opt" href="#features">Features</a>
+      <a class="opt" href="#databases">Databases</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/ptkrisnaanggara/TableRustin">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="wrap">
+      <img class="logo" src="img/icon-512.png" alt="TableRustin logo: a fox holding a table">
+      <h1>All your databases.<br><span>One native app.</span></h1>
+      <p class="lead">TableRustin is a fast, free database client for SQL and NoSQL.
+        Browse and edit data, review every change before it is committed,
+        write queries with autocomplete, and back up on a schedule.</p>
+      <div class="actions">
+        <a class="btn primary" id="hero-download" href="#download">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 19h16"/></svg>
+          <span>Download</span>
+        </a>
+        <a class="btn" href="https://github.com/ptkrisnaanggara/TableRustin">View source</a>
+      </div>
+      <div class="meta" id="hero-meta">Free and open source · macOS, Windows and Linux</div>
+
+      <div class="shot">
+        <div class="bar"><i></i><i></i><i></i></div>
+        <picture>
+          <source media="(prefers-color-scheme: light)" srcset="screenshots/connections-light.png">
+          <img src="screenshots/connections.png" width="2560" height="1600" alt="The TableRustin connection list, grouped into Development, Production and Staging, each database shown with its logo">
+        </picture>
+      </div>
+    </div>
+  </section>
+
+  <section id="databases">
+    <div class="wrap center">
+      <p class="eyebrow">Databases</p>
+      <h2>Fourteen databases, one way of working</h2>
+      <p class="section-lead">Relational, analytical, embedded, key-value and document databases,
+        all in the same window, with the same grid, editor and shortcuts.</p>
+      <div class="dbs">
+        <div class="db"><img src="engines/postgres.svg" alt="">PostgreSQL</div>
+        <div class="db"><img src="engines/mysql.svg" alt="">MySQL</div>
+        <div class="db"><img src="engines/mariadb.svg" alt="">MariaDB</div>
+        <div class="db"><img src="engines/sqlserver.svg" alt="">SQL Server</div>
+        <div class="db"><img src="engines/sqlite.svg" alt="">SQLite</div>
+        <div class="db"><img src="engines/duckdb.svg" alt="">DuckDB</div>
+        <div class="db"><img src="engines/clickhouse.svg" alt="">ClickHouse</div>
+        <div class="db"><img src="engines/redis.svg" alt="">Redis</div>
+        <div class="db"><img src="engines/mongodb.svg" alt="">MongoDB</div>
+        <div class="db"><img src="engines/libsql.svg" alt="">LibSQL</div>
+        <div class="db"><img src="engines/cockroachdb.svg" alt="">CockroachDB</div>
+        <div class="db"><img src="engines/redshift.svg" alt="">Redshift</div>
+        <div class="db"><img src="engines/greenplum.svg" alt="">Greenplum</div>
+        <div class="db"><img src="engines/singlestore.svg" alt="">SingleStore</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="features" style="padding-top:24px">
+    <div class="wrap">
+      <div class="center">
+        <p class="eyebrow">Features</p>
+        <h2>Built for everyday database work</h2>
+        <p class="section-lead">Everything you need to look after a database, without a
+          heavyweight IDE: quick to open, easy on memory, and careful with your data.</p>
+      </div>
+
+      <div class="feature">
+        <div class="text">
+          <h3>Edit with a safety net</h3>
+          <p>Change cells, add and delete rows right in the grid. Nothing is written until you commit.</p>
+          <ul>
+            <li>Changed cells turn yellow, new rows green, deleted rows red.</li>
+            <li><em>Review Changes</em> shows the exact SQL that will run.</li>
+            <li>Every commit runs in one transaction: if one statement fails, nothing changes.</li>
+          </ul>
+        </div>
+        <div class="pics">
+          <img loading="lazy" src="screenshots/editing.png" width="2560" height="1600" alt="Pending edits in the data grid">
+          <img loading="lazy" src="screenshots/review-changes.png" width="2560" height="1600" alt="The Review Changes window">
+        </div>
+      </div>
+
+      <div class="feature flip">
+        <div class="text">
+          <h3>Find the rows you need</h3>
+          <p>Stack filters column by column, or write a raw <code>WHERE</code> clause. Click a header to sort.</p>
+          <ul>
+            <li>Paged results with a total row count.</li>
+            <li>Structure view with columns, indexes and the table definition.</li>
+            <li>Add or change columns and indexes, with the SQL shown before it runs.</li>
+          </ul>
+        </div>
+        <div class="pics">
+          <img loading="lazy" src="screenshots/filter.png" width="2560" height="1600" alt="Orders filtered by status and total, sorted by total">
+          <img loading="lazy" src="screenshots/structure.png" width="2560" height="1600" alt="Structure view of the orders table">
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="text">
+          <h3>A SQL editor that keeps up</h3>
+          <p>Syntax highlighting, one-click formatting, and autocomplete that knows your tables, columns and aliases.</p>
+          <ul>
+            <li>Run the whole script or only the selection.</li>
+            <li>Each statement gets its own result tab.</li>
+            <li>History of your last 500 queries, and saved queries by name.</li>
+          </ul>
+        </div>
+        <div class="pics">
+          <img loading="lazy" src="screenshots/sql-editor.png" width="2560" height="1600" alt="A formatted query with results">
+          <img loading="lazy" src="screenshots/autocomplete.png" width="2560" height="760" alt="Autocomplete listing the columns of a table through its alias">
+        </div>
+      </div>
+
+      <div class="feature flip">
+        <div class="text">
+          <h3>Redis and MongoDB, done properly</h3>
+          <p>Non-relational databases get views of their own, not a table squeezed into a grid.</p>
+          <ul>
+            <li>Redis: browse keys by pattern and type, edit every value type, set expiry, and use a built-in console.</li>
+            <li>MongoDB: documents in a grid with filter and sort, an editor that keeps types such as ObjectId and ISODate, indexes, and a shell.</li>
+          </ul>
+        </div>
+        <div class="pics">
+          <img loading="lazy" src="screenshots/redis.png" width="2560" height="1600" alt="The Redis key browser">
+          <img loading="lazy" src="screenshots/mongodb.png" width="2560" height="1600" alt="MongoDB documents with the document editor">
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="text">
+          <h3>Backups that run themselves</h3>
+          <p>Schedule backups to a folder, S3 or any S3-compatible storage, SFTP or FTP, and keep only the latest few.</p>
+          <ul>
+            <li>A background service runs them even while the app is closed.</li>
+            <li>Missed runs catch up when the computer is back online.</li>
+            <li>Desktop notifications, and one-click restore from the activity list.</li>
+          </ul>
+        </div>
+        <div class="pics">
+          <img loading="lazy" src="screenshots/backups.png" width="2560" height="1600" alt="The Backups page with jobs and recent activity">
+          <img loading="lazy" src="screenshots/backup-s3.png" width="2560" height="1600" alt="A backup job that saves to S3">
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section style="padding-top:24px">
+    <div class="wrap">
+      <div class="cards">
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div>
+          <h4>Native and fast</h4>
+          <p>Written in Rust and drawn on the GPU. No browser engine and no Java runtime inside.</p>
+        </div>
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/></svg></div>
+          <h4>Safe modes</h4>
+          <p>Tag connections as Production and have writes confirmed, or open them read-only.</p>
+        </div>
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
+          <h4>SSH tunnels</h4>
+          <p>Reach private databases through a bastion host, with a password or a private key.</p>
+        </div>
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg></div>
+          <h4>Import and export</h4>
+          <p>Export tables, filtered rows or query results to CSV, JSON or SQL. Import CSV in one transaction.</p>
+        </div>
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h6l2 2h10v10H3z"/></svg></div>
+          <h4>Groups and tags</h4>
+          <p>Fold connections into groups and colour them by environment, from Local to Production.</p>
+        </div>
+        <div class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M5 19l1.5-1.5M17.5 6.5 19 5"/></svg></div>
+          <h4>Light and dark</h4>
+          <p>Follows your system theme, with a clean, quiet interface that stays out of the way.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap center">
+      <p class="eyebrow">Privacy</p>
+      <h2>Your data stays yours</h2>
+      <p class="section-lead">No account, no telemetry, no ads. TableRustin connects only to the
+        databases, SSH hosts and backup destinations you set up, and saved passwords are
+        encrypted on your own computer. <a href="terms.html">Read the terms and privacy notes</a>.</p>
+    </div>
+  </section>
+
+  <section id="download">
+    <div class="wrap">
+      <div class="center">
+        <p class="eyebrow">Download</p>
+        <h2>Get TableRustin</h2>
+        <p class="section-lead" id="dl-version">Free for personal and commercial use. Pick your platform below.</p>
+      </div>
+      <div class="downloads">
+        <div class="dl" data-os="mac">
+          <h4>macOS</h4>
+          <div class="sub">Apple silicon and Intel · macOS 11 or later</div>
+          <div class="links">
+            <a class="btn primary" data-asset="macos-universal.dmg" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">Download .dmg</a>
+            <a class="btn" data-asset="macos-universal.zip" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">.zip</a>
+          </div>
+        </div>
+        <div class="dl" data-os="windows">
+          <h4>Windows</h4>
+          <div class="sub">64-bit · Windows 10 or later</div>
+          <div class="links">
+            <a class="btn primary" data-asset="windows-x86_64.zip" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">Download .zip</a>
+          </div>
+        </div>
+        <div class="dl" data-os="linux">
+          <h4>Linux</h4>
+          <div class="sub">glibc 2.35 or later (Ubuntu 22.04 and newer)</div>
+          <div class="links">
+            <a class="btn primary" data-asset="linux-x86_64.tar.gz" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">x86_64 .tar.gz</a>
+            <a class="btn" data-asset="linux-aarch64.tar.gz" href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">arm64 .tar.gz</a>
+          </div>
+        </div>
+      </div>
+      <div class="note">
+        <b>First launch on macOS:</b> if macOS says the app could not be verified, choose
+        <em>Done</em>, then open <em>System Settings → Privacy &amp; Security</em> and click
+        <em>Open Anyway</em>. On Windows, choose <em>More info → Run anyway</em> if SmartScreen
+        appears. Checksums are in <code>SHA256SUMS.txt</code> on the
+        <a href="https://github.com/ptkrisnaanggara/TableRustin/releases/latest">release page</a>,
+        and you can always <a href="https://github.com/ptkrisnaanggara/TableRustin#build-and-run">build it from source</a>.
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>© 2026 <a href="https://github.com/ptkrisnaanggara">ptkrisnaanggara</a> · MIT License</span>
+    <div class="links">
+      <a href="https://github.com/ptkrisnaanggara/TableRustin">Source</a>
+      <a href="https://github.com/ptkrisnaanggara/TableRustin/releases">Releases</a>
+      <a href="https://github.com/ptkrisnaanggara/TableRustin/issues">Report an issue</a>
+      <a href="terms.html">Terms &amp; Privacy</a>
+      <a href="https://github.com/ptkrisnaanggara/TableRustin/blob/main/LICENSE">License</a>
+    </div>
+    <p class="fine">TableRustin is an independent project and is not affiliated with or endorsed by
+      the makers of the databases it connects to. Database names and logos are trademarks of their
+      respective owners and are shown only to indicate compatibility.</p>
+  </div>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

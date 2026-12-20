@@ -17,6 +17,7 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
 
 Made by [ptkrisnaanggara](https://github.com/ptkrisnaanggara). Free and open
 source under the [MIT License](LICENSE).
+Website: <https://ptkrisnaanggara.github.io/TableRustin/>
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/connections-light.png">
@@ -295,6 +296,22 @@ git tag v0.2.0 && git push origin v0.2.0
 The workflow refuses a tag that is not on `main` or that does not match
 `Cargo.toml`.
 
+### Website
+
+The site at <https://ptkrisnaanggara.github.io/TableRustin/> is plain HTML
+and CSS in `site/`, with the screenshots, database icons and terms copied in
+by `scripts/build_site.py`. Its download buttons read the latest release
+from the GitHub API, so they need no change when a version is released.
+The *Website* workflow publishes it on every push to `main` that touches
+it. Preview locally:
+
+```bash
+python3 scripts/build_site.py && python3 -m http.server -d _site 8000
+```
+
+GitHub Pages must be switched on once: *Settings → Pages → Build and
+deployment → Source: GitHub Actions*.
+
 ### Signing the macOS app
 
 Without signing, macOS shows *"TableRustin" Not Opened* the first time.
@@ -418,6 +435,7 @@ cargo test
 | `assets/engines/` | The database icons (SVG), with their sources and licence |
 | `docs/screenshots/` | The screenshots in this README (2× PNG, taken from a demo setup) |
 | `LICENSE`, `TERMS.md`, `THIRD_PARTY_NOTICES.md` | The MIT License, the terms of use and privacy notes, and the third-party licences (all shown in the About window) |
+| `site/`, `scripts/build_site.py` | The website (GitHub Pages): `python3 scripts/build_site.py` builds it into `_site/`, and `.github/workflows/pages.yml` publishes it when `main` changes |
 | `scripts/third_party_notices.py` | Regenerates `THIRD_PARTY_NOTICES.md` from `cargo metadata` |
 
 ## Look and feel
