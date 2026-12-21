@@ -719,6 +719,31 @@ impl Welcome {
                             }
                         }
                         ui.end_row();
+                    } else if engine == Engine::CloudflareD1 {
+                        form_label(ui, "Account ID");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.host)
+                                .hint_text("from the Cloudflare dashboard's overview")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+
+                        form_label(ui, "Database");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.database)
+                                .hint_text("name or ID; empty if the account has one")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+
+                        form_label(ui, "API token");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.password)
+                                .password(true)
+                                .hint_text("with the D1 Edit permission")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
                     } else if engine.is_url_based() {
                         form_label(ui, "URL");
                         ui.add(
@@ -886,6 +911,8 @@ impl Welcome {
                 ui.label(
                     RichText::new(if engine.is_url_based() {
                         "The auth token is stored encrypted."
+                    } else if engine.is_cloud_api() {
+                        "The API token is stored encrypted."
                     } else {
                         "Passwords are stored encrypted."
                     })

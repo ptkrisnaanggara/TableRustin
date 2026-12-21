@@ -241,6 +241,9 @@ pub async fn current_database(db: &Database) -> Result<String> {
         DbKind::Redis | DbKind::MongoDb => bail!("Backups are not available for this database."),
         DbKind::Postgres => "SELECT current_database()",
         DbKind::MySql => "SELECT DATABASE()",
+        DbKind::Sqlite if db.engine == crate::config::Engine::CloudflareD1 => {
+            return Ok(db.databases().await?.1)
+        }
         DbKind::Sqlite => return Ok("main".into()),
         DbKind::DuckDb => "SELECT current_database()",
         DbKind::MsSql => "SELECT DB_NAME()",
@@ -451,11 +454,17 @@ async fn sqlite_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
     let mut stats = DumpStats::default();
     // Checked at COMMIT, so tables can be filled in any order.
     writeln!(out, "PRAGMA defer_foreign_keys = ON;\n")?;
+    // D1's own _cf_ tables cannot be read, and are not the user's.
+    let d1 = if db.engine == crate::config::Engine::CloudflareD1 {
+        " AND substr(name, 1, 4) <> '_cf_'"
+    } else {
+        ""
+    };
     let objects = db
-        .run(
+        .run(&format!(
             "SELECT type, name, sql FROM sqlite_master \
-             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid",
-        )
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'{d1} ORDER BY rowid"
+        ))
         .await?;
     for r in objects
         .rows

@@ -701,7 +701,7 @@ impl BackupsPage {
                     }
                     ui.end_row();
 
-                    if engine.is_server() {
+                    if engine.picks_database() {
                         form_label(ui, "Database");
                         ui.add(
                             egui::TextEdit::singleline(&mut job.database)
@@ -917,7 +917,7 @@ impl BackupsPage {
                             }
                         });
                     ui.end_row();
-                    if target.as_ref().is_some_and(|c| c.engine().is_server()) {
+                    if target.as_ref().is_some_and(|c| c.engine().picks_database()) {
                         form_label(ui, "Database");
                         ui.add(
                             egui::TextEdit::singleline(&mut rs.database)
@@ -948,7 +948,7 @@ impl BackupsPage {
                     rs.running = true;
                     rs.error = None;
                     let mut cfg = target.clone().unwrap();
-                    if !rs.database.trim().is_empty() && cfg.engine().is_server() {
+                    if !rs.database.trim().is_empty() && cfg.engine().picks_database() {
                         cfg.database = rs.database.trim().to_string();
                     }
                     let dest = rs.destination.clone();

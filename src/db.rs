@@ -86,6 +86,7 @@ enum Pool {
     Sqlite(SqlitePool),
     DuckDb(crate::duck::Duck),
     LibSql(crate::libsql::LibSql),
+    D1(crate::d1::D1),
     MsSql(crate::mssql::MsSql),
     ClickHouse(crate::clickhouse::ClickHouse),
 }
@@ -367,6 +368,7 @@ fn version_label(engine: Engine, v: &str) -> String {
         },
         Engine::Sqlite => format!("SQLite {v}"),
         Engine::LibSql => format!("LibSQL · SQLite {v}"),
+        Engine::CloudflareD1 => format!("Cloudflare D1 · SQLite {v}"),
         Engine::DuckDb => format!("DuckDB {v}"),
         Engine::SqlServer => {
             let release = match v.split('.').next() {
@@ -406,6 +408,9 @@ impl Database {
             DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
             _ if engine == Engine::LibSql => {
                 Pool::LibSql(crate::libsql::LibSql::new(&cfg.host, &cfg.password)?)
+            }
+            _ if engine == Engine::CloudflareD1 => {
+                Pool::D1(crate::d1::D1::connect(&cfg.host, &cfg.password, &cfg.database).await?)
             }
             DbKind::DuckDb => {
                 let path = cfg.database.clone();
@@ -524,6 +529,7 @@ impl Database {
             Pool::Sqlite(p) => fetch_raw!(p, sql, decode_sqlite),
             Pool::DuckDb(d) => d.run(sql).await,
             Pool::LibSql(l) => l.run(sql).await,
+            Pool::D1(d) => d.run(sql).await,
             Pool::MsSql(m) => m.run(sql).await,
             Pool::ClickHouse(c) => c.run(sql).await,
         }
@@ -541,6 +547,7 @@ impl Database {
             Pool::Sqlite(p) => stream_rows!(p, sql, decode_sqlite, &mut f),
             Pool::DuckDb(d) => d.for_each_row(sql, f).await,
             Pool::LibSql(l) => l.for_each_row(sql, f).await,
+            Pool::D1(d) => d.for_each_row(sql, f).await,
             Pool::MsSql(m) => m.for_each_row(sql, f).await,
             Pool::ClickHouse(c) => c.for_each_row(sql, f).await,
         }
@@ -559,6 +566,7 @@ impl Database {
             Pool::Sqlite(p) => stream_rows!(p, sql, literal_sqlite, &mut f),
             Pool::DuckDb(d) => d.for_each_row_literal(sql, f).await,
             Pool::LibSql(l) => l.for_each_row_literal(sql, f).await,
+            Pool::D1(d) => d.for_each_row_literal(sql, f).await,
             Pool::MsSql(m) => m.for_each_row_literal(sql, f).await,
             Pool::ClickHouse(c) => c.for_each_row_literal(sql, f).await,
         }
@@ -578,6 +586,7 @@ impl Database {
             Pool::Sqlite(p) => run_script_on!(p, statements, decode_sqlite),
             Pool::DuckDb(d) => d.run_script(statements).await,
             Pool::LibSql(l) => l.run_script(statements).await,
+            Pool::D1(d) => d.run_script(statements).await,
             Pool::MsSql(m) => m.run_script(statements).await,
             Pool::ClickHouse(c) => c.run_script(statements).await,
         }
@@ -591,6 +600,7 @@ impl Database {
             Pool::Sqlite(p) => transaction_on!(p, statements, decode_sqlite),
             Pool::DuckDb(d) => d.run_transaction(statements).await,
             Pool::LibSql(l) => l.run_transaction(statements).await,
+            Pool::D1(d) => d.run_transaction(statements).await,
             Pool::MsSql(m) => m.run_transaction(statements).await,
             Pool::ClickHouse(c) => c.run_transaction(statements).await,
         }
@@ -637,6 +647,13 @@ impl Database {
             DbKind::MySql => {
                 "SELECT NULL, table_name, table_type FROM information_schema.tables \
                  WHERE table_schema = DATABASE() ORDER BY table_name"
+            }
+            // D1 keeps its own bookkeeping in _cf_ tables, which it will
+            // not let anyone read.
+            DbKind::Sqlite if self.engine == Engine::CloudflareD1 => {
+                "SELECT NULL, name, type FROM sqlite_master \
+                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+                 AND substr(name, 1, 4) <> '_cf_' ORDER BY name"
             }
             DbKind::Sqlite => {
                 "SELECT NULL, name, type FROM sqlite_master \
@@ -945,6 +962,18 @@ impl Database {
     pub async fn databases(&self) -> Result<(Vec<String>, String)> {
         let (list, current) = match self.kind {
             DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
+            DbKind::Sqlite if self.engine == Engine::CloudflareD1 => {
+                let Pool::D1(d1) = &self.pool else {
+                    return Ok((Vec::new(), String::new()));
+                };
+                // A token limited to one database may not list the others.
+                let mut names: Vec<String> = match d1.list().await {
+                    Ok(list) => list.into_iter().map(|d| d.name).collect(),
+                    Err(_) => vec![d1.name.clone()],
+                };
+                names.sort();
+                return Ok((names, d1.name.clone()));
+            }
             DbKind::Sqlite | DbKind::DuckDb => return Ok((Vec::new(), String::new())),
             DbKind::Postgres if self.engine == Engine::CockroachDb => (
                 "SELECT datname FROM pg_database WHERE datname <> 'system' ORDER BY datname",
@@ -1011,7 +1040,7 @@ impl Database {
             Pool::MySql(p) => p.close().await,
             Pool::Sqlite(p) => p.close().await,
             Pool::MsSql(m) => m.close().await,
-            Pool::DuckDb(_) | Pool::LibSql(_) | Pool::ClickHouse(_) => {}
+            Pool::DuckDb(_) | Pool::LibSql(_) | Pool::D1(_) | Pool::ClickHouse(_) => {}
         }
     }
 }

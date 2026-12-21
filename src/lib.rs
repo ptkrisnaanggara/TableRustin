@@ -8,6 +8,7 @@ pub mod backup;
 pub mod clickhouse;
 pub mod complete;
 pub mod config;
+pub mod d1;
 pub mod db;
 pub mod ddl;
 pub mod duck;

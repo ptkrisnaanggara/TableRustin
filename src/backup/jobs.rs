@@ -570,7 +570,7 @@ pub fn job_connection(job: &BackupJob, connections: &ConnectionStore) -> Result<
         .get(&job.connection_id)
         .cloned()
         .ok_or_else(|| anyhow!("The connection for this backup was deleted."))?;
-    if !job.database.trim().is_empty() && cfg.engine().is_server() {
+    if !job.database.trim().is_empty() && cfg.engine().picks_database() {
         cfg.database = job.database.trim().to_string();
     }
     Ok(cfg)
@@ -588,6 +588,8 @@ pub async fn reachable(job: &BackupJob, connections: &ConnectionStore) -> bool {
     let engine = cfg.engine();
     if engine.is_url_based() {
         targets.push(host_port(&crate::libsql::http_url(&cfg.host)));
+    } else if engine == crate::config::Engine::CloudflareD1 {
+        targets.push(host_port(&crate::d1::api_base()));
     } else if !engine.is_server() {
     } else if cfg.ssh.enabled {
         targets.push((cfg.ssh.host.clone(), cfg.ssh.port));

@@ -54,6 +54,7 @@ pub enum Engine {
     SingleStore,
     Sqlite,
     LibSql,
+    CloudflareD1,
     DuckDb,
     SqlServer,
     ClickHouse,
@@ -63,7 +64,7 @@ pub enum Engine {
 
 impl Engine {
     /// In the order the picker shows them.
-    pub const ALL: [Engine; 14] = [
+    pub const ALL: [Engine; 15] = [
         Engine::Postgres,
         Engine::MySql,
         Engine::MariaDb,
@@ -74,6 +75,7 @@ impl Engine {
         Engine::Redis,
         Engine::MongoDb,
         Engine::LibSql,
+        Engine::CloudflareD1,
         Engine::CockroachDb,
         Engine::Redshift,
         Engine::Greenplum,
@@ -86,7 +88,7 @@ impl Engine {
                 DbKind::Postgres
             }
             Engine::MySql | Engine::MariaDb | Engine::SingleStore => DbKind::MySql,
-            Engine::Sqlite | Engine::LibSql => DbKind::Sqlite,
+            Engine::Sqlite | Engine::LibSql | Engine::CloudflareD1 => DbKind::Sqlite,
             Engine::DuckDb => DbKind::DuckDb,
             Engine::SqlServer => DbKind::MsSql,
             Engine::ClickHouse => DbKind::ClickHouse,
@@ -120,6 +122,7 @@ impl Engine {
             Engine::SingleStore => "SingleStore",
             Engine::Sqlite => "SQLite",
             Engine::LibSql => "LibSQL",
+            Engine::CloudflareD1 => "Cloudflare D1",
             Engine::DuckDb => "DuckDB",
             Engine::SqlServer => "SQL Server",
             Engine::ClickHouse => "ClickHouse",
@@ -140,6 +143,7 @@ impl Engine {
             Engine::SingleStore => "S2",
             Engine::Sqlite => "Lt",
             Engine::LibSql => "Ls",
+            Engine::CloudflareD1 => "D1",
             Engine::DuckDb => "Dk",
             Engine::SqlServer => "Ms",
             Engine::ClickHouse => "Ch",
@@ -160,6 +164,7 @@ impl Engine {
             Engine::SingleStore => [170, 0, 255],
             Engine::Sqlite => [15, 128, 204],
             Engine::LibSql => [20, 160, 140],
+            Engine::CloudflareD1 => [243, 128, 32],
             Engine::DuckDb => [214, 170, 0],
             Engine::SqlServer => [196, 44, 44],
             Engine::ClickHouse => [250, 204, 21],
@@ -180,6 +185,7 @@ impl Engine {
             Engine::SingleStore => "MySQL protocol · experimental",
             Engine::Sqlite => "Local file",
             Engine::LibSql => "Turso or sqld over HTTP",
+            Engine::CloudflareD1 => "Serverless SQLite",
             Engine::DuckDb => "Local file",
             Engine::SqlServer => "Server",
             Engine::ClickHouse => "HTTP interface",
@@ -199,6 +205,9 @@ impl Engine {
             }
             Engine::Sqlite | Engine::DuckDb => "Opens a database file on this computer.",
             Engine::LibSql => "A Turso database or your own sqld server, by URL and auth token.",
+            Engine::CloudflareD1 => {
+                "A D1 database over the Cloudflare API: account ID, database name and an API token with D1 permission."
+            }
             Engine::SqlServer => {
                 "SQL Server 2017 or newer, or Azure SQL, with a SQL login. Optionally over SSH."
             }
@@ -227,7 +236,7 @@ impl Engine {
             Engine::ClickHouse => 8123,
             Engine::Redis => 6379,
             Engine::MongoDb => 27017,
-            Engine::Sqlite | Engine::LibSql | Engine::DuckDb => 0,
+            Engine::Sqlite | Engine::LibSql | Engine::CloudflareD1 | Engine::DuckDb => 0,
         }
     }
 
@@ -242,7 +251,7 @@ impl Engine {
             Engine::ClickHouse => ("default", "default"),
             Engine::Redis => ("", "0"),
             Engine::MongoDb => ("", "test"),
-            Engine::Sqlite | Engine::LibSql | Engine::DuckDb => ("", ""),
+            Engine::Sqlite | Engine::LibSql | Engine::CloudflareD1 | Engine::DuckDb => ("", ""),
         }
     }
 
@@ -256,9 +265,21 @@ impl Engine {
         matches!(self, Engine::LibSql)
     }
 
+    /// Reached through a cloud provider's HTTPS API with an account and a
+    /// token, rather than a host and port.
+    pub fn is_cloud_api(self) -> bool {
+        matches!(self, Engine::CloudflareD1)
+    }
+
+    /// Whether a connection can be pointed at another database by name,
+    /// as backups and restores offer.
+    pub fn picks_database(self) -> bool {
+        self.is_server() || self.is_cloud_api()
+    }
+
     /// Whether a host, port and optional SSH tunnel apply.
     pub fn is_server(self) -> bool {
-        !self.is_file_based() && !self.is_url_based()
+        !self.is_file_based() && !self.is_url_based() && !self.is_cloud_api()
     }
 
     /// SQLite or DuckDB, by the file's first bytes, else its extension.
@@ -292,6 +313,7 @@ impl Engine {
             Engine::Redshift
                 | Engine::CockroachDb
                 | Engine::LibSql
+                | Engine::CloudflareD1
                 | Engine::SqlServer
                 | Engine::ClickHouse
                 | Engine::Redis
@@ -485,6 +507,12 @@ impl ConnectionConfig {
                 .unwrap_or_else(|| engine.label().into())
         } else if engine.is_url_based() {
             libsql_host(&self.host).to_string()
+        } else if engine.is_cloud_api() {
+            if self.database.trim().is_empty() {
+                engine.label().into()
+            } else {
+                self.database.trim().to_string()
+            }
         } else if is_mongo_uri(&self.host) {
             engine.label().into()
         } else if self.user.trim().is_empty() {
@@ -500,6 +528,12 @@ impl ConnectionConfig {
         let base = match engine {
             _ if engine.is_file_based() => return self.database.clone(),
             _ if engine.is_url_based() => return self.host.trim().to_string(),
+            Engine::CloudflareD1 if self.database.trim().is_empty() => {
+                return format!("Cloudflare account {}", self.host.trim())
+            }
+            Engine::CloudflareD1 => {
+                return format!("{} · account {}", self.database.trim(), self.host.trim())
+            }
             _ if self.database.is_empty() => format!("{}:{}", self.host, self.port),
             _ => format!("{}:{}/{}", self.host, self.port, self.database),
         };
@@ -522,6 +556,13 @@ impl ConnectionConfig {
                 Err("URL is required.".into())
             }
             _ if engine.is_url_based() => Ok(()),
+            Engine::CloudflareD1 if self.host.trim().is_empty() => {
+                Err("Account ID is required.".into())
+            }
+            Engine::CloudflareD1 if self.password.trim().is_empty() => {
+                Err("API token is required.".into())
+            }
+            Engine::CloudflareD1 => Ok(()),
             Engine::MongoDb if is_mongo_uri(&self.host) => {
                 if self.ssh.enabled && self.host.trim().starts_with("mongodb+srv:") {
                     Err("An SSH tunnel cannot be used with a mongodb+srv:// URI: use the host and port instead.".into())
