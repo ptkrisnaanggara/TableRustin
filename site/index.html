@@ -133,6 +133,7 @@
           <ul>
             <li>Run the whole script or only the selection.</li>
             <li>Each statement gets its own result tab.</li>
+            <li>Multiple cursors: select every match and edit them at once, or drag a block.</li>
             <li>History of your last 500 queries, and saved queries by name.</li>
           </ul>
         </div>
@@ -143,6 +144,21 @@
       </div>
 
       <div class="feature flip">
+        <div class="text">
+          <h3>Side by side, keys first</h3>
+          <p>Split the workspace into two panes to look at a table while you write the query for it. Every command has a key, and they are the ones you already know from TablePlus.</p>
+          <ul>
+            <li>Two panes, each with its own tabs; move a tab across with a right-click.</li>
+            <li>Open anything with ⌘P: tables, saved queries, open tabs, databases.</li>
+            <li>Change any shortcut in the Keyboard Shortcuts window; clashes are shown in red.</li>
+          </ul>
+        </div>
+        <div class="pics">
+          <img loading="lazy" src="screenshots/split-multicursor.png" width="2560" height="1600" alt="Split panes: a table on the left and a query with several selections on the right">
+        </div>
+      </div>
+
+      <div class="feature">
         <div class="text">
           <h3>Redis and MongoDB, done properly</h3>
           <p>Non-relational databases get views of their own, not a table squeezed into a grid.</p>
@@ -157,7 +173,7 @@
         </div>
       </div>
 
-      <div class="feature">
+      <div class="feature flip">
         <div class="text">
           <h3>Backups that run themselves</h3>
           <p>Schedule backups to a folder, S3 or any S3-compatible storage, SFTP or FTP, and keep only the latest few.</p>
@@ -173,7 +189,7 @@
         </div>
       </div>
 
-      <div class="feature flip">
+      <div class="feature">
         <div class="text">
           <h3>Make it yours with plugins</h3>
           <p>Small Rhai scripts add the tools you reach for every day. Four come built in, and you can write your own.</p>
