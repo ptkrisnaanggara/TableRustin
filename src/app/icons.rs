@@ -36,6 +36,7 @@ pub enum Icon {
     Wand,
     Ellipsis,
     Folder,
+    Puzzle,
 }
 
 /// Draws `icon` to fit inside `rect`.
@@ -250,6 +251,19 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(at(0.70, 0.10), at(0.70, 0.24));
             line(at(0.84, 0.30), at(0.94, 0.30));
             line(at(0.80, 0.18), at(0.88, 0.12));
+        }
+        Icon::Puzzle => {
+            // A jigsaw piece: a square with knobs on the top and right edges.
+            poly(vec![
+                at(0.37, 0.30),
+                at(0.12, 0.30),
+                at(0.12, 0.92),
+                at(0.74, 0.92),
+                at(0.74, 0.67),
+            ]);
+            poly(vec![at(0.51, 0.30), at(0.74, 0.30), at(0.74, 0.53)]);
+            let _ = p.add(Shape::circle_stroke(at(0.44, 0.21), s * 0.10, st));
+            let _ = p.add(Shape::circle_stroke(at(0.83, 0.60), s * 0.10, st));
         }
         Icon::Ellipsis => {
             for x in [0.2, 0.5, 0.8] {

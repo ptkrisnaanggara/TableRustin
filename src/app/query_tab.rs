@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Key, RichText, TextFormat};
-use tablerustin::complete::{self, Catalog, ItemKind};
+use tablerustin::complete::{self, Catalog, Item, ItemKind};
 use tablerustin::config::{DbKind, SafeMode};
 use tablerustin::db::{Database, StatementOutcome};
 use tablerustin::history::QueryLog;
@@ -50,6 +50,8 @@ pub struct QueryTab {
     editor_id: Option<egui::Id>,
     /// Where to put the cursor on the next frame, as a char index.
     move_cursor: Option<usize>,
+    /// The editor's cursor last frame, as a char index.
+    last_cursor: Option<usize>,
     side: SidePanel,
     history_filter: String,
     /// Name being typed in the "Save query" box.
@@ -78,6 +80,7 @@ impl QueryTab {
             editor_id: None,
             // Focus the editor when the tab opens.
             move_cursor: Some(cursor),
+            last_cursor: None,
             side: SidePanel::None,
             history_filter: String::new(),
             save_name: None,
@@ -95,7 +98,13 @@ impl QueryTab {
         };
         let chars: Vec<char> = self.sql.chars().collect();
         let mut text = item.text.clone();
-        let needs_quotes = item.kind != ItemKind::Keyword
+        if item.kind == ItemKind::Snippet {
+            let reg = super::plugins_ui::read();
+            if let Some(sn) = reg.snippets().into_iter().find(|s| s.trigger == item.text) {
+                text = sn.body.clone();
+            }
+        }
+        let needs_quotes = !matches!(item.kind, ItemKind::Keyword | ItemKind::Snippet)
             && !text
                 .chars()
                 .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_');
@@ -106,6 +115,64 @@ impl QueryTab {
         let after: String = chars[c.cursor.min(chars.len())..].iter().collect();
         self.sql = format!("{before}{text}{after}");
         self.move_cursor = Some(c.start + text.chars().count());
+    }
+
+    /// The Snippets menu: inserts a plugin snippet at the cursor.
+    fn snippets_menu(&mut self, ui: &mut egui::Ui) {
+        let reg = super::plugins_ui::read();
+        let snippets: Vec<(String, String, String)> = reg
+            .snippets()
+            .into_iter()
+            .map(|s| (s.title.clone(), s.trigger.clone(), s.body.clone()))
+            .collect();
+        drop(reg);
+        if snippets.is_empty() {
+            return;
+        }
+        let mut chosen = None;
+        ui.menu_button("Snippets", |ui| {
+            ui.set_min_width(240.0);
+            for (title, trigger, body) in &snippets {
+                let resp = ui.horizontal(|ui| {
+                    let r = ui.button(title);
+                    ui.label(
+                        RichText::new(trigger)
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::pal(ui).tertiary),
+                    );
+                    r
+                });
+                if resp.inner.on_hover_text(body).clicked() {
+                    chosen = Some(body.clone());
+                    ui.close();
+                }
+            }
+            ui.separator();
+            ui.label(
+                RichText::new("Tip: type a trigger in the editor")
+                    .size(11.0)
+                    .color(theme::pal(ui).tertiary),
+            );
+        })
+        .response
+        .on_hover_text("Insert a query template from your plugins");
+        if let Some(body) = chosen {
+            let chars: Vec<char> = self.sql.chars().collect();
+            let at = self.last_cursor.unwrap_or(chars.len()).min(chars.len());
+            let before: String = chars[..at].iter().collect();
+            let after: String = chars[at..].iter().collect();
+            let sep = if before.trim_end().is_empty() || before.ends_with("\n\n") {
+                ""
+            } else if before.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            self.sql = format!("{before}{sep}{body}{after}");
+            self.move_cursor = Some(at + sep.chars().count() + body.chars().count());
+            self.completion = None;
+        }
     }
 
     /// Whether the last run had a statement that may have changed the schema.
@@ -269,6 +336,7 @@ impl QueryTab {
                             self.title.clone()
                         });
                     }
+                    self.snippets_menu(ui);
                     if self.running {
                         ui.add_space(8.0);
                         ui.spinner();
@@ -364,11 +432,29 @@ impl QueryTab {
                     .cursor_range
                     .filter(|r| r.is_empty())
                     .map(|r| r.primary.index.0);
+                if let Some(r) = output.cursor_range {
+                    self.last_cursor = Some(r.primary.index.0);
+                }
                 let changed = output.response.response.changed();
                 match cursor {
                     Some(cur) if changed || force_complete => {
-                        let items = complete::suggest(catalog, &self.sql, cur, force_complete);
-                        let (start, _, _) = complete::word_at(&self.sql, cur);
+                        let mut items = complete::suggest(catalog, &self.sql, cur, force_complete);
+                        let (start, prefix, qualifier) = complete::word_at(&self.sql, cur);
+                        if qualifier.is_none() && (!prefix.is_empty() || force_complete) {
+                            let lower = prefix.to_lowercase();
+                            let reg = super::plugins_ui::read();
+                            let snippets: Vec<Item> = reg
+                                .snippets()
+                                .into_iter()
+                                .filter(|s| s.trigger.to_lowercase().starts_with(&lower))
+                                .map(|s| Item {
+                                    text: s.trigger.clone(),
+                                    kind: ItemKind::Snippet,
+                                    detail: s.title.clone(),
+                                })
+                                .collect();
+                            items.splice(0..0, snippets);
+                        }
                         self.completion = (!items.is_empty()).then_some(Completion {
                             items,
                             selected: 0,
@@ -411,6 +497,7 @@ impl QueryTab {
                                             ItemKind::Table => "table",
                                             ItemKind::Schema => "schema",
                                             ItemKind::Keyword => "kw",
+                                            ItemKind::Snippet => "snippet",
                                         };
                                         let resp = ui.horizontal(|ui| {
                                             let r = ui.selectable_label(

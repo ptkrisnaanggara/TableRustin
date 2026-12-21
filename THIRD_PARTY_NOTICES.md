@@ -25,9 +25,9 @@ package, linked below.
 - **DuckDB** (https://duckdb.org), MIT License, compiled into the app
   through the duckdb crate.
 
-## Rust crates (883)
+## Rust crates (891)
 
-Licences in use: MIT OR Apache-2.0 (396), MIT (180), Apache-2.0 OR MIT (106), MIT/Apache-2.0 (41), Apache-2.0 (38), Unicode-3.0 (18), Zlib OR Apache-2.0 OR MIT (12), BSD-3-Clause (8), Apache-2.0 OR ISC OR MIT (8), MIT OR Apache-2.0 OR Zlib (7), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (7), Unlicense OR MIT (6), Apache-2.0/MIT (6), Zlib (4), ISC (4), BSL-1.0 (3), (MIT OR Apache-2.0) AND Unicode-3.0 (3), Apache-2.0 AND MIT (2), MPL-2.0 (2), Unlicense/MIT (2), MIT OR Zlib OR Apache-2.0 (2), BSD-3-Clause OR Apache-2.0 (2), BSD-3-Clause OR MIT OR Apache-2.0 (2), MIT OR Apache-2.0 OR LGPL-2.1-or-later (2), Apache-2.0 OR BSL-1.0 OR MIT (2), CDLA-Permissive-2.0 (2), BSD-2-Clause OR Apache-2.0 OR MIT (2), 0BSD OR MIT OR Apache-2.0 (1), Apache-2.0 OR MIT OR Zlib (1), BSD-2-Clause (1), ISC AND (Apache-2.0 OR ISC) (1), ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) (1), MIT / Apache-2.0 (1), CC0-1.0 OR MIT-0 OR Apache-2.0 (1), (Apache-2.0 OR MIT) AND BSD-3-Clause (1), (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 (1), MIT OR Apache-2.0 OR BSD-1-Clause (1), Apache-2.0 / MIT (1), (MIT OR Apache-2.0) AND Apache-2.0 (1), Apache-2.0 AND ISC (1), Apache-2.0 OR BSL-1.0 (1), Apache-2.0 OR GPL-2.0-only (1), CC0-1.0 (1).
+Licences in use: MIT OR Apache-2.0 (399), MIT (184), Apache-2.0 OR MIT (106), MIT/Apache-2.0 (41), Apache-2.0 (38), Unicode-3.0 (18), Zlib OR Apache-2.0 OR MIT (12), BSD-3-Clause (8), Apache-2.0 OR ISC OR MIT (8), MIT OR Apache-2.0 OR Zlib (7), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (7), Unlicense OR MIT (6), Apache-2.0/MIT (6), Zlib (4), ISC (4), BSL-1.0 (3), (MIT OR Apache-2.0) AND Unicode-3.0 (3), Apache-2.0 AND MIT (2), MPL-2.0 (2), Unlicense/MIT (2), MIT OR Zlib OR Apache-2.0 (2), BSD-3-Clause OR Apache-2.0 (2), BSD-3-Clause OR MIT OR Apache-2.0 (2), MIT OR Apache-2.0 OR LGPL-2.1-or-later (2), Apache-2.0 OR BSL-1.0 OR MIT (2), CDLA-Permissive-2.0 (2), BSD-2-Clause OR Apache-2.0 OR MIT (2), 0BSD OR MIT OR Apache-2.0 (1), Apache-2.0 OR MIT OR Zlib (1), BSD-2-Clause (1), ISC AND (Apache-2.0 OR ISC) (1), ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) (1), MIT / Apache-2.0 (1), CC0-1.0 OR MIT-0 OR Apache-2.0 (1), (Apache-2.0 OR MIT) AND BSD-3-Clause (1), (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 (1), MIT OR Apache-2.0 OR BSD-1-Clause (1), Apache-2.0 / MIT (1), (MIT OR Apache-2.0) AND Apache-2.0 (1), Apache-2.0 AND ISC (1), Apache-2.0 OR BSL-1.0 (1), Apache-2.0 OR GPL-2.0-only (1), MPL-2.0+ (1), CC0-1.0 (1).
 
 | Crate | Version | Licence |
 |---|---|---|
@@ -132,6 +132,7 @@ Licences in use: MIT OR Apache-2.0 (396), MIT (180), Apache-2.0 OR MIT (106), MI
 | [calloop-wayland-source](https://github.com/smithay/calloop-wayland-source) | 0.3.0 | MIT |
 | [calloop-wayland-source](https://github.com/smithay/calloop-wayland-source) | 0.4.2 | MIT |
 | [cast](https://github.com/japaric/cast.rs) | 0.3.0 | MIT OR Apache-2.0 |
+| [castaway](https://github.com/sagebind/castaway) | 0.2.4 | MIT |
 | [cbc](https://github.com/RustCrypto/block-modes) | 0.1.2 | MIT OR Apache-2.0 |
 | [cbc](https://github.com/RustCrypto/block-modes) | 0.2.1 | MIT OR Apache-2.0 |
 | [cc](https://github.com/rust-lang/cc-rs) | 1.15.0 | MIT OR Apache-2.0 |
@@ -149,6 +150,7 @@ Licences in use: MIT OR Apache-2.0 (396), MIT (180), Apache-2.0 OR MIT (106), MI
 | [color](https://github.com/linebender/color) | 0.3.3 | Apache-2.0 OR MIT |
 | [combine](https://github.com/Marwes/combine) | 4.6.10 | MIT |
 | [comfy-table](https://github.com/nukesor/comfy-table) | 8.0.1 | MIT |
+| [compact_str](https://github.com/ParkMyCar/compact_str) | 0.10.0 | MIT |
 | [concurrent-queue](https://github.com/smol-rs/concurrent-queue) | 2.5.0 | Apache-2.0 OR MIT |
 | [connection-string](https://github.com/prisma/connection-string) | 0.2.0 | MIT OR Apache-2.0 |
 | [const-oid](https://github.com/RustCrypto/formats) | 0.10.3 | Apache-2.0 OR MIT |
@@ -428,6 +430,7 @@ Licences in use: MIT OR Apache-2.0 (396), MIT (180), Apache-2.0 OR MIT (106), MI
 | [ndk-sys](https://github.com/rust-mobile/ndk) | 0.6.0+11769913 | MIT OR Apache-2.0 |
 | [nix](https://github.com/nix-rust/nix) | 0.29.0 | MIT |
 | [nix](https://github.com/nix-rust/nix) | 0.31.4 | MIT |
+| [no-std-compat](https://gitlab.com/jD91mZM2/no-std-compat) | 0.4.1 | MIT |
 | [nohash-hasher](https://github.com/paritytech/nohash-hasher) | 0.2.0 | Apache-2.0 OR MIT |
 | [nom](https://github.com/rust-bakery/nom) | 8.0.0 | MIT |
 | [notify-rust](https://github.com/hoodie/notify-rust) | 4.19.0 | MIT OR Apache-2.0 |
@@ -582,6 +585,8 @@ Licences in use: MIT OR Apache-2.0 (396), MIT (180), Apache-2.0 OR MIT (106), MI
 | [rfc6979](https://github.com/RustCrypto/signatures) | 0.6.0 | Apache-2.0 OR MIT |
 | [rfd](https://github.com/PolyMeilex/rfd) | 0.15.4 | MIT |
 | [rgb](https://github.com/kornelski/rust-rgb) | 0.8.53 | MIT |
+| [rhai](https://github.com/rhaiscript/rhai) | 1.27.0 | MIT OR Apache-2.0 |
+| [rhai_codegen](https://github.com/rhaiscript/rhai) | 3.3.0 | MIT OR Apache-2.0 |
 | [ring](https://github.com/briansmith/ring) | 0.17.14 | Apache-2.0 AND ISC |
 | [roxmltree](https://github.com/RazrFalcon/roxmltree) | 0.21.3 | MIT OR Apache-2.0 |
 | [rsa](https://github.com/RustCrypto/RSA) | 0.10.0 | MIT OR Apache-2.0 |
@@ -655,12 +660,14 @@ Licences in use: MIT OR Apache-2.0 (396), MIT (180), Apache-2.0 OR MIT (106), MI
 | [slab](https://github.com/tokio-rs/slab) | 0.4.12 | MIT |
 | [slotmap](https://github.com/orlp/slotmap) | 1.1.1 | Zlib |
 | [smallvec](https://github.com/smallvec/smallvec) | 1.16.7 | MIT OR Apache-2.0 |
+| [smartstring](https://github.com/bodil/smartstring) | 1.0.1 | MPL-2.0+ |
 | [smithay-client-toolkit](https://github.com/smithay/client-toolkit) | 0.19.2 | MIT |
 | [smithay-client-toolkit](https://github.com/smithay/client-toolkit) | 0.20.0 | MIT |
 | [smithay-clipboard](https://github.com/smithay/smithay-clipboard) | 0.7.3 | MIT |
 | [smol_str](https://github.com/rust-analyzer/smol_str) | 0.2.2 | MIT OR Apache-2.0 |
 | [socket2](https://github.com/rust-lang/socket2) | 0.5.10 | MIT OR Apache-2.0 |
 | [socket2](https://github.com/rust-lang/socket2) | 0.6.7 | MIT OR Apache-2.0 |
+| [spin](https://github.com/mvdnes/spin-rs.git) | 0.5.2 | MIT |
 | [spin](https://github.com/mvdnes/spin-rs.git) | 0.9.9 | MIT |
 | [spirv](https://github.com/gfx-rs/rspirv) | 0.4.0+sdk-1.4.341.0 | Apache-2.0 |
 | [spki](https://github.com/RustCrypto/formats/tree/master/spki) | 0.7.3 | Apache-2.0 OR MIT |
@@ -702,6 +709,7 @@ Licences in use: MIT OR Apache-2.0 (396), MIT (180), Apache-2.0 OR MIT (106), MI
 | [tauri-winrt-notification](https://github.com/tauri-apps/winrt-notification) | 0.8.1 | MIT OR Apache-2.0 |
 | [tempfile](https://github.com/Stebalien/tempfile) | 3.27.0 | MIT OR Apache-2.0 |
 | [termcolor](https://github.com/BurntSushi/termcolor) | 1.4.1 | Unlicense OR MIT |
+| [thin-vec](https://github.com/mozilla/thin-vec) | 0.2.21 | MIT OR Apache-2.0 |
 | [thiserror](https://github.com/dtolnay/thiserror) | 1.0.69 | MIT OR Apache-2.0 |
 | [thiserror](https://github.com/dtolnay/thiserror) | 2.0.21 | MIT OR Apache-2.0 |
 | [thiserror-impl](https://github.com/dtolnay/thiserror) | 1.0.69 | MIT OR Apache-2.0 |

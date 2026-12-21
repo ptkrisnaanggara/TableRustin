@@ -5,8 +5,8 @@ It connects to **PostgreSQL**, **MySQL**, **MariaDB**, **SQL Server**,
 **SQLite**, **DuckDB**, **ClickHouse**, **LibSQL (Turso)**, **CockroachDB**,
 **Amazon Redshift**, **Greenplum**, **SingleStore**, **Redis** and
 **MongoDB**. Browse, filter and edit data, review every change before it is
-committed, run queries in a highlighted editor, and back up on a schedule to
-a folder, S3, SFTP or FTP.
+committed, run queries in a highlighted editor, back up on a schedule to
+a folder, S3, SFTP or FTP, and add your own tools with small plugins.
 
 Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
 [sqlx](https://github.com/launchbadge/sqlx) for the server databases,
@@ -14,6 +14,7 @@ Built with [egui/eframe](https://github.com/emilk/egui) for the UI,
 [duckdb-rs](https://github.com/duckdb/duckdb-rs) for DuckDB,
 [redis-rs](https://github.com/redis-rs/redis-rs) for Redis and the official
 [MongoDB Rust driver](https://github.com/mongodb/mongo-rust-driver).
+Plugins are written in [Rhai](https://rhai.rs).
 
 Made by [ptkrisnaanggara](https://github.com/ptkrisnaanggara). Free and open
 source under the [MIT License](LICENSE).
@@ -268,6 +269,44 @@ On macOS, Ctrl is Cmd.
 |---|---|
 | ![The Backups page: two scheduled jobs and the recent runs, each with Restore](docs/screenshots/backups.png) | ![The New Backup window with S3 chosen: bucket, region, folder, keys, schedule and retention](docs/screenshots/backup-s3.png) |
 
+**Plugins**
+
+Plugins are small [Rhai](https://rhai.rs) scripts. They add four kinds of
+things:
+
+- *Actions* in the grid's right-click menu, under *Plugin Actions*, for a
+  cell, its row or the loaded rows. An action can copy text, open SQL in a
+  new query tab (it does not run until you click Run), or stage edits and
+  new rows. Staged changes go through *Review Changes* like your own.
+- *Formatters* that change how a column's values look: right-click the
+  column header and pick one under *Display as*. Editing, copying and
+  exporting still use the stored value.
+- *Export formats* added to the Export dialog.
+- *Snippets*: query templates offered by autocomplete when you type their
+  trigger, and listed in the query toolbar's *Snippets* menu.
+
+Four plugins are built in, and each can be turned off on the welcome
+screen's *Plugins* page:
+
+- *Data Tools*: copy a value as a SQL literal, change case, trim spaces,
+  copy rows as JSON or INSERT statements, open an UPDATE for a row, add 10
+  sample rows.
+- *Value Formatters*: Unix time as a date, Base64 decoded, pretty JSON,
+  bytes as a size, numbers with separators, masked values.
+- *Export Formats*: Markdown, HTML, XML and TSV.
+- *SQL Snippets*: `sel`, `cnt`, `dup`, `recent`, `join`, `upd` and `cte`.
+
+Scripts run in a sandbox: no files, no network, no other programs and no
+direct access to the database, with a cap on how much work one call may
+do. *Install from Folder…* adds your own; [PLUGINS.md](PLUGINS.md)
+explains how to write one, and
+[`examples/plugins/starter`](examples/plugins/starter) has one of each kind
+to copy.
+
+| The Plugins page | Plugin actions in the grid |
+|---|---|
+| ![The Plugins page: Data Tools, Value Formatters, Export Formats and SQL Snippets, each with an on/off switch; Value Formatters expanded to list its six formatters](docs/screenshots/plugins.png) | ![Right-clicking a cell opens Plugin Actions, grouped into Cell, Row and Table actions; the email column is shown masked by a formatter](docs/screenshots/plugin-actions.png) |
+
 ## Build and run
 
 Requires a recent stable Rust toolchain and a C++ compiler: DuckDB is
@@ -332,8 +371,10 @@ Actions*) and the release workflow signs and notarizes automatically:
 
 Saved connections live in a JSON file in your platform's config directory
 (for example `~/.config/tablerustin/connections.json` on Linux), next to
-`groups.json` (which groups are folded), `backups.json` (backup jobs) and
-`backup_log.json` (their runs). Set
+`groups.json` (which groups are folded), `backups.json` (backup jobs),
+`backup_log.json` (their runs), `plugins.json` (plugins turned off and the
+formatter chosen for each column) and the `plugins/` folder with the
+plugins you installed. Set
 `TABLERUSTIN_CONFIG_DIR` to use another directory.
 
 Passwords, SSH passwords, key passphrases and S3 secret keys are encrypted
@@ -425,9 +466,14 @@ cargo test
 | `src/backup/storage.rs` | Destinations: local folder, S3, SFTP, FTP |
 | `src/backup/jobs.rs` | Backup jobs, schedules, the run log and the scheduler |
 | `src/backup/service.rs` | Installing the background service on Linux, macOS and Windows |
+| `src/plugins.rs` | Plugins: manifests, the Rhai sandbox and its helper functions, calling actions, formatters and exporters |
+| `plugins/` | The built-in plugins, compiled into the app |
+| `examples/plugins/starter/` | An example plugin with one of each kind |
+| `PLUGINS.md` | How to write a plugin |
 | `src/app/` | The GUI: welcome screen, workspace, table and query tabs |
 | `src/app/redis_ws.rs`, `src/app/mongo_ws.rs` | The Redis and MongoDB workspaces |
 | `src/app/theme.rs` | Light and dark palettes, fonts, and the shared widgets (segmented control, toolbar buttons, sidebar rows, dialogs) |
+| `src/app/plugins_ui.rs` | The Plugins page and the plugin registry the GUI shares |
 | `src/app/about.rs` | The About window: author, license, terms and privacy, acknowledgements (F1) |
 | `src/app/icons.rs` | The line icons, drawn with vector strokes (no icon font or emoji) |
 | `assets/fonts/` | Inter and JetBrains Mono, embedded in the binary |

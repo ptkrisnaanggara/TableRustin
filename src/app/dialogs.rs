@@ -158,7 +158,33 @@ pub struct ExportDialog {
     pub name: String,
     pub source: ExportSource,
     pub format: Format,
+    /// A plugin export format, used instead of `format` when set.
+    pub plugin: Option<PluginFormat>,
     pub path: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct PluginFormat {
+    pub plugin: usize,
+    pub function: String,
+    pub title: String,
+    pub extension: String,
+}
+
+impl ExportDialog {
+    fn extension(&self) -> String {
+        match &self.plugin {
+            Some(p) => p.extension.clone(),
+            None => self.format.extension().to_string(),
+        }
+    }
+
+    fn format_label(&self) -> String {
+        match &self.plugin {
+            Some(p) => p.title.clone(),
+            None => self.format.label().to_string(),
+        }
+    }
 }
 
 impl ExportDialog {
@@ -169,6 +195,7 @@ impl ExportDialog {
             name: name.to_string(),
             source,
             format,
+            plugin: None,
         }
     }
 }
@@ -669,21 +696,63 @@ impl Dialog {
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Format").color(theme::secondary(ui)));
-                        let before = ex.format;
-                        let opts: Vec<(Format, &str)> =
-                            Format::ALL.iter().map(|f| (*f, f.label())).collect();
-                        theme::segmented(ui, &mut ex.format, &opts);
-                        if before != ex.format {
-                            if let Some(stem) =
-                                ex.path.strip_suffix(&format!(".{}", before.extension()))
-                            {
-                                ex.path = format!("{stem}.{}", ex.format.extension());
+                        let before = ex.extension();
+                        let reg = super::plugins_ui::read();
+                        let extra: Vec<PluginFormat> = reg
+                            .exporters()
+                            .into_iter()
+                            .map(|x| PluginFormat {
+                                plugin: x.plugin,
+                                function: x.item.function.clone(),
+                                title: x.item.title.clone(),
+                                extension: x.item.extension.clone(),
+                            })
+                            .collect();
+                        drop(reg);
+                        egui::ComboBox::from_id_salt("export-format")
+                            .width(230.0)
+                            .selected_text(ex.format_label())
+                            .show_ui(ui, |ui| {
+                                for f in Format::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            ex.plugin.is_none() && ex.format == f,
+                                            f.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        ex.format = f;
+                                        ex.plugin = None;
+                                    }
+                                }
+                                if !extra.is_empty() {
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("From plugins")
+                                            .size(11.0)
+                                            .color(theme::pal(ui).tertiary),
+                                    );
+                                }
+                                for x in extra {
+                                    let on = ex.plugin.as_ref() == Some(&x);
+                                    if ui.selectable_label(on, &x.title).clicked() {
+                                        ex.plugin = Some(x);
+                                    }
+                                }
+                            });
+                        let after = ex.extension();
+                        if before != after {
+                            if let Some(stem) = ex.path.strip_suffix(&format!(".{before}")) {
+                                ex.path = format!("{stem}.{after}");
                             }
                         }
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("File").color(theme::secondary(ui)));
-                        let filter = vec![(ex.format.label(), vec![ex.format.extension()])];
+                        let filter = vec![(
+                            super::pick::intern(&ex.format_label()),
+                            vec![super::pick::intern(&ex.extension())],
+                        )];
                         super::pick::path_field(
                             ui,
                             "export-path",
@@ -697,6 +766,10 @@ impl Dialog {
                         state.running = true;
                         state.error = None;
                         let (db, format) = (db.clone(), ex.format);
+                        let plugin = ex.plugin.as_ref().and_then(|p| {
+                            let script = super::plugins_ui::read().script(p.plugin)?.clone();
+                            Some((script, p.function.clone()))
+                        });
                         let path = tablerustin::ssh::expand_home(ex.path.trim());
                         let source = match &ex.source {
                             ExportSource::Table {
@@ -733,7 +806,20 @@ impl Dialog {
                                         (TableRef::new(None, &name), columns, rows)
                                     }
                                 };
-                                let text = export::render(format, db.kind, &table, &columns, &rows);
+                                let text = match &plugin {
+                                    Some((script, function)) => script.export(
+                                        function,
+                                        &tablerustin::plugins::Context {
+                                            kind: db.kind,
+                                            table: &table,
+                                            columns: &columns,
+                                            rows: &rows,
+                                            keys: &[],
+                                            selected: None,
+                                        },
+                                    )?,
+                                    None => export::render(format, db.kind, &table, &columns, &rows),
+                                };
                                 if let Some(dir) =
                                     path.parent().filter(|d| !d.as_os_str().is_empty())
                                 {

@@ -1,6 +1,6 @@
 # Terms of Use and Privacy
 
-Last updated: 20 December 2026
+Last updated: 21 December 2026
 
 TableRustin is a free, open-source desktop database client made by
 **ptkrisnaanggara**. These terms explain what you can expect from it and
@@ -29,6 +29,11 @@ real data.
   you need, especially for production.
 - Test that your backups can be restored. A backup that has never been
   restored is not proven.
+- Plugins you install are written by their authors, not by TableRustin.
+  They run in a sandbox without access to your files, the network or your
+  databases, but they can still suggest wrong SQL or edits. Install only
+  plugins you trust, and check what they stage in *Review changes* before
+  you commit.
 - You are responsible for having permission to access the databases,
   servers and storage you connect to, and for following the rules that
   apply to the data in them.
@@ -52,7 +57,8 @@ your data.
   (S3-compatible storage, SFTP or FTP servers). Nothing is sent to the
   author or to any other service.
 - **Stored on your computer only:** saved connections, groups, query
-  history, saved queries, backup jobs and the backup log. They are kept in
+  history, saved queries, backup jobs, the backup log, installed plugins
+  and plugin settings. They are kept in
   TableRustin's settings folder (see *Where settings are stored* in the
   README).
 - **Passwords and keys** you save (database, SSH and backup destination

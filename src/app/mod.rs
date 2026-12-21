@@ -9,6 +9,7 @@ mod grid;
 mod icons;
 mod mongo_ws;
 mod pick;
+mod plugins_ui;
 mod query_tab;
 mod redis_ws;
 mod table_tab;

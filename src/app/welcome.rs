@@ -71,12 +71,14 @@ impl ConnectionForm {
 pub enum Page {
     Connections,
     Backups,
+    Plugins,
 }
 
 pub struct Welcome {
     pub store: ConnectionStore,
     pub page: Page,
     pub backups: super::backups::BackupsPage,
+    pub plugins: super::plugins_ui::PluginsPage,
     pub form: Option<ConnectionForm>,
     pub connecting: Option<String>,
     pub error: Option<String>,
@@ -107,6 +109,7 @@ impl Welcome {
             store,
             page: Page::Connections,
             backups: super::backups::BackupsPage::new(),
+            plugins: Default::default(),
             form: None,
             connecting: None,
             error: None,
@@ -155,6 +158,7 @@ impl Welcome {
             .show(ui, |ui| match self.page {
                 Page::Connections => action = self.list_ui(ui),
                 Page::Backups => self.backups.ui(ui, worker, &self.store, scheduling_here),
+                Page::Plugins => self.plugins.ui(ui),
             });
 
         if let Some(a) = self.form_ui(ui.ctx()) {
@@ -225,6 +229,22 @@ impl Welcome {
         if theme::sidebar_row(ui, Icon::Download, &label, self.page == Page::Backups, 0.0).clicked()
         {
             self.page = Page::Backups;
+        }
+        let n = super::plugins_ui::read()
+            .plugins
+            .iter()
+            .filter(|p| p.active())
+            .count();
+        if theme::sidebar_row(
+            ui,
+            Icon::Puzzle,
+            &format!("Plugins ({n})"),
+            self.page == Page::Plugins,
+            0.0,
+        )
+        .clicked()
+        {
+            self.page = Page::Plugins;
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             let mut pref = ui.ctx().options(|o| o.theme_preference);

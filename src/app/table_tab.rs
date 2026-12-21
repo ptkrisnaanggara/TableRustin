@@ -16,7 +16,8 @@ use super::dialogs::{
 };
 use super::grid::{self, ROW_HEIGHT};
 use super::icons::{self, Icon};
-use super::{err_text, theme, Event, Structure, TableLoad, Worker};
+use super::{err_text, plugins_ui, theme, Event, Structure, TableLoad, Worker};
+use tablerustin::plugins;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -70,6 +71,10 @@ pub struct TableTab {
     show_review: bool,
     committing: bool,
     pub status: Option<String>,
+    /// SQL a plugin asked to open in a new query tab.
+    pub open_query: Option<String>,
+    /// Formatted values by (column, raw value), for plugin formatters.
+    shown: std::collections::HashMap<(usize, String), Option<String>>,
 
     structure: Option<Structure>,
     structure_loading: bool,
@@ -111,6 +116,8 @@ impl TableTab {
             show_review: false,
             committing: false,
             status: None,
+            open_query: None,
+            shown: Default::default(),
             structure: None,
             structure_loading: false,
             structure_error: None,
@@ -967,6 +974,20 @@ impl TableTab {
             .collect();
         let total = self.total_rows();
         let loaded = self.loaded_rows();
+        let kind = self.kind;
+        // The plugin formatter chosen for each column, as (plugin, function).
+        let formats: Vec<Option<(usize, String)>> = {
+            let reg = plugins_ui::read();
+            (0..names.len())
+                .map(|c| {
+                    reg.column_format(&self.format_key(c))
+                        .map(|(p, f)| (p, f.function.clone()))
+                })
+                .collect()
+        };
+        if self.shown.len() > 50_000 {
+            self.shown.clear();
+        }
 
         let mut builder = TableBuilder::new(ui)
             // Column widths are remembered by this id, so it names the table
@@ -1038,6 +1059,10 @@ impl TableTab {
                         if resp.clicked() {
                             sort_click = Some(n.clone());
                         }
+                        let current = formats[i].as_ref().map(|(p, f)| (*p, f.clone()));
+                        resp.context_menu(|ui| {
+                            column_menu(ui, i, n, current.as_ref(), &mut actions)
+                        });
                     });
                 }
             })
@@ -1115,6 +1140,26 @@ impl TableTab {
                                         actions.push(CellAction::CommitEdit);
                                     }
                                 }
+                            } else if let (Some(Some(raw)), Some((plugin, function))) =
+                                (self.value(r, c), formats.get(c).and_then(Option::as_ref))
+                            {
+                                let shown = self
+                                    .shown
+                                    .entry((c, raw.clone()))
+                                    .or_insert_with(|| {
+                                        let reg = plugins_ui::read();
+                                        reg.script(*plugin).and_then(|s| {
+                                            s.format(kind, function, &raw).ok().flatten()
+                                        })
+                                    })
+                                    .clone();
+                                match shown {
+                                    Some(text) => {
+                                        grid::formatted_label(ui, &text)
+                                            .on_hover_text(grid::preview(&raw));
+                                    }
+                                    None => grid::cell_label(ui, Some(&Some(raw))),
+                                }
                             } else {
                                 grid::cell_label(ui, self.value(r, c).as_ref());
                             }
@@ -1166,6 +1211,15 @@ impl TableTab {
                 }
                 CellAction::Delete(r) => self.toggle_delete(r),
                 CellAction::Duplicate(r) => self.add_row(Some(r)),
+                CellAction::Plugin(plugin, function, target, r, c) => {
+                    self.run_plugin(ui.ctx(), plugin, &function, target, r, c)
+                }
+                CellAction::Display(c, choice) => {
+                    let key = self.format_key(c);
+                    plugins_ui::write()
+                        .set_column_format(&key, choice.as_ref().map(|(p, f)| (*p, f.as_str())));
+                    self.shown.clear();
+                }
                 CellAction::FilterBy(col, value) => {
                     self.filters.retain(|f| f.column != col);
                     self.add_filter(Some(col), Some(value));
@@ -1213,6 +1267,7 @@ impl TableTab {
             ));
             ui.close();
         }
+        self.plugin_menu(ui, r, c, is_new, actions);
         if self.read_only {
             return;
         }
@@ -1251,6 +1306,153 @@ impl TableTab {
             actions.push(CellAction::Delete(r));
             ui.close();
         }
+    }
+
+    /// Plugin actions for the cell, its row and the loaded rows.
+    fn plugin_menu(
+        &self,
+        ui: &mut egui::Ui,
+        r: usize,
+        c: usize,
+        is_new: bool,
+        actions: &mut Vec<CellAction>,
+    ) {
+        let reg = plugins_ui::read();
+        let mut groups = Vec::new();
+        if !is_new {
+            groups.push(("Cell", reg.actions(plugins::Target::Cell)));
+            groups.push(("Row", reg.actions(plugins::Target::Row)));
+        }
+        groups.push(("Table", reg.actions(plugins::Target::Table)));
+        if groups.iter().all(|(_, a)| a.is_empty()) {
+            return;
+        }
+        ui.separator();
+        ui.menu_button("Plugin Actions", |ui| {
+            ui.set_min_width(220.0);
+            let mut first = true;
+            for (label, list) in &groups {
+                if list.is_empty() {
+                    continue;
+                }
+                if !first {
+                    ui.separator();
+                }
+                first = false;
+                ui.label(
+                    RichText::new(*label)
+                        .size(11.0)
+                        .color(theme::pal(ui).tertiary),
+                );
+                for a in list {
+                    let target = a.item.target;
+                    if ui.button(&a.item.title).clicked() {
+                        actions.push(CellAction::Plugin(
+                            a.plugin,
+                            a.item.function.clone(),
+                            target,
+                            r,
+                            c,
+                        ));
+                        ui.close();
+                    }
+                }
+            }
+        });
+    }
+
+    /// The key a column's formatter is saved under.
+    fn format_key(&self, c: usize) -> String {
+        let column = self.column_names().get(c).cloned().unwrap_or_default();
+        format!(
+            "{}.{}.{}",
+            self.table.schema.as_deref().unwrap_or(""),
+            self.table.name,
+            column
+        )
+    }
+
+    /// Runs a plugin action and applies what it returned: text to copy, SQL
+    /// to open, or edits and rows staged for Review Changes.
+    fn run_plugin(
+        &mut self,
+        ctx: &egui::Context,
+        plugin: usize,
+        function: &str,
+        target: plugins::Target,
+        r: usize,
+        c: usize,
+    ) {
+        let names = self.column_names();
+        let loaded = self.loaded_rows();
+        let rows: Vec<Vec<Cell>> = (0..loaded)
+            .map(|r| {
+                (0..names.len())
+                    .map(|c| self.value(r, c).flatten())
+                    .collect()
+            })
+            .collect();
+        let selected = (target != plugins::Target::Table && r < loaded).then_some((r, c));
+        let keys: Vec<String> = self
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| c.name.clone())
+            .collect();
+        let result = {
+            let reg = plugins_ui::read();
+            let Some(script) = reg.script(plugin) else {
+                return;
+            };
+            script.action(
+                function,
+                &plugins::Context {
+                    kind: self.kind,
+                    table: &self.table,
+                    columns: &names,
+                    rows: &rows,
+                    keys: &keys,
+                    selected,
+                },
+            )
+        };
+        let out = match result {
+            Ok(o) => o,
+            Err(e) => {
+                self.status = Some(format!("Plugin error: {e:#}"));
+                return;
+            }
+        };
+        let mut said = Vec::new();
+        if let Some(text) = out.copy {
+            ctx.copy_text(text);
+            said.push("Copied to the clipboard.".to_string());
+        }
+        if let Some(sql) = out.query {
+            self.open_query = Some(sql);
+        }
+        let staged = out.edits.len() + out.new_rows.len();
+        if staged > 0 && self.read_only {
+            self.status =
+                Some("This table is read-only, so the plugin's changes were not applied.".into());
+            return;
+        }
+        for e in out.edits {
+            if e.row < loaded && e.column < names.len() {
+                self.set_value(e.row, e.column, e.value);
+            }
+        }
+        for row in out.new_rows {
+            self.inserted.push(row);
+        }
+        if staged > 0 {
+            said.push(format!(
+                "Staged {staged} change(s). Review them before you commit."
+            ));
+        }
+        self.status = out
+            .message
+            .or_else(|| (!said.is_empty()).then(|| said.join(" ")));
     }
 
     fn details(&mut self, ui: &mut egui::Ui) {
@@ -1588,6 +1790,53 @@ enum CellAction {
     Delete(usize),
     Duplicate(usize),
     FilterBy(String, Cell),
+    /// Run a plugin action: (plugin, function, target, cell).
+    Plugin(usize, String, plugins::Target, usize, usize),
+    /// Pick a plugin formatter for a column, or `None` for the raw value.
+    Display(usize, Option<(usize, String)>),
+}
+
+/// The right-click menu of a column header: how to display its values.
+fn column_menu(
+    ui: &mut egui::Ui,
+    col: usize,
+    name: &str,
+    current: Option<&(usize, String)>,
+    actions: &mut Vec<CellAction>,
+) {
+    ui.set_min_width(200.0);
+    if ui.button("Copy column name").clicked() {
+        ui.ctx().copy_text(name.to_string());
+        ui.close();
+    }
+    let reg = plugins_ui::read();
+    let formatters = reg.formatters();
+    if formatters.is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.label(
+        RichText::new("Display as")
+            .size(11.0)
+            .color(theme::pal(ui).tertiary),
+    );
+    if ui
+        .selectable_label(current.is_none(), "Raw value")
+        .clicked()
+    {
+        actions.push(CellAction::Display(col, None));
+        ui.close();
+    }
+    for f in formatters {
+        let on = current.is_some_and(|(p, func)| *p == f.plugin && *func == f.item.function);
+        if ui.selectable_label(on, &f.item.title).clicked() {
+            actions.push(CellAction::Display(
+                col,
+                Some((f.plugin, f.item.function.clone())),
+            ));
+            ui.close();
+        }
+    }
 }
 
 #[cfg(test)]

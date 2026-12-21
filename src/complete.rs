@@ -122,6 +122,8 @@ pub enum ItemKind {
     Table,
     Schema,
     Keyword,
+    /// A plugin snippet: `text` is its trigger.
+    Snippet,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

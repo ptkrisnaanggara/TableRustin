@@ -147,3 +147,33 @@ pub fn path_field(
     });
     changed
 }
+
+/// A button that opens a native folder dialog. Returns the folder on the
+/// frame after the user picks one.
+pub fn folder_button(ui: &mut egui::Ui, id_salt: &str, label: &str, title: &str) -> Option<String> {
+    let id = ui.make_persistent_id(("pick-button", id_salt));
+    let picked = DONE
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|m| m.remove(&id))
+        .flatten();
+    let waiting = OPEN.lock().unwrap().is_some();
+    if ui.add_enabled(!waiting, egui::Button::new(label)).clicked() {
+        start(ui.ctx(), id, title, "", Mode::Folder);
+    }
+    picked
+}
+
+/// Keeps a string for the life of the program, once per distinct value, for
+/// file filters built from plugin data.
+pub fn intern(s: &str) -> &'static str {
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if let Some(found) = seen.iter().find(|x| **x == s) {
+        return found;
+    }
+    let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+    seen.push(leaked);
+    leaked
+}

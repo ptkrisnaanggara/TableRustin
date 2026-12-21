@@ -1,0 +1,25 @@
+id = "export-formats"
+name = "Export Formats"
+version = "1.0.0"
+author = "ptkrisnaanggara"
+description = "Export rows as a Markdown table, an HTML page, XML or tab-separated values."
+
+[[exporter]]
+title = "Markdown"
+extension = "md"
+function = "markdown"
+
+[[exporter]]
+title = "HTML"
+extension = "html"
+function = "html"
+
+[[exporter]]
+title = "XML"
+extension = "xml"
+function = "xml"
+
+[[exporter]]
+title = "TSV"
+extension = "tsv"
+function = "tsv"

@@ -1,0 +1,40 @@
+id = "sql-snippets"
+name = "SQL Snippets"
+version = "1.0.0"
+author = "ptkrisnaanggara"
+description = "Templates for everyday queries. Type the trigger in the SQL editor, or pick one from the Snippets menu."
+
+[[snippet]]
+trigger = "sel"
+title = "Select first rows"
+body = "SELECT *\nFROM table_name\nLIMIT 100;"
+
+[[snippet]]
+trigger = "cnt"
+title = "Count by column"
+body = "SELECT column_name, COUNT(*) AS total\nFROM table_name\nGROUP BY column_name\nORDER BY total DESC;"
+
+[[snippet]]
+trigger = "dup"
+title = "Find duplicates"
+body = "SELECT column_name, COUNT(*) AS copies\nFROM table_name\nGROUP BY column_name\nHAVING COUNT(*) > 1\nORDER BY copies DESC;"
+
+[[snippet]]
+trigger = "recent"
+title = "Most recent rows"
+body = "SELECT *\nFROM table_name\nORDER BY created_at DESC\nLIMIT 50;"
+
+[[snippet]]
+trigger = "join"
+title = "Join two tables"
+body = "SELECT a.*, b.*\nFROM table_a AS a\nJOIN table_b AS b ON b.a_id = a.id\nLIMIT 100;"
+
+[[snippet]]
+trigger = "upd"
+title = "Update with a condition"
+body = "UPDATE table_name\nSET column_name = 'value'\nWHERE id = 1;"
+
+[[snippet]]
+trigger = "cte"
+title = "Common table expression"
+body = "WITH recent AS (\n    SELECT *\n    FROM table_name\n    WHERE created_at > CURRENT_DATE - 7\n)\nSELECT *\nFROM recent;"

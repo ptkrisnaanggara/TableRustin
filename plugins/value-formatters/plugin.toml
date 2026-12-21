@@ -1,0 +1,29 @@
+id = "value-formatters"
+name = "Value Formatters"
+version = "1.0.0"
+author = "ptkrisnaanggara"
+description = "Show timestamps as dates, decode Base64, pretty-print JSON and more. Pick one from a column header's menu."
+
+[[formatter]]
+title = "Unix Time as Date"
+function = "unix_time"
+
+[[formatter]]
+title = "Base64 Decoded"
+function = "base64"
+
+[[formatter]]
+title = "Pretty JSON"
+function = "json"
+
+[[formatter]]
+title = "Bytes as Size"
+function = "bytes"
+
+[[formatter]]
+title = "Number with Separators"
+function = "thousands"
+
+[[formatter]]
+title = "Masked"
+function = "masked"

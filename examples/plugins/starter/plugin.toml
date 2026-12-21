@@ -1,0 +1,32 @@
+# A starter plugin that shows each kind of contribution once.
+# Copy this folder, change the id, and install it from Plugins → Install from Folder…
+
+id = "starter"
+name = "Starter Plugin"
+version = "1.0.0"
+author = "Your Name"
+description = "An example with one action, one formatter, one export format and one snippet."
+
+# Shown in the grid's right-click menu under Plugin Actions.
+# target is "cell", "row" or "table".
+[[action]]
+title = "Make a URL Slug"
+target = "cell"
+function = "slugify"
+
+# Shown in a column header's right-click menu under Display as.
+[[formatter]]
+title = "Text Length"
+function = "length"
+
+# Shown in the Export dialog's Format list.
+[[exporter]]
+title = "CSV with Semicolons"
+extension = "csv"
+function = "semicolon_csv"
+
+# Offered by autocomplete when you type the trigger, and in the Snippets menu.
+[[snippet]]
+trigger = "today"
+title = "Rows created today"
+body = "SELECT *\nFROM table_name\nWHERE created_at >= CURRENT_DATE;"

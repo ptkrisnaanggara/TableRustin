@@ -32,6 +32,18 @@ pub fn cell_label(ui: &mut egui::Ui, value: Option<&Cell>) {
     ui.add(egui::Label::new(text).truncate().selectable(false));
 }
 
+/// A value shown through a plugin formatter, tinted so it reads as display
+/// only. Hover shows the stored value.
+pub fn formatted_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = super::theme::pal(ui);
+    ui.add(
+        egui::Label::new(RichText::new(preview(text)).color(p.accent))
+            .truncate()
+            .selectable(false)
+            .sense(egui::Sense::hover()),
+    )
+}
+
 /// Starting column width from the header and the first rows' content.
 pub fn initial_width(header: &str, rows: &[Vec<Cell>], col: usize) -> f32 {
     let longest = rows

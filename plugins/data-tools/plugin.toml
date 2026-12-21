@@ -1,0 +1,55 @@
+id = "data-tools"
+name = "Data Tools"
+version = "1.0.0"
+author = "ptkrisnaanggara"
+description = "Copy rows as JSON or SQL, open an UPDATE in the editor, clean up text and add sample rows."
+
+[[action]]
+title = "Copy Value as SQL Literal"
+target = "cell"
+function = "copy_literal"
+
+[[action]]
+title = "Change Case to UPPER"
+target = "cell"
+function = "upper_case"
+
+[[action]]
+title = "Change Case to lower"
+target = "cell"
+function = "lower_case"
+
+[[action]]
+title = "Trim Spaces in Column"
+target = "cell"
+function = "trim_column"
+
+[[action]]
+title = "Copy Row as JSON"
+target = "row"
+function = "copy_row_json"
+
+[[action]]
+title = "Copy Row as INSERT"
+target = "row"
+function = "copy_insert"
+
+[[action]]
+title = "Open UPDATE in Editor"
+target = "row"
+function = "open_update"
+
+[[action]]
+title = "Copy Loaded Rows as JSON"
+target = "table"
+function = "copy_rows_json"
+
+[[action]]
+title = "Copy Loaded Rows as INSERT"
+target = "table"
+function = "copy_rows_insert"
+
+[[action]]
+title = "Add 10 Sample Rows"
+target = "table"
+function = "sample_rows"

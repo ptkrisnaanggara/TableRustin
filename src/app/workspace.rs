@@ -354,6 +354,7 @@ impl Workspace {
                 self.sidebar(ui, worker);
             });
         let mut request: Option<Dialog> = None;
+        let mut open_query: Option<String> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.content))
             .show(ui, |ui| {
@@ -376,6 +377,9 @@ impl Workspace {
                         if let Some(d) = t.request.take() {
                             request = Some(d);
                         }
+                        if let Some(sql) = t.open_query.take() {
+                            open_query = Some(sql);
+                        }
                     }
                     Some(Tab::Query(q)) => {
                         let name = self.cfg.display_name();
@@ -397,6 +401,9 @@ impl Workspace {
             });
         if let Some(d) = request {
             self.open_dialog(d);
+        }
+        if let Some(sql) = open_query {
+            self.new_query(sql);
         }
         self.closing_window(ui.ctx());
         if let Some(dialog) = &mut self.dialog {
