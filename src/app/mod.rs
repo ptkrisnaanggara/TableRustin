@@ -7,11 +7,14 @@ mod chrome;
 mod dialogs;
 mod grid;
 mod icons;
+mod keymap;
 mod mongo_ws;
+mod palette;
 mod pick;
 mod plugins_ui;
 mod query_tab;
 mod redis_ws;
+mod shortcuts_ui;
 mod table_tab;
 mod theme;
 mod welcome;
@@ -166,6 +169,7 @@ pub struct TableRustinApp {
     worker: Worker,
     welcome: Welcome,
     about: about::About,
+    shortcuts: shortcuts_ui::Shortcuts,
     workspace: Option<Session>,
     /// Held while this window runs scheduled backups, because no
     /// background service is running.
@@ -212,6 +216,7 @@ impl TableRustinApp {
             worker: Worker::new(cc.egui_ctx.clone()),
             welcome,
             about: about::About::default(),
+            shortcuts: shortcuts_ui::Shortcuts::default(),
             workspace: None,
             scheduler: None,
             next_tick: std::time::Instant::now() + std::time::Duration::from_secs(5),
@@ -325,14 +330,39 @@ impl TableRustinApp {
     }
 }
 
+impl TableRustinApp {
+    /// Keys that work everywhere: shortcuts list, quit, full screen.
+    fn app_shortcuts(&mut self, ctx: &egui::Context) {
+        use keymap::{pressed, Action as K};
+        keymap::block(self.about.open || self.shortcuts.open);
+        if ctx.input_mut(|i| pressed(i, K::Keymap)) {
+            self.shortcuts.show();
+        }
+        if ctx.input_mut(|i| pressed(i, K::Fullscreen)) {
+            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        }
+        if ctx.input_mut(|i| pressed(i, K::Quit)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
 impl eframe::App for TableRustinApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.schedule_tick(ui.ctx());
+        self.app_shortcuts(ui.ctx());
         if std::mem::take(&mut self.welcome.show_about) {
             self.about.show();
         }
+        if std::mem::take(&mut self.welcome.show_shortcuts) {
+            self.shortcuts.show();
+        }
         self.about.ui(ui.ctx());
+        self.shortcuts.ui(ui.ctx());
+        // Keys go to the window in front, not to what is behind it.
+        keymap::block(self.about.open || self.shortcuts.open);
 
         if let Some(session) = &mut self.workspace {
             // (reconnect with another database, disconnected)

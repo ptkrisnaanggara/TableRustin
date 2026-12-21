@@ -100,6 +100,9 @@ pub const RADIUS: u8 = 6;
 
 pub fn apply(ctx: &egui::Context) {
     install_fonts(ctx);
+    // Cmd+= / Cmd+- size the SQL editor font and Cmd+0 hides the sidebar,
+    // as in TablePlus, so they do not zoom the whole window.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.style_mut_of(egui::Theme::Light, |s| style(s, &LIGHT, false));
     ctx.style_mut_of(egui::Theme::Dark, |s| style(s, &DARK, true));
 }

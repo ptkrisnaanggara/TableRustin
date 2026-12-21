@@ -58,6 +58,25 @@ pub struct QueryTab {
     save_name: Option<String>,
     /// Text of the last run, recorded in the history when it finishes.
     last_run: Option<String>,
+    /// Run everything on the next frame (e.g. the process list).
+    pub run_now: bool,
+    /// The file this query was opened from or saved to.
+    pub file: Option<String>,
+    /// The editor's selection last frame, as sorted char indices.
+    sel_range: Option<(usize, usize)>,
+    /// A selection to set on the next frame; `true` also focuses the editor.
+    select_range: Option<(usize, usize, bool)>,
+    /// Scroll the editor so that this char index shows.
+    scroll_to_char: Option<usize>,
+    find: Option<FindBar>,
+}
+
+#[derive(Default)]
+struct FindBar {
+    query: String,
+    replace: String,
+    show_replace: bool,
+    focus: bool,
 }
 
 impl QueryTab {
@@ -85,6 +104,12 @@ impl QueryTab {
             history_filter: String::new(),
             save_name: None,
             last_run: None,
+            run_now: false,
+            file: None,
+            sel_range: None,
+            select_range: None,
+            scroll_to_char: None,
+            find: None,
         }
     }
 
@@ -206,12 +231,19 @@ impl QueryTab {
         wrote
     }
 
-    fn run(&mut self, worker: &Worker, db: &Arc<Database>, safe_mode: SafeMode) {
-        let text = self
-            .selection
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| self.sql.clone());
+    /// Runs the selection; without one, everything (`all`) or the
+    /// statement under the cursor.
+    fn run(&mut self, worker: &Worker, db: &Arc<Database>, safe_mode: SafeMode, all: bool) {
+        let selected = self.selection.clone().filter(|s| !s.trim().is_empty());
+        let text = match selected {
+            Some(t) => t,
+            None if all => self.sql.clone(),
+            None => {
+                let cursor = self.last_cursor.unwrap_or(self.sql.chars().count());
+                tablerustin::editing::statement_at(self.kind, &self.sql, cursor)
+                    .unwrap_or_else(|| self.sql.clone())
+            }
+        };
         let statements = sql::split_statements(self.kind, &text);
         if statements.is_empty() {
             return;
@@ -244,6 +276,266 @@ impl QueryTab {
         });
     }
 
+    /// The editor commands that change text, font, find or files.
+    fn editor_keys(&mut self, ctx: &egui::Context, key: &dyn Fn(super::keymap::Action) -> bool) {
+        use super::keymap::Action as K;
+        use tablerustin::editing;
+        if key(K::Uglify) {
+            self.transform(editing::uglify);
+        }
+        let line = key(K::LineComment);
+        let block = key(K::BlockComment);
+        if line || block {
+            let cursor = self.last_cursor.unwrap_or(0);
+            let (a, b) = self.sel_range.unwrap_or((cursor, cursor));
+            let (text, a, b) = if line {
+                editing::toggle_line_comment(&self.sql, a, b)
+            } else {
+                editing::toggle_block_comment(&self.sql, a, b)
+            };
+            self.sql = text;
+            self.select_range = Some((a, b, true));
+            self.completion = None;
+        }
+        let bigger = key(K::FontBigger);
+        let smaller = key(K::FontSmaller);
+        if bigger || smaller {
+            let size = editor_font(ctx) + if bigger { 1.0 } else { -1.0 };
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::unique("sql-font-size"), size.clamp(9.0, 32.0))
+            });
+        }
+        let find = key(K::Find);
+        let replace = key(K::Replace);
+        if find || replace {
+            let selected = self.selection.clone().filter(|s| !s.contains('\n'));
+            let bar = self.find.get_or_insert_with(FindBar::default);
+            if let Some(sel) = selected.filter(|s| !s.is_empty()) {
+                bar.query = sel;
+            }
+            bar.show_replace |= replace;
+            bar.focus = true;
+        }
+        if key(K::FindNext) {
+            self.find_step(true, true);
+        }
+        if key(K::FindPrevious) {
+            self.find_step(false, true);
+        }
+        let save_id = egui::Id::unique(("save-sql", self.id));
+        if key(K::SaveSql) {
+            let suggested = self.file.clone().unwrap_or_else(|| {
+                let name = self
+                    .title
+                    .trim_end_matches(".sql")
+                    .replace(['/', '\\'], "_");
+                format!("{name}.sql")
+            });
+            super::pick::request(
+                ctx,
+                save_id,
+                "Save SQL",
+                &suggested,
+                super::pick::Mode::Save(super::pick::query_files()),
+            );
+        }
+        if let Some(Some(path)) = super::pick::take(save_id) {
+            match std::fs::write(&path, &self.sql) {
+                Ok(()) => {
+                    self.title = std::path::Path::new(&path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| self.title.clone());
+                    self.status = Some(format!("Saved to {path}"));
+                    self.file = Some(path);
+                }
+                Err(e) => self.status = Some(format!("Could not save {path}: {e}")),
+            }
+        }
+        if key(K::Export) {
+            match self.outcomes.get(self.active_result).map(|o| &o.result) {
+                Some(Ok(rs)) if rs.returned_rows => {
+                    self.request = Some(Dialog::Export(ExportDialog::new(
+                        "result",
+                        ExportSource::Rows {
+                            columns: rs.columns.clone(),
+                            rows: rs.rows.clone(),
+                        },
+                    )));
+                }
+                _ => self.status = Some("Run a query that returns rows to export it.".into()),
+            }
+        }
+    }
+
+    /// Applies `f` to the selection, or to all the SQL without one.
+    fn transform(&mut self, f: fn(&str) -> String) {
+        match self.sel_range.filter(|(a, b)| a < b) {
+            Some((a, b)) => {
+                let part: String = self.sql.chars().skip(a).take(b - a).collect();
+                let new = f(&part);
+                let end = a + new.chars().count();
+                self.sql = tablerustin::editing::replace_range(&self.sql, a, b, &new);
+                self.select_range = Some((a, end, true));
+            }
+            None => self.sql = f(&self.sql),
+        }
+        self.completion = None;
+    }
+
+    /// Selects the next (or previous) match of the find text.
+    fn find_step(&mut self, forward: bool, focus_editor: bool) {
+        let Some(bar) = &self.find else {
+            return;
+        };
+        let matches = tablerustin::editing::find_all(&self.sql, &bar.query);
+        if matches.is_empty() {
+            self.status = (!bar.query.is_empty()).then(|| "No matches.".to_string());
+            return;
+        }
+        let cursor = self.last_cursor.unwrap_or(0);
+        let (a, b) = self.sel_range.unwrap_or((cursor, cursor));
+        let hit = if forward {
+            matches
+                .iter()
+                .find(|m| m.0 >= b && (m.0, m.1) != (a, b))
+                .or(matches.first())
+        } else {
+            matches.iter().rev().find(|m| m.1 <= a).or(matches.last())
+        };
+        if let Some(&(s, e)) = hit {
+            self.select_range = Some((s, e, focus_editor));
+            self.sel_range = Some((s, e));
+            self.scroll_to_char = Some(s);
+            let n = matches.iter().position(|m| *m == (s, e)).unwrap_or(0) + 1;
+            self.status = Some(format!("Match {n} of {}", matches.len()));
+        }
+    }
+
+    /// The bar above the editor for Find (Cmd+F) and Replace.
+    fn find_bar(&mut self, ui: &mut egui::Ui) {
+        use super::keymap::{self as km, Action as K};
+        let Some(bar) = &mut self.find else {
+            return;
+        };
+        let p = theme::pal(ui);
+        let mut close = false;
+        let mut step: Option<bool> = None;
+        let mut replace_one = false;
+        let mut replace_all = false;
+        let count = tablerustin::editing::find_all(&self.sql, &bar.query).len();
+        egui::Frame::new()
+            .fill(p.chrome)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut bar.query)
+                            .hint_text("Find")
+                            .desired_width(220.0),
+                    );
+                    if std::mem::take(&mut bar.focus) {
+                        r.request_focus();
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        step = Some(!ui.input(|i| i.modifiers.shift));
+                        r.request_focus();
+                    }
+                    if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(Key::Escape))
+                    {
+                        close = true;
+                    }
+                    ui.label(
+                        RichText::new(match (bar.query.is_empty(), count) {
+                            (true, _) => String::new(),
+                            (false, 0) => "No matches".into(),
+                            (false, 1) => "1 match".into(),
+                            (false, n) => format!("{n} matches"),
+                        })
+                        .size(12.0)
+                        .color(p.secondary),
+                    );
+                    if theme::icon_button(
+                        ui,
+                        Icon::ChevronUp,
+                        &km::tip("Previous", K::FindPrevious),
+                    )
+                    .clicked()
+                    {
+                        step = Some(false);
+                    }
+                    if theme::icon_button(ui, Icon::ChevronDown, &km::tip("Next", K::FindNext))
+                        .clicked()
+                    {
+                        step = Some(true);
+                    }
+                    if !bar.show_replace
+                        && theme::toolbar_button(ui, None, "Replace…", true)
+                            .on_hover_text(km::shortcut(K::Replace))
+                            .clicked()
+                    {
+                        bar.show_replace = true;
+                    }
+                    if bar.show_replace {
+                        ui.add_space(8.0);
+                        let rr = ui.add(
+                            egui::TextEdit::singleline(&mut bar.replace)
+                                .hint_text("Replace with")
+                                .desired_width(180.0),
+                        );
+                        if (rr.has_focus() || rr.lost_focus())
+                            && ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            close = true;
+                        }
+                        replace_one =
+                            theme::toolbar_button(ui, None, "Replace", count > 0).clicked();
+                        replace_all =
+                            theme::toolbar_button(ui, None, "Replace All", count > 0).clicked();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_button(ui, Icon::Close, "Close (Esc)").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        theme::hairline(ui);
+        if replace_one || replace_all {
+            let (query, with) = (bar.query.clone(), bar.replace.clone());
+            let matches = tablerustin::editing::find_all(&self.sql, &query);
+            if replace_all {
+                for (a, b) in matches.iter().rev() {
+                    self.sql = tablerustin::editing::replace_range(&self.sql, *a, *b, &with);
+                }
+                self.status = Some(format!("Replaced {} match(es).", matches.len()));
+                self.sel_range = None;
+            } else {
+                match self.sel_range.filter(|r| matches.contains(r)) {
+                    Some((a, b)) => {
+                        self.sql = tablerustin::editing::replace_range(&self.sql, a, b, &with);
+                        let end = a + with.chars().count();
+                        self.sel_range = Some((end, end));
+                        self.last_cursor = Some(end);
+                        self.find_step(true, false);
+                    }
+                    None => self.find_step(true, false),
+                }
+            }
+            self.completion = None;
+        }
+        if let Some(forward) = step {
+            self.find_step(forward, false);
+        }
+        if close {
+            self.find = None;
+            if let Some(id) = self.editor_id {
+                ui.ctx().memory_mut(|m| m.request_focus(id));
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
@@ -255,7 +547,7 @@ impl QueryTab {
         log: &mut QueryLog,
         connection: &str,
     ) {
-        use egui::{KeyboardShortcut as Ks, Modifiers as M};
+        use egui::Modifiers as M;
         // Record a finished run in the history.
         if !self.running && !self.outcomes.is_empty() {
             if let Some(text) = self.last_run.take() {
@@ -263,14 +555,18 @@ impl QueryTab {
                 let _ = log.save();
             }
         }
-        let run_key = ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::COMMAND, Key::Enter)));
-        let format_key =
-            ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::COMMAND | M::SHIFT, Key::F)));
+        use super::keymap::{self as km, pressed, Action as K};
+        let ctx = ui.ctx().clone();
+        let keys_on = !km::blocked();
+        let key = |a: K| keys_on && ctx.input_mut(|i| pressed(i, a));
+        let run_key = key(K::RunCurrent);
+        let run_all_key = key(K::RunAll) || std::mem::take(&mut self.run_now);
+        let format_key = key(K::Beautify);
+        self.editor_keys(&ctx, &key);
         let editor_focused = self
             .editor_id
             .is_some_and(|id| ui.memory(|m| m.has_focus(id)));
-        let force_complete =
-            editor_focused && ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::CTRL, Key::Space)));
+        let force_complete = editor_focused && key(K::Suggest);
         if editor_focused && self.completion.is_some() {
             let (down, up, accept, close) = ui.input_mut(|i| {
                 (
@@ -280,6 +576,8 @@ impl QueryTab {
                     i.consume_key(M::NONE, Key::Escape),
                 )
             });
+            let down = down || key(K::NextSuggestion);
+            let up = up || key(K::PreviousSuggestion);
             if let Some(c) = &mut self.completion {
                 let n = c.items.len();
                 if down {
@@ -312,19 +610,26 @@ impl QueryTab {
                     } else {
                         "Run"
                     };
-                    let run = theme::primary_button(ui, label, !self.running)
-                        .on_hover_text("Ctrl+Enter. With text selected, runs only the selection.");
+                    let run =
+                        theme::primary_button(ui, label, !self.running).on_hover_text(km::tip(
+                            "Runs the statement at the cursor, or the selection",
+                            K::RunCurrent,
+                        ));
                     if (run.clicked() || run_key) && !self.running {
-                        self.run(worker, db, safe_mode);
+                        self.run(worker, db, safe_mode, false);
+                    }
+                    let all = theme::toolbar_button(ui, None, "Run All", !self.running)
+                        .on_hover_text(km::tip("Runs every statement", K::RunAll));
+                    if (all.clicked() || run_all_key) && !self.running {
+                        self.run(worker, db, safe_mode, true);
                     }
                     ui.add_space(6.0);
                     if theme::toolbar_button(ui, Some(Icon::Wand), "Format", true)
-                        .on_hover_text("Ctrl+Shift+F")
+                        .on_hover_text(km::tip("Beautify the SQL", K::Beautify))
                         .clicked()
                         || format_key
                     {
-                        self.sql = tablerustin::format_sql(&self.sql);
-                        self.completion = None;
+                        self.transform(tablerustin::format_sql);
                     }
                     if theme::toolbar_button(ui, Some(Icon::Bookmark), "Save…", true)
                         .on_hover_text("Save this query by name")
@@ -379,7 +684,14 @@ impl QueryTab {
             self.sql = sql;
             self.completion = None;
         }
+        self.find_bar(ui);
         let kind = self.kind;
+        let font_size = editor_font(&ctx);
+        let marks: Vec<(usize, usize)> = match &self.find {
+            Some(f) => tablerustin::editing::find_all(&self.sql, &f.query),
+            None => Vec::new(),
+        };
+        let current_mark = self.sel_range.filter(|r| marks.contains(r));
         let mut editor_output = None;
         egui::Panel::top(("editor", self.id))
             .frame(
@@ -393,7 +705,8 @@ impl QueryTab {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                        let mut job = highlight(ui.visuals().dark_mode, ui.visuals().text_color(), kind, buf.as_str());
+                        let mut job = highlight(ui.visuals().dark_mode, ui.visuals().text_color(), kind, buf.as_str(), font_size);
+                        mark_matches(&mut job, buf.as_str(), &marks, current_mark, ui.visuals().dark_mode);
                         job.wrap.max_width = wrap_width;
                         ui.fonts_mut(|f| f.layout_job(job))
                     };
@@ -405,7 +718,11 @@ impl QueryTab {
                         .desired_width(f32::INFINITY)
                         .desired_rows(4)
                         .min_size(egui::vec2(0.0, ui.available_height()))
-                        .hint_text("Write SQL here. Ctrl+Enter runs it; with a selection, only the selection.")
+                        .hint_text(format!(
+                            "Write SQL here. {} runs the statement at the cursor (or the selection), {} runs everything.",
+                            km::shortcut(K::RunCurrent),
+                            km::shortcut(K::RunAll)
+                        ))
                         .layouter(&mut layouter)
                         .show(ui);
                     if output.response.has_focus() || output.cursor_range.is_some() {
@@ -413,6 +730,17 @@ impl QueryTab {
                             let range = r.as_sorted_char_range();
                             self.sql.chars().skip(range.start.0).take(range.end.0 - range.start.0).collect()
                         });
+                        self.sel_range = output.cursor_range.map(|r| {
+                            let range = r.as_sorted_char_range();
+                            (range.start.0, range.end.0)
+                        });
+                    }
+                    if let Some(c) = self.scroll_to_char.take() {
+                        let rect = output
+                            .galley
+                            .pos_from_cursor(CCursor::new(c))
+                            .translate(output.galley_pos.to_vec2());
+                        ui.scroll_to_rect(rect.expand(20.0), Some(egui::Align::Center));
                     }
                     editor_output = Some(output);
                 });
@@ -420,13 +748,22 @@ impl QueryTab {
         if let Some(output) = editor_output {
             let id = output.response.response.id;
             self.editor_id = Some(id);
-            if let Some(pos) = self.move_cursor.take() {
+            let target = self
+                .move_cursor
+                .take()
+                .map(|p| (p, p, true))
+                .or_else(|| self.select_range.take());
+            if let Some((a, b, focus)) = target {
                 let mut state = output.state.clone();
                 state
                     .cursor
-                    .set_char_range(Some(CCursorRange::one(CCursor::new(pos))));
+                    .set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
                 state.store(ui.ctx(), id);
-                ui.ctx().memory_mut(|m| m.request_focus(id));
+                self.sel_range = Some((a.min(b), a.max(b)));
+                self.last_cursor = Some(b);
+                if focus {
+                    ui.ctx().memory_mut(|m| m.request_focus(id));
+                }
             } else {
                 let cursor = output
                     .cursor_range
@@ -827,8 +1164,8 @@ fn short(sql: &str) -> String {
 }
 
 /// Colours keywords, strings, numbers and comments.
-fn highlight(dark: bool, text_color: Color32, kind: DbKind, text: &str) -> LayoutJob {
-    let font = FontId::monospace(13.0);
+fn highlight(dark: bool, text_color: Color32, kind: DbKind, text: &str, size: f32) -> LayoutJob {
+    let font = FontId::monospace(size);
     let fmt = |color: Color32| TextFormat {
         font_id: font.clone(),
         color,
@@ -907,6 +1244,68 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// The SQL editor's font size, changed with Cmd+= and Cmd+-.
+fn editor_font(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("sql-font-size")))
+        .unwrap_or(13.0)
+}
+
+/// Gives the find matches (char ranges) a background; the current one
+/// stronger.
+fn mark_matches(
+    job: &mut LayoutJob,
+    text: &str,
+    marks: &[(usize, usize)],
+    current: Option<(usize, usize)>,
+    dark: bool,
+) {
+    if marks.is_empty() {
+        return;
+    }
+    // Char index to byte offset.
+    let mut offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    offsets.push(text.len());
+    let byte = |c: usize| offsets[c.min(offsets.len() - 1)];
+    let ranges: Vec<(usize, usize, bool)> = marks
+        .iter()
+        .map(|&(a, b)| (byte(a), byte(b), Some((a, b)) == current))
+        .collect();
+    let (soft, strong) = if dark {
+        (
+            Color32::from_rgba_unmultiplied(255, 214, 10, 60),
+            Color32::from_rgba_unmultiplied(255, 159, 10, 150),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(255, 214, 10, 110),
+            Color32::from_rgba_unmultiplied(255, 159, 10, 190),
+        )
+    };
+    let mut out = Vec::new();
+    for sec in std::mem::take(&mut job.sections) {
+        let (start, end) = (sec.byte_range.start.0, sec.byte_range.end.0);
+        let mut cuts = vec![start, end];
+        for &(a, b, _) in &ranges {
+            for x in [a, b] {
+                if x > start && x < end {
+                    cuts.push(x);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let mut part = sec.clone();
+            part.byte_range = egui::text::ByteIndex(w[0])..egui::text::ByteIndex(w[1]);
+            if let Some(&(_, _, cur)) = ranges.iter().find(|(a, b, _)| w[0] >= *a && w[1] <= *b) {
+                part.format.background = if cur { strong } else { soft };
+            }
+            out.push(part);
+        }
+    }
+    job.sections = out;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,7 +1321,7 @@ mod tests {
     #[test]
     fn highlight_keeps_all_text() {
         let text = "SELECT 'a''b', 1.5 -- é\n/* c */ FROM \"t\" WHERE x # y 'open";
-        let job = highlight(true, Color32::WHITE, DbKind::MySql, text);
+        let job = highlight(true, Color32::WHITE, DbKind::MySql, text, 13.0);
         assert_eq!(job.text, text);
         // SELECT, the string, the number, the comments and FROM/WHERE are split out.
         assert!(job.sections.len() > 8);

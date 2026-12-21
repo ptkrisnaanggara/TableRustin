@@ -177,3 +177,19 @@ pub fn intern(s: &str) -> &'static str {
     seen.push(leaked);
     leaked
 }
+
+/// Opens a dialog that is not tied to a path field, e.g. from a keyboard
+/// shortcut. Collect the answer with [`take`] using the same id.
+pub fn request(ctx: &egui::Context, id: egui::Id, title: &str, current: &str, mode: Mode) {
+    start(ctx, id, title, current, mode);
+}
+
+/// The path chosen in the dialog opened with [`request`]: `Some(None)` when
+/// it was cancelled, `None` while it is still open (or was never opened).
+pub fn take(id: egui::Id) -> Option<Option<String>> {
+    DONE.lock().unwrap().as_mut().and_then(|m| m.remove(&id))
+}
+
+pub fn query_files() -> Vec<(&'static str, Vec<&'static str>)> {
+    vec![("SQL", vec!["sql", "txt"]), ("All files", vec!["*"])]
+}

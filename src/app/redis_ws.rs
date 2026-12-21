@@ -498,21 +498,22 @@ impl RedisWorkspace {
     }
 
     fn shortcuts(&mut self, ui: &mut egui::Ui, worker: &Worker) {
-        use egui::{KeyboardShortcut as Ks, Modifiers as M};
         if self.sheet.is_some() {
             return;
         }
-        let refresh = ui.input_mut(|i| {
-            i.consume_shortcut(&Ks::new(M::COMMAND, Key::R)) || i.consume_key(M::NONE, Key::F5)
-        });
+        use super::keymap::{pressed, Action as K};
+        let refresh = ui.input_mut(|i| pressed(i, K::ReloadWorkspace) || pressed(i, K::ReloadTab));
         if refresh && self.mode == Mode::Browser {
             self.scan(worker, false);
             if let Some(k) = self.selected.clone() {
                 self.load_key(worker, k);
             }
         }
-        if ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::COMMAND, Key::S))) {
+        if ui.input_mut(|i| pressed(i, K::Commit)) {
             self.save_string(worker);
+        }
+        if ui.input_mut(|i| pressed(i, K::Disconnect) || pressed(i, K::ConnectionList)) {
+            self.disconnected = true;
         }
     }
 
@@ -590,7 +591,13 @@ impl RedisWorkspace {
             theme::section_title(ui, "Keys");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                if theme::icon_button(ui, Icon::Reload, "Reload the keys (Ctrl+R)").clicked() {
+                if theme::icon_button(
+                    ui,
+                    Icon::Reload,
+                    &super::keymap::tip("Reload the keys", super::keymap::Action::ReloadWorkspace),
+                )
+                .clicked()
+                {
                     self.scan(worker, false);
                 }
                 if !self.read_only() && theme::icon_button(ui, Icon::Plus, "New key").clicked() {
@@ -895,7 +902,10 @@ impl RedisWorkspace {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let can = self.string_dirty && !read_only && !self.busy;
                         if theme::primary_button(ui, "Save", can)
-                            .on_hover_text("Save the value (Ctrl+S); the TTL is kept")
+                            .on_hover_text(super::keymap::tip(
+                                "Save the value; the TTL is kept",
+                                super::keymap::Action::Commit,
+                            ))
                             .clicked()
                         {
                             self.save_string(worker);

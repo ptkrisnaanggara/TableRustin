@@ -50,7 +50,7 @@ impl About {
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+        if ctx.input_mut(|i| super::keymap::pressed(i, super::keymap::Action::About)) {
             self.show();
         }
         if !self.open {

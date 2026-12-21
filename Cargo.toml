@@ -30,6 +30,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 rust_decimal = "1"
 eframe = "0.38"
+arboard = { version = "3.7", default-features = false }
 egui_extras = { version = "0.38", features = ["svg"] }
 russh = "0.66"
 rsa = "0.10"

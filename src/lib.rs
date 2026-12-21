@@ -12,6 +12,7 @@ pub mod d1;
 pub mod db;
 pub mod ddl;
 pub mod duck;
+pub mod editing;
 pub mod export;
 pub mod history;
 pub mod libsql;

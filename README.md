@@ -176,7 +176,8 @@ Known limits:
 - Add, duplicate and delete rows; set a value to NULL, empty or DEFAULT.
 - Changed cells are yellow, new rows green, deleted rows red.
 - *Review changes* shows the exact `INSERT` / `UPDATE` / `DELETE` statements.
-  *Commit* (Ctrl+S) runs them in one transaction: if one fails, nothing changes.
+  *Commit* (⌘S / Ctrl+S) runs them in one transaction: if one fails, nothing
+  changes. ⌘Z / Ctrl+Z undoes a change in the grid, ⌘⇧Z / Ctrl+Shift+Z redoes it.
 - Rows are matched by primary key; for tables without one, by all their
   values (the review window warns about this).
 
@@ -186,13 +187,17 @@ Known limits:
 | ![An edited cell shown in yellow and a row marked for deletion in red](docs/screenshots/editing.png) | ![The Review Changes window listing the DELETE and UPDATE statements that will run in one transaction](docs/screenshots/review-changes.png) |
 
 **SQL editor**
-- Syntax highlighting; Ctrl+Enter runs the script, or only the selection.
+- Syntax highlighting. ⌘↩ / Ctrl+Enter runs the statement under the cursor
+  (or the selection); ⌘⇧↩ / Ctrl+Shift+Enter runs them all.
 - Scripts are split into statements correctly (quotes, comments,
   PostgreSQL `$$` bodies); each statement gets its own result tab.
 - Autocomplete for keywords, tables and columns, including `alias.column`
-  and `schema.table`. It opens as you type (Ctrl+Space to open it by hand);
+  and `schema.table`. It opens as you type (⌃Space / Ctrl+Space to open it by hand);
   arrows choose, Tab or Enter accepts, Escape closes.
-- *Format* (Ctrl+Shift+F) pretty-prints the SQL.
+- *Format* (⌘I / Ctrl+I) pretty-prints the SQL, or just the selection;
+  ⌘⇧I / Ctrl+Shift+I puts it on one line.
+- Find and replace (⌘F, ⌘⌥F / Ctrl+F, Ctrl+H), comment lines (⌘/ / Ctrl+/),
+  open and save `.sql` files (⌘O, ⌘⇧S / Ctrl+O, Ctrl+Shift+S).
 - *History* keeps the last 500 queries you ran; *Save…* keeps a query under
   a name, listed under *Saved*. Both live in `queries.json` next to the
   connections file.
@@ -236,27 +241,6 @@ Known limits:
 
 Safe mode works for both: *Read-only* refuses writes, *Confirm writes* shows
 the commands before they run.
-
-## Keyboard shortcuts
-
-| Shortcut | Action |
-|---|---|
-| Ctrl+T | New SQL query tab |
-| Ctrl+W | Close tab |
-| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
-| Ctrl+R or F5 | Reload |
-| Ctrl+Enter | Run query (or the selection) |
-| F1 | About TableRustin (author, license, terms, acknowledgements) |
-| Ctrl+Space | Autocomplete |
-| Ctrl+Shift+F | Format SQL |
-| Ctrl+S | Commit changes |
-| Ctrl+F | Toggle the filter bar |
-| Arrows, Tab | Move between cells |
-| Enter | Edit cell |
-| Delete / Backspace | Mark row for deletion (again to undo) |
-| Ctrl+C | Copy cell value |
-
-On macOS, Ctrl is Cmd.
 
 **Backup and restore**
 - *Back Up* in the workspace saves the open database to a file:
@@ -327,6 +311,115 @@ to copy.
 |---|---|
 | ![The Plugins page: Data Tools, Value Formatters, Export Formats and SQL Snippets, each with an on/off switch; Value Formatters expanded to list its six formatters](docs/screenshots/plugins.png) | ![Right-clicking a cell opens Plugin Actions, grouped into Cell, Row and Table actions; the email column is shown masked by a formatter](docs/screenshots/plugin-actions.png) |
 
+## Keyboard shortcuts
+
+TableRustin uses the same keys as TablePlus wherever it has the same
+command. Press **⌘,** (Ctrl+, on Windows and Linux) or click *Keyboard
+Shortcuts* on the welcome screen to see them all, search them, and change
+any of them: click a key and press the new one. A key that another command
+already uses is shown in red. Your keys are saved in `keymap.json`.
+
+Keys under *Table data* work in table tabs and keys under *SQL editor* in
+query tabs, so the same key can do one thing in each (⌘F filters a table
+and finds text in a query).
+
+![The Keyboard Shortcuts window: commands grouped by Application and Workspace, each with its keys and Add / Remove links](docs/screenshots/keyboard-shortcuts.png)
+
+**Application**
+
+| Command | macOS | Windows / Linux |
+|---|---|---|
+| Keyboard shortcuts | ⌘, | Ctrl+, |
+| About TableRustin | F1 | F1 |
+| New connection | ⌘N | Ctrl+N |
+| Open SQL file | ⌘O | Ctrl+O |
+| Toggle full screen | ⌃⌘F | F11 |
+| Quit | ⌘Q | Ctrl+Q |
+
+**Workspace**
+
+| Command | macOS | Windows / Linux |
+|---|---|---|
+| Open anything | ⌘P | Ctrl+P |
+| Open database | ⌘K | Ctrl+K |
+| Back to the connection list | ⇧⌘K | Ctrl+Shift+K |
+| New SQL query tab | ⌘E | Ctrl+E |
+| New tab | ⌘T | Ctrl+T |
+| Close tab | ⌘W | Ctrl+W |
+| Commit changes | ⌘S | Ctrl+S |
+| Preview the SQL of your changes | ⇧⌘P | Ctrl+Shift+P |
+| Discard changes | ⇧⌘⌫ | Ctrl+Shift+Delete |
+| Undo a change in the grid | ⌘Z | Ctrl+Z |
+| Redo a change in the grid | ⇧⌘Z | Ctrl+Shift+Z or Ctrl+Y |
+| Reload tables and the current tab | ⌘R | Ctrl+R or F5 |
+| Reload the current tab | ⌥⌘R | Ctrl+Alt+R |
+| Reconnect | ⇧⌘R | Ctrl+Shift+R |
+| Close the connection | ⌥⌘. | Ctrl+Alt+. |
+| Show the process list | ⌘. | Ctrl+. |
+| Export | ⇧⌘E | Ctrl+Shift+E |
+
+**Navigation**
+
+| Command | macOS | Windows / Linux |
+|---|---|---|
+| Next tab | ⌘] or ⌃Tab | Ctrl+] or Ctrl+Tab |
+| Previous tab | ⌘[ or ⌃⇧Tab | Ctrl+[ or Ctrl+Shift+Tab |
+| Back to the previous tab | ⌃⌘← | Ctrl+Alt+← |
+| Forward | ⌃⌘→ | Ctrl+Alt+→ |
+| Show table data | ⌃⌘[ | Ctrl+Alt+[ |
+| Show table structure | ⌃⌘] | Ctrl+Alt+] |
+| Show or hide the sidebar | ⌘0 | Ctrl+0 |
+| Search the sidebar | ⇧⌘F | Ctrl+Shift+F |
+| Go to tab 1–8, or the last tab | ⌘1 … ⌘9 | Ctrl+1 … Ctrl+9 |
+
+**Table data**
+
+| Command | macOS | Windows / Linux |
+|---|---|---|
+| Add row | ⌘I | Ctrl+I |
+| Duplicate row | ⌘D | Ctrl+D |
+| Copy cell | ⇧⌘C | Ctrl+Shift+C |
+| Paste into cells | ⇧⌘V | Ctrl+Shift+V |
+| Delete row | ⌫ or ⌦ | Delete or Backspace |
+| Show or hide row details | Space | Space |
+| Quick look at the cell value | ⌘↩ | Ctrl+Enter |
+| First row | ⌘↑ | Ctrl+↑ or Ctrl+Home |
+| Last row | ⌘↓ | Ctrl+↓ or Ctrl+End |
+| Next page | ⌘→ | Ctrl+→ or PageDown |
+| Previous page | ⌘← | Ctrl+← or PageUp |
+| Show or hide filters | ⌘F | Ctrl+F |
+| Copy rows (tab-separated) | ⌘C | Ctrl+C |
+| Paste rows as new rows | ⌘V | Ctrl+V |
+| Move between cells | Arrows, Tab | Arrows, Tab |
+| Edit the cell | ↩ | Enter |
+| Deselect | Esc | Esc |
+
+**SQL editor**
+
+| Command | macOS | Windows / Linux |
+|---|---|---|
+| Run the current statement or selection | ⌘↩ | Ctrl+Enter |
+| Run all statements | ⇧⌘↩ | Ctrl+Shift+Enter |
+| Beautify SQL | ⌘I | Ctrl+I |
+| Uglify SQL (one line) | ⇧⌘I | Ctrl+Shift+I |
+| Toggle line comment | ⌘/ | Ctrl+/ |
+| Toggle block comment | ⌥⌘/ | Ctrl+Alt+/ |
+| Bigger editor font | ⌘= | Ctrl+= |
+| Smaller editor font | ⌘- | Ctrl+- |
+| Find | ⌘F | Ctrl+F |
+| Find and replace | ⌥⌘F | Ctrl+H |
+| Find next | ⌘G | Ctrl+G or F3 |
+| Find previous | ⇧⌘G | Ctrl+Shift+G or Shift+F3 |
+| Save SQL to a file | ⇧⌘S | Ctrl+Shift+S |
+| Show suggestions | ⌃Space | Ctrl+Space |
+| Next suggestion | ⌃N | — |
+| Previous suggestion | ⌃P | — |
+| Accept / close a suggestion | Tab or ↩ / Esc | Tab or Enter / Esc |
+
+Not available yet: split panes, several workspaces in one window,
+multiple cursors, the console log and the left-sidebar keys (open, delete
+and truncate the selected table; use its right-click menu).
+
 ## Build and run
 
 Requires a recent stable Rust toolchain and a C++ compiler: DuckDB is
@@ -392,8 +485,9 @@ Actions*) and the release workflow signs and notarizes automatically:
 Saved connections live in a JSON file in your platform's config directory
 (for example `~/.config/tablerustin/connections.json` on Linux), next to
 `groups.json` (which groups are folded), `backups.json` (backup jobs),
-`backup_log.json` (their runs), `plugins.json` (plugins turned off and the
-formatter chosen for each column) and the `plugins/` folder with the
+`backup_log.json` (their runs), `keymap.json` (keyboard shortcuts you
+changed), `plugins.json` (plugins turned off and the formatter chosen for
+each column) and the `plugins/` folder with the
 plugins you installed. Set
 `TABLERUSTIN_CONFIG_DIR` to use another directory.
 

@@ -92,6 +92,7 @@ pub struct Welcome {
     group_sheet: Option<GroupSheet>,
     /// Set when the About window should open.
     pub show_about: bool,
+    pub show_shortcuts: bool,
 }
 
 /// A sheet that names a group.
@@ -122,6 +123,7 @@ impl Welcome {
             search: String::new(),
             group_sheet: None,
             show_about: false,
+            show_shortcuts: false,
         }
     }
 
@@ -142,6 +144,19 @@ impl Welcome {
     ) -> Option<Action> {
         let mut action = None;
         let p = theme::pal(ui);
+        if self.form.is_none() {
+            use super::keymap::{pressed, Action as K};
+            if ui.input_mut(|i| pressed(i, K::NewConnection)) {
+                self.page = Page::Connections;
+                self.form = Some(ConnectionForm::choose_engine());
+            } else if ui.input_mut(|i| pressed(i, K::OpenSqlFile)) {
+                self.page = Page::Connections;
+                self.form = Some(ConnectionForm::new(
+                    ConnectionConfig::for_engine(Engine::Sqlite),
+                    true,
+                ));
+            }
+        }
 
         egui::Panel::left("welcome-side")
             .exact_size(260.0)
@@ -206,10 +221,31 @@ impl Welcome {
                     .sense(egui::Sense::click()),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Author, license, terms and privacy (F1)")
+                .on_hover_text(super::keymap::tip(
+                    "Author, license, terms and privacy",
+                    super::keymap::Action::About,
+                ))
                 .clicked()
             {
                 self.show_about = true;
+            }
+            if ui
+                .add(
+                    egui::Label::new(
+                        RichText::new("Keyboard Shortcuts")
+                            .size(12.0)
+                            .color(p.accent),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(super::keymap::tip(
+                    "See and change keys",
+                    super::keymap::Action::Keymap,
+                ))
+                .clicked()
+            {
+                self.show_shortcuts = true;
             }
         });
         ui.add_space(28.0);
@@ -267,7 +303,10 @@ impl Welcome {
             let w = ui.available_width();
             if ui
                 .add_sized([w, 28.0], egui::Button::new("Open Database File…"))
-                .on_hover_text("SQLite or DuckDB")
+                .on_hover_text(super::keymap::tip(
+                    "SQLite or DuckDB",
+                    super::keymap::Action::OpenSqlFile,
+                ))
                 .clicked()
             {
                 self.page = Page::Connections;
@@ -279,6 +318,9 @@ impl Welcome {
             ui.add_space(2.0);
             if ui
                 .add_sized([w, 28.0], egui::Button::new("Create Connection…"))
+                .on_hover_text(super::keymap::shortcut(
+                    super::keymap::Action::NewConnection,
+                ))
                 .clicked()
             {
                 self.page = Page::Connections;

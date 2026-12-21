@@ -81,6 +81,21 @@ pub struct TableTab {
     structure_error: Option<String>,
     /// A dialog the workspace should open.
     pub request: Option<Dialog>,
+    /// Earlier states of the pending changes, for Undo and Redo.
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// The cell last changed and when: typing in one cell is one undo step.
+    last_change: Option<((usize, usize), std::time::Instant)>,
+    /// The cell shown in the Quick Look window.
+    quick_look: Option<(usize, usize)>,
+}
+
+/// The pending changes at one moment.
+#[derive(Clone)]
+struct Snapshot {
+    edits: BTreeMap<(usize, usize), Cell>,
+    deleted: BTreeSet<usize>,
+    inserted: Vec<Vec<Option<Cell>>>,
 }
 
 impl TableTab {
@@ -122,6 +137,10 @@ impl TableTab {
             structure_loading: false,
             structure_error: None,
             request: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_change: None,
+            quick_look: None,
         }
     }
 
@@ -244,6 +263,10 @@ impl TableTab {
                 self.data = load.data;
                 self.total = load.total;
                 self.discard_changes();
+                // The old steps point at rows that may have moved.
+                self.undo.clear();
+                self.redo.clear();
+                self.quick_look = None;
                 if let Some((r, c)) = self.selected {
                     if r >= self.total_rows() || c >= self.column_names().len() {
                         self.selected = None;
@@ -316,10 +339,68 @@ impl TableTab {
         }
     }
 
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            edits: self.edits.clone(),
+            deleted: self.deleted.clone(),
+            inserted: self.inserted.clone(),
+        }
+    }
+
+    /// Saves the current changes as an undo step. Changes to the same cell
+    /// in quick succession (typing) make one step.
+    fn remember(&mut self, cell: Option<(usize, usize)>) {
+        let now = std::time::Instant::now();
+        if let (Some(c), Some((last, at))) = (cell, self.last_change) {
+            if c == last && now.duration_since(at) < std::time::Duration::from_secs(1) {
+                self.last_change = Some((c, now));
+                return;
+            }
+        }
+        self.undo.push(self.snapshot());
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.last_change = cell.map(|c| (c, now));
+    }
+
+    fn restore(&mut self, s: Snapshot) {
+        self.edits = s.edits;
+        self.deleted = s.deleted;
+        self.inserted = s.inserted;
+        self.editing = None;
+        self.last_change = None;
+        if let Some((r, _)) = self.selected {
+            if r >= self.total_rows() {
+                self.selected = None;
+            }
+        }
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(s) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.snapshot());
+        self.restore(s);
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(s) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.snapshot());
+        self.restore(s);
+        true
+    }
+
     fn set_value(&mut self, row: usize, col: usize, value: Cell) {
         if self.read_only {
             return;
         }
+        self.remember(Some((row, col)));
         if row < self.loaded_rows() {
             if self.data.rows[row][col] == value {
                 self.edits.remove(&(row, col));
@@ -336,6 +417,7 @@ impl TableTab {
 
     fn set_default(&mut self, row: usize, col: usize) {
         if row >= self.loaded_rows() {
+            self.remember(None);
             let i = row - self.loaded_rows();
             if let Some(r) = self.inserted.get_mut(i) {
                 r[col] = None;
@@ -371,6 +453,7 @@ impl TableTab {
                 .collect(),
             None => vec![None; names.len()],
         };
+        self.remember(None);
         self.inserted.push(row);
         let r = self.total_rows() - 1;
         self.selected = Some((r, 0));
@@ -381,6 +464,7 @@ impl TableTab {
         if self.read_only {
             return;
         }
+        self.remember(None);
         if row >= self.loaded_rows() {
             self.inserted.remove(row - self.loaded_rows());
             self.selected = None;
@@ -391,6 +475,9 @@ impl TableTab {
     }
 
     pub fn discard_changes(&mut self) {
+        if self.pending_count() > 0 {
+            self.remember(None);
+        }
         self.edits.clear();
         self.deleted.clear();
         self.inserted.clear();
@@ -517,54 +604,275 @@ impl TableTab {
             }
         }
         self.review_window(ui.ctx(), worker, db);
+        self.quick_look_window(ui.ctx());
+    }
+
+    pub fn structure_missing(&self) -> bool {
+        self.structure.is_none() && !self.structure_loading
     }
 
     fn shortcuts(&mut self, ui: &mut egui::Ui, worker: &Worker, db: &Arc<Database>) {
-        use egui::{KeyboardShortcut as Ks, Modifiers as M};
-        let save = ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::COMMAND, Key::S)));
-        if save && self.view == View::Data && self.pending_count() > 0 {
+        use super::keymap::{self as km, pressed, Action as K};
+        if km::blocked() {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let key = |a: K| ctx.input_mut(|i| pressed(i, a));
+        let free = ctx.memory(|m| m.focused().is_none()) && self.editing.is_none();
+
+        if key(K::Commit) && self.view == View::Data && self.pending_count() > 0 {
             self.commit(worker, db);
         }
-        if ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::COMMAND, Key::F))) {
+        if key(K::PreviewChanges) && self.pending_count() > 0 {
+            self.show_review = true;
+        }
+        if key(K::DiscardChanges) && self.pending_count() > 0 {
+            self.discard_changes();
+            self.status = Some("Changes discarded. Undo brings them back.".into());
+        }
+        // In a text field Cmd+Z undoes typing, so only take it otherwise.
+        if free && key(K::Undo) && !self.undo() {
+            self.status = Some("Nothing to undo.".into());
+        }
+        if free && key(K::Redo) && !self.redo() {
+            self.status = Some("Nothing to redo.".into());
+        }
+        if key(K::Filter) {
             self.show_filters = !self.show_filters;
             self.view = View::Data;
         }
-        if self.view != View::Data || self.editing.is_some() || ui.memory(|m| m.focused().is_some())
-        {
+        if key(K::Export) {
+            self.request = Some(Dialog::Export(ExportDialog::new(
+                &self.table.name,
+                ExportSource::Table {
+                    table: self.table.clone(),
+                    where_clause: self.applied_where.clone(),
+                },
+            )));
+        }
+        if self.view != View::Data || !free {
             return;
         }
-        let Some((r, c)) = self.selected else { return };
         let (rows, cols) = (self.total_rows(), self.column_names().len());
-        if rows == 0 || cols == 0 {
+        let can_edit = !self.read_only;
+        if key(K::AddRow) && can_edit {
+            self.add_row(None);
+        }
+        let next_page = key(K::NextPage);
+        let prev_page = key(K::PreviousPage);
+        if next_page || prev_page {
+            let pages = self
+                .total
+                .map(|t| (t as usize).div_ceil(self.page_size).max(1));
+            let target = if next_page {
+                let more = match pages {
+                    Some(p) => self.page + 1 < p,
+                    None => self.data.rows.len() == self.page_size,
+                };
+                more.then_some(self.page + 1)
+            } else {
+                self.page.checked_sub(1)
+            };
+            match target {
+                Some(_) if self.pending_count() > 0 => {
+                    self.status =
+                        Some("Commit or discard your changes before changing page.".into());
+                }
+                Some(p) => {
+                    self.page = p;
+                    self.load(worker, db, false);
+                }
+                None => {}
+            }
+        }
+        if key(K::RowDetails) {
+            self.show_details = !self.show_details;
+        }
+        // Paste rows: Cmd+V arrives as a paste event, not as a key.
+        let pasted = ctx.input_mut(|i| {
+            let mut text = None;
+            i.events.retain(|e| match e {
+                egui::Event::Paste(t) if text.is_none() => {
+                    text = Some(t.clone());
+                    false
+                }
+                _ => true,
+            });
+            text
+        });
+        if let Some(text) = pasted.filter(|_| can_edit && cols > 0) {
+            let n = self.paste_rows(&text);
+            self.status = Some(format!("Pasted {n} new row(s)."));
+        }
+        if key(K::PasteCells) && can_edit {
+            if let Some((r, c)) = self.selected {
+                match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                    Ok(text) => {
+                        let n = self.paste_cells(r, c, &text);
+                        self.status = Some(format!("Pasted into {n} cell(s)."));
+                    }
+                    Err(e) => self.status = Some(format!("Could not read the clipboard: {e}")),
+                }
+            }
+        }
+
+        let Some((r, c)) = self.selected else { return };
+        if rows == 0 || cols == 0 || r >= rows {
             return;
         }
-        let pressed = |k: Key| ui.input(|i| i.key_pressed(k));
+        if key(K::DuplicateRow) && can_edit {
+            self.add_row(Some(r));
+            return;
+        }
+        if key(K::QuickLook) {
+            self.quick_look = Some((r, c));
+        }
+        if key(K::CopyCell) {
+            ctx.copy_text(self.value(r, c).flatten().unwrap_or_default());
+            self.status = Some("Copied the cell.".into());
+        }
+        // Copy rows: Cmd+C arrives as a copy event.
+        let copy = ctx.input_mut(|i| {
+            let n = i.events.len();
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            i.events.len() != n
+        });
+        if copy {
+            let line: Vec<String> = (0..cols)
+                .map(|c| self.value(r, c).flatten().unwrap_or_default())
+                .collect();
+            ctx.copy_text(line.join("\t"));
+            self.status = Some("Copied the row (tab-separated).".into());
+        }
+        if key(K::DeleteRow) {
+            self.toggle_delete(r);
+            return;
+        }
         let mut next = (r, c);
-        if pressed(Key::ArrowDown) {
+        if key(K::FirstRow) {
+            next.0 = 0;
+        }
+        if key(K::LastRow) {
+            next.0 = rows - 1;
+        }
+        let pressed_plain = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        if pressed_plain(Key::ArrowDown) {
             next.0 = (r + 1).min(rows - 1);
         }
-        if pressed(Key::ArrowUp) {
+        if pressed_plain(Key::ArrowUp) {
             next.0 = r.saturating_sub(1);
         }
-        if pressed(Key::ArrowRight) || pressed(Key::Tab) {
+        if pressed_plain(Key::ArrowRight) || pressed_plain(Key::Tab) {
             next.1 = (c + 1).min(cols - 1);
         }
-        if pressed(Key::ArrowLeft) {
+        if pressed_plain(Key::ArrowLeft) {
             next.1 = c.saturating_sub(1);
         }
         if next != (r, c) {
             self.selected = Some(next);
             self.scroll_to = Some(next.0);
         }
-        if pressed(Key::Enter) {
+        if pressed_plain(Key::Enter) {
             self.start_editing(r, c);
         }
-        if pressed(Key::Delete) || pressed(Key::Backspace) {
-            self.toggle_delete(r);
+        if pressed_plain(Key::Escape) {
+            self.selected = None;
+            self.quick_look = None;
         }
-        if ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::COMMAND, Key::C))) {
-            ui.ctx()
-                .copy_text(self.value(r, c).flatten().unwrap_or_default());
+    }
+
+    /// Adds a new row for every line of tab-separated text. Returns how
+    /// many rows were added.
+    fn paste_rows(&mut self, text: &str) -> usize {
+        let cols = self.column_names().len();
+        let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+        if lines.is_empty() {
+            return 0;
+        }
+        self.remember(None);
+        for line in &lines {
+            let mut row: Vec<Option<Cell>> = vec![None; cols];
+            for (c, v) in line.split('\t').take(cols).enumerate() {
+                row[c] = Some(Some(v.to_string()));
+            }
+            self.inserted.push(row);
+        }
+        let r = self.total_rows() - 1;
+        self.selected = Some((r, 0));
+        self.scroll_to = Some(r);
+        lines.len()
+    }
+
+    /// Writes tab-separated text into the cells from (`row`, `col`) on:
+    /// columns across, lines down. Returns how many cells changed.
+    fn paste_cells(&mut self, row: usize, col: usize, text: &str) -> usize {
+        let (rows, cols) = (self.total_rows(), self.column_names().len());
+        self.remember(None);
+        // One undo step for the whole paste.
+        self.last_change = None;
+        let saved = self.undo.len();
+        let mut n = 0;
+        for (dr, line) in text.lines().enumerate() {
+            let r = row + dr;
+            if r >= rows {
+                break;
+            }
+            if self.deleted.contains(&r) {
+                continue;
+            }
+            for (dc, v) in line.split('\t').enumerate() {
+                let c = col + dc;
+                if c >= cols {
+                    break;
+                }
+                self.set_value(r, c, Some(v.to_string()));
+                n += 1;
+            }
+        }
+        self.undo.truncate(saved);
+        self.last_change = None;
+        n
+    }
+
+    /// A window with the whole value of one cell.
+    fn quick_look_window(&mut self, ctx: &egui::Context) {
+        let Some((r, c)) = self.quick_look else {
+            return;
+        };
+        if r >= self.total_rows() || c >= self.column_names().len() {
+            self.quick_look = None;
+            return;
+        }
+        let name = self.column_names()[c].clone();
+        let value = self.value(r, c);
+        let text = match &value {
+            None => "DEFAULT".to_string(),
+            Some(None) => "NULL".to_string(),
+            Some(Some(v)) => pretty_json(v).unwrap_or_else(|| v.clone()),
+        };
+        let mut close = false;
+        let modal = theme::modal(ctx, egui::Id::unique(("quick-look", self.id))).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::title(&name, 15.0));
+                ui.label(
+                    RichText::new(format!("row {}", self.page * self.page_size + r + 1))
+                        .color(theme::pal(ui).secondary),
+                );
+            });
+            ui.add_space(8.0);
+            theme::code_block(ui, &text, 360.0);
+            theme::dialog_buttons(ui, |ui| {
+                if theme::primary_button(ui, "Done", true).clicked() {
+                    close = true;
+                }
+                if theme::button(ui, "Copy", true).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
+            });
+        });
+        if close || modal.should_close() {
+            self.quick_look = None;
         }
     }
 
@@ -589,17 +897,23 @@ impl TableTab {
                         self.load_structure(worker, db);
                     }
                     ui.add_space(10.0);
-                    if theme::icon_button(ui, Icon::Reload, "Reload (Ctrl+R)").clicked() {
+                    if theme::icon_button(
+                        ui,
+                        Icon::Reload,
+                        &super::keymap::tip("Reload", super::keymap::Action::ReloadWorkspace),
+                    )
+                    .clicked()
+                    {
                         self.refresh(worker, db);
                     }
                     if self.view == View::Data {
                         let filter_on = self.show_filters || self.applied_where.is_some();
                         let tip = if self.applied_where.is_some() {
-                            "Filter is applied (Ctrl+F)"
+                            super::keymap::tip("Filter is applied", super::keymap::Action::Filter)
                         } else {
-                            "Filter rows (Ctrl+F)"
+                            super::keymap::tip("Filter rows", super::keymap::Action::Filter)
                         };
-                        if theme::icon_toggle(ui, Icon::Filter, filter_on, tip).clicked() {
+                        if theme::icon_toggle(ui, Icon::Filter, filter_on, &tip).clicked() {
                             self.show_filters = !self.show_filters;
                             if self.show_filters && self.filters.is_empty() {
                                 self.add_filter(None, None);
@@ -653,7 +967,9 @@ impl TableTab {
                                 self.show_review = true;
                             }
                             if theme::primary_button(ui, "Commit", !self.committing)
-                                .on_hover_text("Ctrl+S")
+                                .on_hover_text(super::keymap::shortcut(
+                                    super::keymap::Action::Commit,
+                                ))
                                 .clicked()
                             {
                                 self.commit(worker, db);
@@ -1837,6 +2153,16 @@ fn column_menu(
             ui.close();
         }
     }
+}
+
+/// JSON values are easier to read indented.
+fn pretty_json(v: &str) -> Option<String> {
+    let t = v.trim_start();
+    if !(t.starts_with('{') || t.starts_with('[')) {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(v).ok()?;
+    serde_json::to_string_pretty(&parsed).ok()
 }
 
 #[cfg(test)]

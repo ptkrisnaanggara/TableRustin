@@ -828,21 +828,22 @@ impl MongoWorkspace {
     }
 
     fn shortcuts(&mut self, ui: &mut egui::Ui, worker: &Worker) {
-        use egui::{KeyboardShortcut as Ks, Modifiers as M};
+        use super::keymap::{pressed, Action as K};
         if self.sheet.is_some() {
             return;
         }
-        if ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::COMMAND, Key::T))) {
+        if ui.input_mut(|i| pressed(i, K::NewQuery) || pressed(i, K::NewTab)) {
             self.new_shell(String::new());
         }
-        if ui.input_mut(|i| i.consume_shortcut(&Ks::new(M::COMMAND, Key::W))) {
+        if ui.input_mut(|i| pressed(i, K::Disconnect) || pressed(i, K::ConnectionList)) {
+            self.disconnected = true;
+        }
+        if ui.input_mut(|i| pressed(i, K::CloseTab)) {
             if let Some(id) = self.active {
                 self.close_tab(id);
             }
         }
-        let refresh = ui.input_mut(|i| {
-            i.consume_shortcut(&Ks::new(M::COMMAND, Key::R)) || i.consume_key(M::NONE, Key::F5)
-        });
+        let refresh = ui.input_mut(|i| pressed(i, K::ReloadWorkspace) || pressed(i, K::ReloadTab));
         if refresh {
             match self
                 .active
@@ -895,7 +896,10 @@ impl MongoWorkspace {
                     disconnect = true;
                 }
                 if theme::toolbar_button(ui, Some(Icon::Query), "New Shell", true)
-                    .on_hover_text("Open a MongoDB shell (Ctrl+T)")
+                    .on_hover_text(super::keymap::tip(
+                        "Open a MongoDB shell",
+                        super::keymap::Action::NewQuery,
+                    ))
                     .clicked()
                 {
                     shell = true;
@@ -921,7 +925,15 @@ impl MongoWorkspace {
             theme::section_title(ui, "Collections");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                if theme::icon_button(ui, Icon::Reload, "Reload the collections (Ctrl+R)").clicked()
+                if theme::icon_button(
+                    ui,
+                    Icon::Reload,
+                    &super::keymap::tip(
+                        "Reload the collections",
+                        super::keymap::Action::ReloadWorkspace,
+                    ),
+                )
+                .clicked()
                 {
                     self.load_collections(worker);
                 }
@@ -1123,7 +1135,13 @@ impl MongoWorkspace {
                 }
                 icons::paint(&painter, close_rect.shrink(5.0), Icon::Close, p.secondary);
             }
-            if close_resp.on_hover_text("Close tab (Ctrl+W)").clicked() {
+            if close_resp
+                .on_hover_text(super::keymap::tip(
+                    "Close tab",
+                    super::keymap::Action::CloseTab,
+                ))
+                .clicked()
+            {
                 close = Some(id);
             }
         }
@@ -1373,12 +1391,24 @@ fn coll_ui(ui: &mut egui::Ui, t: &mut CollTab, read_only: bool) -> Option<Action
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if t.view == View::Indexes {
-                        if theme::icon_button(ui, Icon::Reload, "Reload (Ctrl+R)").clicked() {
+                        if theme::icon_button(
+                            ui,
+                            Icon::Reload,
+                            &super::keymap::tip("Reload", super::keymap::Action::ReloadWorkspace),
+                        )
+                        .clicked()
+                        {
                             action = Some(Action::ReloadIndexes);
                         }
                         return;
                     }
-                    if theme::icon_button(ui, Icon::Reload, "Reload (Ctrl+R)").clicked() {
+                    if theme::icon_button(
+                        ui,
+                        Icon::Reload,
+                        &super::keymap::tip("Reload", super::keymap::Action::ReloadWorkspace),
+                    )
+                    .clicked()
+                    {
                         action = Some(Action::Reload);
                     }
                     let last = t.applied.skip + t.docs.len() as u64;
@@ -1549,12 +1579,7 @@ fn editor_ui(ui: &mut egui::Ui, t: &mut CollTab, read_only: bool) -> Option<Acti
         });
     });
     ui.add_space(6.0);
-    let save = ui.input_mut(|i| {
-        i.consume_shortcut(&egui::KeyboardShortcut::new(
-            egui::Modifiers::COMMAND,
-            Key::S,
-        ))
-    });
+    let save = ui.input_mut(|i| super::keymap::pressed(i, super::keymap::Action::Commit));
     let mut do_save = save && dirty && can_edit;
     // Leave room for the buttons and, when there is one, a few lines of error.
     let footer_h = if ed.error.is_some() { 120.0 } else { 64.0 };
@@ -1585,7 +1610,7 @@ fn editor_ui(ui: &mut egui::Ui, t: &mut CollTab, read_only: bool) -> Option<Acti
     theme::dialog_buttons(ui, |ui| {
         let label = if ed.id.is_none() { "Insert" } else { "Save" };
         if theme::primary_button(ui, label, dirty && can_edit)
-            .on_hover_text("Ctrl+S")
+            .on_hover_text(super::keymap::shortcut(super::keymap::Action::Commit))
             .clicked()
         {
             do_save = true;
@@ -1773,7 +1798,7 @@ fn shell_ui(ui: &mut egui::Ui, t: &mut ShellTab) -> Option<Action> {
             ui.horizontal(|ui| {
                 let selected_run = !t.running;
                 if theme::primary_button(ui, "Run", selected_run)
-                    .on_hover_text("Ctrl+Enter")
+                    .on_hover_text(super::keymap::shortcut(super::keymap::Action::RunCurrent))
                     .clicked()
                 {
                     action = Some(Action::RunShell);
@@ -1812,10 +1837,8 @@ fn shell_ui(ui: &mut egui::Ui, t: &mut ShellTab) -> Option<Action> {
                 });
         });
     let run = ui.input_mut(|i| {
-        i.consume_shortcut(&egui::KeyboardShortcut::new(
-            egui::Modifiers::COMMAND,
-            Key::Enter,
-        ))
+        super::keymap::pressed(i, super::keymap::Action::RunCurrent)
+            || super::keymap::pressed(i, super::keymap::Action::RunAll)
     });
     if run {
         action = Some(Action::RunShell);
