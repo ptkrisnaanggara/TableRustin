@@ -29,6 +29,7 @@ use welcome::Welcome;
 use workspace::Workspace;
 
 /// Results coming back from database work done off the UI thread.
+#[allow(clippy::large_enum_variant)] // One at a time, moved once.
 pub enum Event {
     Connected {
         cfg: ConnectionConfig,
@@ -94,6 +95,7 @@ impl Conn {
 }
 
 /// The workspace of the open connection.
+#[allow(clippy::large_enum_variant)] // There is only one.
 enum Session {
     Sql(Workspace),
     Redis(redis_ws::RedisWorkspace),

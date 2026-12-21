@@ -32,6 +32,9 @@ rust_decimal = "1"
 eframe = "0.38"
 egui_extras = { version = "0.38", features = ["svg"] }
 russh = "0.66"
+rsa = "0.10"
+# Reads Snowflake private keys encrypted with 3DES, as its guide makes them.
+pkcs8 = { version = "0.10", features = ["pem", "3des"] }
 sqlformat = "0.5"
 csv = "1"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }

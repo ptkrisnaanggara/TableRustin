@@ -25,9 +25,9 @@ package, linked below.
 - **DuckDB** (https://duckdb.org), MIT License, compiled into the app
   through the duckdb crate.
 
-## Rust crates (891)
+## Rust crates (896)
 
-Licences in use: MIT OR Apache-2.0 (399), MIT (184), Apache-2.0 OR MIT (106), MIT/Apache-2.0 (41), Apache-2.0 (38), Unicode-3.0 (18), Zlib OR Apache-2.0 OR MIT (12), BSD-3-Clause (8), Apache-2.0 OR ISC OR MIT (8), MIT OR Apache-2.0 OR Zlib (7), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (7), Unlicense OR MIT (6), Apache-2.0/MIT (6), Zlib (4), ISC (4), BSL-1.0 (3), (MIT OR Apache-2.0) AND Unicode-3.0 (3), Apache-2.0 AND MIT (2), MPL-2.0 (2), Unlicense/MIT (2), MIT OR Zlib OR Apache-2.0 (2), BSD-3-Clause OR Apache-2.0 (2), BSD-3-Clause OR MIT OR Apache-2.0 (2), MIT OR Apache-2.0 OR LGPL-2.1-or-later (2), Apache-2.0 OR BSL-1.0 OR MIT (2), CDLA-Permissive-2.0 (2), BSD-2-Clause OR Apache-2.0 OR MIT (2), 0BSD OR MIT OR Apache-2.0 (1), Apache-2.0 OR MIT OR Zlib (1), BSD-2-Clause (1), ISC AND (Apache-2.0 OR ISC) (1), ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) (1), MIT / Apache-2.0 (1), CC0-1.0 OR MIT-0 OR Apache-2.0 (1), (Apache-2.0 OR MIT) AND BSD-3-Clause (1), (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 (1), MIT OR Apache-2.0 OR BSD-1-Clause (1), Apache-2.0 / MIT (1), (MIT OR Apache-2.0) AND Apache-2.0 (1), Apache-2.0 AND ISC (1), Apache-2.0 OR BSL-1.0 (1), Apache-2.0 OR GPL-2.0-only (1), MPL-2.0+ (1), CC0-1.0 (1).
+Licences in use: MIT OR Apache-2.0 (403), MIT (184), Apache-2.0 OR MIT (107), MIT/Apache-2.0 (41), Apache-2.0 (38), Unicode-3.0 (18), Zlib OR Apache-2.0 OR MIT (12), BSD-3-Clause (8), Apache-2.0 OR ISC OR MIT (8), MIT OR Apache-2.0 OR Zlib (7), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (7), Unlicense OR MIT (6), Apache-2.0/MIT (6), Zlib (4), ISC (4), BSL-1.0 (3), (MIT OR Apache-2.0) AND Unicode-3.0 (3), Apache-2.0 AND MIT (2), MPL-2.0 (2), Unlicense/MIT (2), MIT OR Zlib OR Apache-2.0 (2), BSD-3-Clause OR Apache-2.0 (2), BSD-3-Clause OR MIT OR Apache-2.0 (2), MIT OR Apache-2.0 OR LGPL-2.1-or-later (2), Apache-2.0 OR BSL-1.0 OR MIT (2), CDLA-Permissive-2.0 (2), BSD-2-Clause OR Apache-2.0 OR MIT (2), 0BSD OR MIT OR Apache-2.0 (1), Apache-2.0 OR MIT OR Zlib (1), BSD-2-Clause (1), ISC AND (Apache-2.0 OR ISC) (1), ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) (1), MIT / Apache-2.0 (1), CC0-1.0 OR MIT-0 OR Apache-2.0 (1), (Apache-2.0 OR MIT) AND BSD-3-Clause (1), (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 (1), MIT OR Apache-2.0 OR BSD-1-Clause (1), Apache-2.0 / MIT (1), (MIT OR Apache-2.0) AND Apache-2.0 (1), Apache-2.0 AND ISC (1), Apache-2.0 OR BSL-1.0 (1), Apache-2.0 OR GPL-2.0-only (1), MPL-2.0+ (1), CC0-1.0 (1).
 
 | Crate | Version | Licence |
 |---|---|---|
@@ -201,6 +201,7 @@ Licences in use: MIT OR Apache-2.0 (399), MIT (184), Apache-2.0 OR MIT (106), MI
 | [deranged](https://github.com/jhpratt/deranged) | 0.5.9 | MIT OR Apache-2.0 |
 | [derive-syn-parse](https://github.com/sharnoff/derive-syn-parse) | 0.2.0 | MIT OR Apache-2.0 |
 | [derive-where](https://github.com/ModProg/derive-where) | 1.7.0 | MIT OR Apache-2.0 |
+| [des](https://github.com/RustCrypto/block-ciphers) | 0.8.1 | MIT OR Apache-2.0 |
 | [des](https://github.com/RustCrypto/block-ciphers) | 0.9.0 | MIT OR Apache-2.0 |
 | [digest](https://github.com/RustCrypto/traits) | 0.10.7 | MIT OR Apache-2.0 |
 | [digest](https://github.com/RustCrypto/traits) | 0.11.3 | MIT OR Apache-2.0 |
@@ -497,6 +498,7 @@ Licences in use: MIT OR Apache-2.0 (399), MIT (184), Apache-2.0 OR MIT (106), MI
 | [parking_lot_core](https://github.com/Amanieu/parking_lot) | 0.9.12 | MIT OR Apache-2.0 |
 | [parlance](https://github.com/linebender/parley) | 0.1.2 | Apache-2.0 OR MIT |
 | [password-hash](https://github.com/RustCrypto/traits) | 0.6.1 | MIT OR Apache-2.0 |
+| [pbkdf2](https://github.com/RustCrypto/password-hashes/tree/master/pbkdf2) | 0.12.2 | MIT OR Apache-2.0 |
 | [pbkdf2](https://github.com/RustCrypto/password-hashes) | 0.13.0 | MIT OR Apache-2.0 |
 | [pem-rfc7468](https://github.com/RustCrypto/formats/tree/master/pem-rfc7468) | 0.7.0 | Apache-2.0 OR MIT |
 | [pem-rfc7468](https://github.com/RustCrypto/formats) | 1.0.0 | Apache-2.0 OR MIT |
@@ -519,6 +521,7 @@ Licences in use: MIT OR Apache-2.0 (399), MIT (184), Apache-2.0 OR MIT (106), MI
 | [piper](https://github.com/smol-rs/piper) | 0.2.5 | MIT OR Apache-2.0 |
 | [pkcs1](https://github.com/RustCrypto/formats/tree/master/pkcs1) | 0.7.5 | Apache-2.0 OR MIT |
 | [pkcs1](https://github.com/RustCrypto/formats) | 0.8.0 | Apache-2.0 OR MIT |
+| [pkcs5](https://github.com/RustCrypto/formats/tree/master/pkcs5) | 0.7.1 | Apache-2.0 OR MIT |
 | [pkcs5](https://github.com/RustCrypto/formats) | 0.8.1 | Apache-2.0 OR MIT |
 | [pkcs8](https://github.com/RustCrypto/formats/tree/master/pkcs8) | 0.10.2 | Apache-2.0 OR MIT |
 | [pkcs8](https://github.com/RustCrypto/formats) | 0.11.0 | Apache-2.0 OR MIT |
@@ -614,10 +617,12 @@ Licences in use: MIT OR Apache-2.0 (399), MIT (184), Apache-2.0 OR MIT (106), MI
 | [rustls-webpki](https://github.com/rustls/webpki) | 0.103.17 | ISC |
 | [rustversion](https://github.com/dtolnay/rustversion) | 1.0.23 | MIT OR Apache-2.0 |
 | [ryu](https://github.com/dtolnay/ryu) | 1.0.23 | Apache-2.0 OR BSL-1.0 |
+| [salsa20](https://github.com/RustCrypto/stream-ciphers) | 0.10.2 | MIT OR Apache-2.0 |
 | [salsa20](https://github.com/RustCrypto/stream-ciphers) | 0.11.0 | MIT OR Apache-2.0 |
 | [schannel](https://github.com/steffengy/schannel-rs) | 0.1.31 | MIT |
 | [scoped-tls](https://github.com/alexcrichton/scoped-tls) | 1.0.1 | MIT/Apache-2.0 |
 | [scopeguard](https://github.com/bluss/scopeguard) | 1.2.0 | MIT OR Apache-2.0 |
+| [scrypt](https://github.com/RustCrypto/password-hashes/tree/master/scrypt) | 0.11.0 | MIT OR Apache-2.0 |
 | [scrypt](https://github.com/RustCrypto/password-hashes) | 0.12.0 | MIT OR Apache-2.0 |
 | [sct](https://github.com/rustls/sct.rs) | 0.7.1 | Apache-2.0 OR ISC OR MIT |
 | [sctk-adwaita](https://github.com/PolyMeilex/sctk-adwaita) | 0.10.1 | MIT |

@@ -791,6 +791,10 @@ pub fn engine_badge(ui: &egui::Ui, rect: egui::Rect, engine: Engine) {
         ),
         Engine::Sqlite => ("sqlite", include_bytes!("../../assets/engines/sqlite.svg")),
         Engine::LibSql => ("libsql", include_bytes!("../../assets/engines/libsql.svg")),
+        Engine::Snowflake => (
+            "snowflake",
+            include_bytes!("../../assets/engines/snowflake.svg"),
+        ),
         Engine::CloudflareD1 => (
             "cloudflare-d1",
             include_bytes!("../../assets/engines/cloudflare-d1.svg"),

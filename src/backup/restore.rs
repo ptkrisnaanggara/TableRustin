@@ -196,7 +196,9 @@ pub async fn run_builtin(db: &Database, script: &str) -> Result<RestoreReport> {
         DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb | DbKind::MsSql => {
             db.run_transaction(statements).await?;
         }
-        DbKind::MySql | DbKind::ClickHouse => {
+        // Snowflake commits each CREATE on its own, so a transaction
+        // would not cover the tables a script makes.
+        DbKind::MySql | DbKind::ClickHouse | DbKind::Snowflake => {
             let outcomes = db.run_script(statements).await;
             if let Some((i, o)) = outcomes.iter().enumerate().find(|(_, o)| o.result.is_err()) {
                 bail!(

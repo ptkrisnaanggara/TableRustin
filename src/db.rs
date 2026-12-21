@@ -87,6 +87,7 @@ enum Pool {
     DuckDb(crate::duck::Duck),
     LibSql(crate::libsql::LibSql),
     D1(crate::d1::D1),
+    Snowflake(Box<crate::snowflake::Snowflake>),
     MsSql(crate::mssql::MsSql),
     ClickHouse(crate::clickhouse::ClickHouse),
 }
@@ -381,6 +382,7 @@ fn version_label(engine: Engine, v: &str) -> String {
             format!("SQL Server {release}({v})")
         }
         Engine::ClickHouse => format!("ClickHouse {v}"),
+        Engine::Snowflake => format!("Snowflake {v}"),
         Engine::MySql | Engine::MariaDb | Engine::SingleStore => v.to_string(),
     }
 }
@@ -409,6 +411,18 @@ impl Database {
             _ if engine == Engine::LibSql => {
                 Pool::LibSql(crate::libsql::LibSql::new(&cfg.host, &cfg.password)?)
             }
+            DbKind::Snowflake => Pool::Snowflake(Box::new(
+                crate::snowflake::Snowflake::connect(&crate::snowflake::Login {
+                    account: &cfg.host,
+                    user: &cfg.user,
+                    password: &cfg.password,
+                    key_file: &cfg.key_file,
+                    warehouse: &cfg.warehouse,
+                    role: &cfg.role,
+                    database: &cfg.database,
+                })
+                .await?,
+            )),
             _ if engine == Engine::CloudflareD1 => {
                 Pool::D1(crate::d1::D1::connect(&cfg.host, &cfg.password, &cfg.database).await?)
             }
@@ -530,6 +544,7 @@ impl Database {
             Pool::DuckDb(d) => d.run(sql).await,
             Pool::LibSql(l) => l.run(sql).await,
             Pool::D1(d) => d.run(sql).await,
+            Pool::Snowflake(sf) => sf.run(sql).await,
             Pool::MsSql(m) => m.run(sql).await,
             Pool::ClickHouse(c) => c.run(sql).await,
         }
@@ -548,6 +563,7 @@ impl Database {
             Pool::DuckDb(d) => d.for_each_row(sql, f).await,
             Pool::LibSql(l) => l.for_each_row(sql, f).await,
             Pool::D1(d) => d.for_each_row(sql, f).await,
+            Pool::Snowflake(sf) => sf.for_each_row(sql, f).await,
             Pool::MsSql(m) => m.for_each_row(sql, f).await,
             Pool::ClickHouse(c) => c.for_each_row(sql, f).await,
         }
@@ -567,6 +583,7 @@ impl Database {
             Pool::DuckDb(d) => d.for_each_row_literal(sql, f).await,
             Pool::LibSql(l) => l.for_each_row_literal(sql, f).await,
             Pool::D1(d) => d.for_each_row_literal(sql, f).await,
+            Pool::Snowflake(sf) => sf.for_each_row_literal(sql, f).await,
             Pool::MsSql(m) => m.for_each_row_literal(sql, f).await,
             Pool::ClickHouse(c) => c.for_each_row_literal(sql, f).await,
         }
@@ -587,6 +604,7 @@ impl Database {
             Pool::DuckDb(d) => d.run_script(statements).await,
             Pool::LibSql(l) => l.run_script(statements).await,
             Pool::D1(d) => d.run_script(statements).await,
+            Pool::Snowflake(sf) => sf.run_script(statements).await,
             Pool::MsSql(m) => m.run_script(statements).await,
             Pool::ClickHouse(c) => c.run_script(statements).await,
         }
@@ -601,6 +619,7 @@ impl Database {
             Pool::DuckDb(d) => d.run_transaction(statements).await,
             Pool::LibSql(l) => l.run_transaction(statements).await,
             Pool::D1(d) => d.run_transaction(statements).await,
+            Pool::Snowflake(sf) => sf.run_transaction(statements).await,
             Pool::MsSql(m) => m.run_transaction(statements).await,
             Pool::ClickHouse(c) => c.run_transaction(statements).await,
         }
@@ -616,6 +635,7 @@ impl Database {
             (_, DbKind::DuckDb) => "SELECT version()",
             (_, DbKind::MsSql) => "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64))",
             (_, DbKind::ClickHouse) => "SELECT version()",
+            (_, DbKind::Snowflake) => "SELECT CURRENT_VERSION()",
         };
         let rs = self.run(sql).await?;
         let v = rs.cell(0, 0).unwrap_or("?").to_string();
@@ -669,6 +689,11 @@ impl Database {
             DbKind::ClickHouse => {
                 "SELECT NULL, name, if(engine LIKE '%View', 'VIEW', 'TABLE') FROM system.tables \
                  WHERE database = currentDatabase() AND NOT is_temporary ORDER BY name"
+            }
+            DbKind::Snowflake => {
+                "SELECT table_schema, table_name, table_type FROM information_schema.tables \
+                 WHERE table_schema <> 'INFORMATION_SCHEMA' \
+                 ORDER BY table_schema = 'PUBLIC' DESC, table_schema, table_name"
             }
         };
         let rs = self.run(sql).await?;
@@ -751,10 +776,26 @@ impl Database {
                  is_in_primary_key FROM system.columns \
                  WHERE database = currentDatabase() AND table = {name} ORDER BY position"
             ),
+            DbKind::Snowflake => {
+                let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("PUBLIC")));
+                format!(
+                    "SELECT column_name, CASE \
+                     WHEN data_type = 'NUMBER' THEN 'NUMBER(' || numeric_precision || ',' || numeric_scale || ')' \
+                     WHEN data_type = 'TEXT' AND character_maximum_length < 16777216 \
+                       THEN 'VARCHAR(' || character_maximum_length || ')' \
+                     WHEN data_type = 'TEXT' THEN 'VARCHAR' \
+                     WHEN data_type LIKE 'TIMESTAMP%' OR data_type = 'TIME' \
+                       THEN data_type || '(' || datetime_precision || ')' \
+                     ELSE data_type END, \
+                     is_nullable = 'YES', column_default, FALSE \
+                     FROM information_schema.columns \
+                     WHERE table_schema = {schema} AND table_name = {name} ORDER BY ordinal_position"
+                )
+            }
         };
         let rs = self.run(&sql).await?;
         let truthy = |c: &Cell| matches!(c.as_deref(), Some("t" | "1" | "true"));
-        Ok(rs
+        let mut cols = rs
             .rows
             .iter()
             .map(|r| ColumnInfo {
@@ -764,7 +805,28 @@ impl Database {
                 default: r[3].clone(),
                 primary_key: truthy(&r[4]),
             })
-            .collect())
+            .collect::<Vec<_>>();
+        if k == DbKind::Snowflake {
+            // INFORMATION_SCHEMA does not say which columns form the key;
+            // SHOW PRIMARY KEYS does. Keys are not enforced, but the grid
+            // uses them to find the row to change.
+            let keys = self
+                .run(&format!(
+                    "SHOW PRIMARY KEYS IN TABLE {}",
+                    table.qualified(k)
+                ))
+                .await?;
+            if let Some(at) = keys.columns.iter().position(|c| c == "column_name") {
+                for r in &keys.rows {
+                    if let Some(name) = r.get(at).cloned().flatten() {
+                        for c in cols.iter_mut().filter(|c| c.name == name) {
+                            c.primary_key = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(cols)
     }
 
     pub async fn indexes(&self, table: &TableRef) -> Result<Vec<IndexInfo>> {
@@ -772,6 +834,14 @@ impl Database {
         let name = quote_literal(k, Some(&table.name));
         let sql = match k {
             DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
+            // No indexes: the clustering key, if any, is the nearest thing.
+            DbKind::Snowflake => {
+                let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("PUBLIC")));
+                format!(
+                    "SELECT 'clustering key', clustering_key, FALSE FROM information_schema.tables \
+                     WHERE table_schema = {schema} AND table_name = {name} AND clustering_key IS NOT NULL"
+                )
+            }
             DbKind::Postgres if self.engine == Engine::Redshift => return Ok(Vec::new()),
             DbKind::Postgres => {
                 let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("public")));
@@ -848,6 +918,26 @@ impl Database {
         let k = self.kind;
         match k {
             DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
+            DbKind::Snowflake => {
+                let word = if self
+                    .tables()
+                    .await?
+                    .iter()
+                    .any(|t| t.is_view && t.name == table.name && t.schema == table.schema)
+                {
+                    "VIEW"
+                } else {
+                    "TABLE"
+                };
+                let rs = self
+                    .run(&format!(
+                        "SELECT GET_DDL({}, {})",
+                        quote_literal(k, Some(word)),
+                        quote_literal(k, Some(&table.qualified(k)))
+                    ))
+                    .await?;
+                Ok(rs.cell(0, 0).unwrap_or_default().trim().to_string())
+            }
             DbKind::DuckDb => {
                 let schema = quote_literal(k, Some(table.schema.as_deref().unwrap_or("main")));
                 let name = quote_literal(k, Some(&table.name));
@@ -918,6 +1008,11 @@ impl Database {
     pub async fn all_columns(&self) -> Result<Vec<(Option<String>, String, String)>> {
         let sql = match self.kind {
             DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
+            DbKind::Snowflake => {
+                "SELECT table_schema, table_name, column_name FROM information_schema.columns \
+                 WHERE table_schema <> 'INFORMATION_SCHEMA' \
+                 ORDER BY table_schema, table_name, ordinal_position"
+            }
             DbKind::Postgres => {
                 "SELECT table_schema, table_name, column_name FROM information_schema.columns \
                  WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
@@ -962,6 +1057,20 @@ impl Database {
     pub async fn databases(&self) -> Result<(Vec<String>, String)> {
         let (list, current) = match self.kind {
             DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
+            DbKind::Snowflake => {
+                let rs = self.run("SHOW TERSE DATABASES").await?;
+                let at = rs.columns.iter().position(|c| c == "name").unwrap_or(1);
+                let mut names: Vec<String> =
+                    rs.rows.iter().filter_map(|r| r.get(at).cloned().flatten()).collect();
+                names.sort();
+                let current = self
+                    .run("SELECT CURRENT_DATABASE()")
+                    .await?
+                    .cell(0, 0)
+                    .unwrap_or("")
+                    .to_string();
+                return Ok((names, current));
+            }
             DbKind::Sqlite if self.engine == Engine::CloudflareD1 => {
                 let Pool::D1(d1) = &self.pool else {
                     return Ok((Vec::new(), String::new()));
@@ -1040,7 +1149,11 @@ impl Database {
             Pool::MySql(p) => p.close().await,
             Pool::Sqlite(p) => p.close().await,
             Pool::MsSql(m) => m.close().await,
-            Pool::DuckDb(_) | Pool::LibSql(_) | Pool::D1(_) | Pool::ClickHouse(_) => {}
+            Pool::DuckDb(_)
+            | Pool::LibSql(_)
+            | Pool::D1(_)
+            | Pool::Snowflake(_)
+            | Pool::ClickHouse(_) => {}
         }
     }
 }

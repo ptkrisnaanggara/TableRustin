@@ -152,6 +152,8 @@ async fn seed(db: &Database) {
              DELETE FROM orders WHERE id = 2;"
         }
         DbKind::Redis | DbKind::MongoDb => unreachable!("not a SQL database"),
+        // Tested against a stand-in in tests/snowflake.rs.
+        DbKind::Snowflake => unreachable!("no local Snowflake server"),
     };
     let statements = tablerustin::sql::split_statements(db.kind, script);
     for o in db.run_script(statements).await {

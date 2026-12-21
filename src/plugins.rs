@@ -338,6 +338,7 @@ fn engine_id(kind: DbKind) -> &'static str {
         DbKind::DuckDb => "duckdb",
         DbKind::MsSql => "sqlserver",
         DbKind::ClickHouse => "clickhouse",
+        DbKind::Snowflake => "snowflake",
         DbKind::Redis => "redis",
         DbKind::MongoDb => "mongodb",
     }

@@ -119,6 +119,7 @@ impl CreateTable {
             DbKind::Sqlite | DbKind::DuckDb => "integer",
             DbKind::MsSql => "int IDENTITY(1, 1)",
             DbKind::ClickHouse => "UInt64",
+            DbKind::Snowflake => "NUMBER(38, 0) AUTOINCREMENT",
             DbKind::Redis | DbKind::MongoDb => "",
         };
         Self {
@@ -126,6 +127,7 @@ impl CreateTable {
                 DbKind::Postgres => "public".into(),
                 DbKind::DuckDb => "main".into(),
                 DbKind::MsSql => "dbo".into(),
+                DbKind::Snowflake => "PUBLIC".into(),
                 _ => String::new(),
             },
             name: String::new(),
@@ -381,6 +383,21 @@ fn type_suggestions(kind: DbKind) -> &'static [&'static str] {
             "UUID",
             "Array(String)",
             "Map(String, String)",
+        ],
+        DbKind::Snowflake => &[
+            "NUMBER(38, 0)",
+            "NUMBER(12, 2)",
+            "FLOAT",
+            "VARCHAR",
+            "VARCHAR(255)",
+            "BOOLEAN",
+            "DATE",
+            "TIMESTAMP_NTZ",
+            "TIMESTAMP_TZ",
+            "VARIANT",
+            "ARRAY",
+            "OBJECT",
+            "BINARY",
         ],
     }
 }

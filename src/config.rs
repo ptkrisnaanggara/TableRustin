@@ -16,6 +16,7 @@ pub enum DbKind {
     DuckDb,
     MsSql,
     ClickHouse,
+    Snowflake,
     /// Not SQL: a key-value store with its own workspace.
     Redis,
     /// Not SQL: documents in collections, with its own workspace.
@@ -31,6 +32,7 @@ impl DbKind {
             DbKind::DuckDb => "DuckDB",
             DbKind::MsSql => "SQL Server",
             DbKind::ClickHouse => "ClickHouse",
+            DbKind::Snowflake => "Snowflake",
             DbKind::Redis => "Redis",
             DbKind::MongoDb => "MongoDB",
         }
@@ -58,13 +60,14 @@ pub enum Engine {
     DuckDb,
     SqlServer,
     ClickHouse,
+    Snowflake,
     Redis,
     MongoDb,
 }
 
 impl Engine {
     /// In the order the picker shows them.
-    pub const ALL: [Engine; 15] = [
+    pub const ALL: [Engine; 16] = [
         Engine::Postgres,
         Engine::MySql,
         Engine::MariaDb,
@@ -72,6 +75,7 @@ impl Engine {
         Engine::Sqlite,
         Engine::DuckDb,
         Engine::ClickHouse,
+        Engine::Snowflake,
         Engine::Redis,
         Engine::MongoDb,
         Engine::LibSql,
@@ -92,6 +96,7 @@ impl Engine {
             Engine::DuckDb => DbKind::DuckDb,
             Engine::SqlServer => DbKind::MsSql,
             Engine::ClickHouse => DbKind::ClickHouse,
+            Engine::Snowflake => DbKind::Snowflake,
             Engine::Redis => DbKind::Redis,
             Engine::MongoDb => DbKind::MongoDb,
         }
@@ -106,6 +111,7 @@ impl Engine {
             DbKind::DuckDb => Engine::DuckDb,
             DbKind::MsSql => Engine::SqlServer,
             DbKind::ClickHouse => Engine::ClickHouse,
+            DbKind::Snowflake => Engine::Snowflake,
             DbKind::Redis => Engine::Redis,
             DbKind::MongoDb => Engine::MongoDb,
         }
@@ -126,6 +132,7 @@ impl Engine {
             Engine::DuckDb => "DuckDB",
             Engine::SqlServer => "SQL Server",
             Engine::ClickHouse => "ClickHouse",
+            Engine::Snowflake => "Snowflake",
             Engine::Redis => "Redis",
             Engine::MongoDb => "MongoDB",
         }
@@ -147,6 +154,7 @@ impl Engine {
             Engine::DuckDb => "Dk",
             Engine::SqlServer => "Ms",
             Engine::ClickHouse => "Ch",
+            Engine::Snowflake => "Sf",
             Engine::Redis => "Rd",
             Engine::MongoDb => "Mg",
         }
@@ -168,6 +176,7 @@ impl Engine {
             Engine::DuckDb => [214, 170, 0],
             Engine::SqlServer => [196, 44, 44],
             Engine::ClickHouse => [250, 204, 21],
+            Engine::Snowflake => [41, 181, 232],
             Engine::Redis => [214, 50, 40],
             Engine::MongoDb => [0, 132, 80],
         }
@@ -189,6 +198,7 @@ impl Engine {
             Engine::DuckDb => "Local file",
             Engine::SqlServer => "Server",
             Engine::ClickHouse => "HTTP interface",
+            Engine::Snowflake => "Cloud data warehouse",
             Engine::Redis => "Keys and values",
             Engine::MongoDb => "Documents",
         }
@@ -214,6 +224,9 @@ impl Engine {
             Engine::ClickHouse => {
                 "Over the HTTP interface (port 8123, or 8443 with HTTPS). Optionally over SSH."
             }
+            Engine::Snowflake => {
+                "Over the Snowflake SQL API: account, user, warehouse, and a programmatic access token or a key pair."
+            }
             Engine::Postgres | Engine::MySql | Engine::MariaDb => {
                 "Host, port, user and password, optionally over an SSH tunnel."
             }
@@ -236,7 +249,11 @@ impl Engine {
             Engine::ClickHouse => 8123,
             Engine::Redis => 6379,
             Engine::MongoDb => 27017,
-            Engine::Sqlite | Engine::LibSql | Engine::CloudflareD1 | Engine::DuckDb => 0,
+            Engine::Sqlite
+            | Engine::LibSql
+            | Engine::CloudflareD1
+            | Engine::DuckDb
+            | Engine::Snowflake => 0,
         }
     }
 
@@ -251,6 +268,7 @@ impl Engine {
             Engine::ClickHouse => ("default", "default"),
             Engine::Redis => ("", "0"),
             Engine::MongoDb => ("", "test"),
+            Engine::Snowflake => ("", ""),
             Engine::Sqlite | Engine::LibSql | Engine::CloudflareD1 | Engine::DuckDb => ("", ""),
         }
     }
@@ -268,7 +286,7 @@ impl Engine {
     /// Reached through a cloud provider's HTTPS API with an account and a
     /// token, rather than a host and port.
     pub fn is_cloud_api(self) -> bool {
-        matches!(self, Engine::CloudflareD1)
+        matches!(self, Engine::CloudflareD1 | Engine::Snowflake)
     }
 
     /// Whether a connection can be pointed at another database by name,
@@ -316,6 +334,7 @@ impl Engine {
                 | Engine::CloudflareD1
                 | Engine::SqlServer
                 | Engine::ClickHouse
+                | Engine::Snowflake
                 | Engine::Redis
                 | Engine::MongoDb
         )
@@ -422,6 +441,16 @@ pub struct ConnectionConfig {
     /// The group the connection is listed under; empty for none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    /// Snowflake: the warehouse queries run on; empty for the user's default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub warehouse: String,
+    /// Snowflake: the role to use; empty for the user's default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    /// Snowflake: a private key file for key-pair sign-in. When set, the
+    /// password field holds the key's passphrase, if it has one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_file: String,
 }
 
 impl Default for ConnectionConfig {
@@ -457,6 +486,9 @@ impl ConnectionConfig {
             trust_server_cert: false,
             https: false,
             group: String::new(),
+            warehouse: String::new(),
+            role: String::new(),
+            key_file: String::new(),
         }
     }
 
@@ -507,6 +539,13 @@ impl ConnectionConfig {
                 .unwrap_or_else(|| engine.label().into())
         } else if engine.is_url_based() {
             libsql_host(&self.host).to_string()
+        } else if engine == Engine::Snowflake {
+            let account = snowflake_account(&self.host);
+            match (self.user.trim(), account.is_empty()) {
+                (_, true) => engine.label().into(),
+                ("", false) => account,
+                (user, false) => format!("{user}@{account}"),
+            }
         } else if engine.is_cloud_api() {
             if self.database.trim().is_empty() {
                 engine.label().into()
@@ -533,6 +572,16 @@ impl ConnectionConfig {
             }
             Engine::CloudflareD1 => {
                 return format!("{} · account {}", self.database.trim(), self.host.trim())
+            }
+            Engine::Snowflake => {
+                let mut s = format!("{}@{}", self.user.trim(), snowflake_account(&self.host));
+                if !self.database.trim().is_empty() {
+                    s = format!("{s}/{}", self.database.trim());
+                }
+                if !self.warehouse.trim().is_empty() {
+                    s = format!("{s} · {}", self.warehouse.trim());
+                }
+                return s;
             }
             _ if self.database.is_empty() => format!("{}:{}", self.host, self.port),
             _ => format!("{}:{}/{}", self.host, self.port, self.database),
@@ -563,6 +612,20 @@ impl ConnectionConfig {
                 Err("API token is required.".into())
             }
             Engine::CloudflareD1 => Ok(()),
+            Engine::Snowflake if snowflake_account(&self.host).is_empty() => {
+                Err("Account is required.".into())
+            }
+            Engine::Snowflake
+                if self.key_file.trim().is_empty() && self.password.trim().is_empty() =>
+            {
+                Err("Enter a programmatic access token, or choose a private key file.".into())
+            }
+            Engine::Snowflake
+                if !self.key_file.trim().is_empty() && self.user.trim().is_empty() =>
+            {
+                Err("User is required for key-pair sign-in.".into())
+            }
+            Engine::Snowflake => Ok(()),
             Engine::MongoDb if is_mongo_uri(&self.host) => {
                 if self.ssh.enabled && self.host.trim().starts_with("mongodb+srv:") {
                     Err("An SSH tunnel cannot be used with a mongodb+srv:// URI: use the host and port instead.".into())
@@ -584,6 +647,17 @@ impl ConnectionConfig {
 pub fn is_mongo_uri(host: &str) -> bool {
     let h = host.trim();
     h.starts_with("mongodb://") || h.starts_with("mongodb+srv://")
+}
+
+/// The Snowflake account identifier from what the user typed: "myorg-acct",
+/// "myorg-acct.snowflakecomputing.com" or a whole https:// URL.
+pub fn snowflake_account(host: &str) -> String {
+    let h = host.trim();
+    let h = h.split_once("://").map(|(_, r)| r).unwrap_or(h);
+    let h = h.split('/').next().unwrap_or(h);
+    h.strip_suffix(".snowflakecomputing.com")
+        .unwrap_or(h)
+        .to_string()
 }
 
 /// "libsql://db-org.turso.io/" -> "db-org.turso.io".

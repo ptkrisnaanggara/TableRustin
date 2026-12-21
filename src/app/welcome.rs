@@ -26,6 +26,8 @@ pub struct ConnectionForm {
     /// goes back to the form rather than closing.
     back_to_form: bool,
     engine_search: String,
+    /// Snowflake: signing in with a key pair rather than a token.
+    key_pair: bool,
 }
 
 impl ConnectionForm {
@@ -36,6 +38,7 @@ impl ConnectionForm {
             cfg.port.to_string()
         };
         let picked = cfg.engine();
+        let key_pair = !cfg.key_file.trim().is_empty();
         Self {
             cfg,
             is_new,
@@ -46,6 +49,7 @@ impl ConnectionForm {
             picked,
             back_to_form: false,
             engine_search: String::new(),
+            key_pair,
         }
     }
 
@@ -719,6 +723,100 @@ impl Welcome {
                             }
                         }
                         ui.end_row();
+                    } else if engine == Engine::Snowflake {
+                        form_label(ui, "Account");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.host)
+                                .hint_text("myorg-myaccount")
+                                .desired_width(280.0),
+                        )
+                        .on_hover_text(
+                            "The account identifier, as in myorg-myaccount.snowflakecomputing.com. \
+                             The whole URL works too.",
+                        );
+                        ui.end_row();
+
+                        form_label(ui, "User");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.user)
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+
+                        form_label(ui, "Sign in with");
+                        let before = form.key_pair;
+                        theme::segmented(
+                            ui,
+                            &mut form.key_pair,
+                            &[(false, "Access token"), (true, "Key pair")],
+                        );
+                        if before != form.key_pair {
+                            // The field holds a token for one, a passphrase
+                            // for the other.
+                            form.cfg.password.clear();
+                            if !form.key_pair {
+                                form.cfg.key_file.clear();
+                            }
+                        }
+                        ui.end_row();
+
+                        if form.key_pair {
+                            form_label(ui, "Private key");
+                            super::pick::path_field(
+                                ui,
+                                "snowflake-key",
+                                &mut form.cfg.key_file,
+                                "rsa_key.p8",
+                                240.0,
+                                super::pick::Mode::Open(vec![
+                                    ("Private keys", vec!["p8", "pem", "key"]),
+                                    ("All files", vec!["*"]),
+                                ]),
+                            );
+                            ui.end_row();
+
+                            form_label(ui, "Passphrase");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.cfg.password)
+                                    .password(true)
+                                    .hint_text("only for an encrypted key")
+                                    .desired_width(280.0),
+                            );
+                            ui.end_row();
+                        } else {
+                            form_label(ui, "Token");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.cfg.password)
+                                    .password(true)
+                                    .hint_text("a programmatic access token")
+                                    .desired_width(280.0),
+                            );
+                            ui.end_row();
+                        }
+
+                        form_label(ui, "Warehouse");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.warehouse)
+                                .hint_text("the user's default")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+
+                        form_label(ui, "Role");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.role)
+                                .hint_text("the user's default")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+
+                        form_label(ui, "Database");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.cfg.database)
+                                .hint_text("DATABASE, or DATABASE.SCHEMA")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
                     } else if engine == Engine::CloudflareD1 {
                         form_label(ui, "Account ID");
                         ui.add(
@@ -911,6 +1009,8 @@ impl Welcome {
                 ui.label(
                     RichText::new(if engine.is_url_based() {
                         "The auth token is stored encrypted."
+                    } else if engine == Engine::Snowflake {
+                        "The token or passphrase is stored encrypted. The key file stays where it is."
                     } else if engine.is_cloud_api() {
                         "The API token is stored encrypted."
                     } else {

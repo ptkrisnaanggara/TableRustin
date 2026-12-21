@@ -39,7 +39,12 @@ pub fn quote_ident(kind: DbKind, ident: &str) -> String {
     match kind {
         DbKind::MySql | DbKind::ClickHouse => format!("`{}`", ident.replace('`', "``")),
         DbKind::MsSql => format!("[{}]", ident.replace(']', "]]")),
-        DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb | DbKind::Redis | DbKind::MongoDb => {
+        DbKind::Postgres
+        | DbKind::Sqlite
+        | DbKind::DuckDb
+        | DbKind::Snowflake
+        | DbKind::Redis
+        | DbKind::MongoDb => {
             format!("\"{}\"", ident.replace('"', "\"\""))
         }
     }
@@ -50,9 +55,9 @@ pub fn quote_literal(kind: DbKind, value: Option<&str>) -> String {
     let Some(v) = value else { return "NULL".into() };
     let mut escaped = v.replace('\'', "''");
     match kind {
-        // MySQL and ClickHouse treat backslash as an escape character
-        // inside literals.
-        DbKind::MySql | DbKind::ClickHouse => {
+        // MySQL, ClickHouse and Snowflake treat backslash as an escape
+        // character inside literals.
+        DbKind::MySql | DbKind::ClickHouse | DbKind::Snowflake => {
             escaped = escaped.replace('\\', "\\\\");
             format!("'{escaped}'")
         }
@@ -134,7 +139,7 @@ impl Filter {
     pub fn to_sql(&self, kind: DbKind) -> String {
         let col = quote_ident(kind, &self.column);
         // Pattern operators on PostgreSQL need text, whatever the column type.
-        let pg_like = matches!(kind, DbKind::Postgres | DbKind::DuckDb);
+        let pg_like = matches!(kind, DbKind::Postgres | DbKind::DuckDb | DbKind::Snowflake);
         let text_col = match kind {
             _ if pg_like => format!("CAST({col} AS TEXT)"),
             DbKind::MsSql => format!("CAST({col} AS NVARCHAR(MAX))"),

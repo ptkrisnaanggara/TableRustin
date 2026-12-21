@@ -208,7 +208,8 @@ fn overview(ui: &mut egui::Ui, height: f32) {
             ui.label(
                 "A fast, native database client for SQL and NoSQL databases: \
                  PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, DuckDB, ClickHouse, \
-                 LibSQL, CockroachDB, Redshift, Greenplum, SingleStore, Redis and MongoDB.",
+                 Snowflake, Cloudflare D1, LibSQL, CockroachDB, Redshift, Greenplum, \
+                 SingleStore, Redis and MongoDB.",
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {

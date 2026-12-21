@@ -2,9 +2,9 @@
 
 A fast, native database client written in Rust, in the spirit of TablePlus.
 It connects to **PostgreSQL**, **MySQL**, **MariaDB**, **SQL Server**,
-**SQLite**, **DuckDB**, **ClickHouse**, **LibSQL (Turso)**, **CockroachDB**,
-**Amazon Redshift**, **Greenplum**, **SingleStore**, **Redis** and
-**MongoDB**. Browse, filter and edit data, review every change before it is
+**SQLite**, **DuckDB**, **ClickHouse**, **Snowflake**, **Cloudflare D1**,
+**LibSQL (Turso)**, **CockroachDB**, **Amazon Redshift**, **Greenplum**,
+**SingleStore**, **Redis** and **MongoDB**. Browse, filter and edit data, review every change before it is
 committed, run queries in a highlighted editor, back up on a schedule to
 a folder, S3, SFTP or FTP, and add your own tools with small plugins.
 
@@ -51,6 +51,8 @@ To build it yourself, see [Build and run](#build-and-run).
 | SQLite | sqlx, local file | file copy | yes |
 | DuckDB | embedded, local file | file copy (`COPY FROM DATABASE`) | yes |
 | LibSQL / Turso | Hrana over HTTP (URL + auth token) | – | local sqld |
+| Cloudflare D1 | Cloudflare REST API (account ID + API token) | – | stand-in for the API |
+| Snowflake | SQL API v2 (access token or key pair) | – | stand-in for the API |
 | CockroachDB | PostgreSQL protocol | – | yes |
 | Greenplum | PostgreSQL protocol | pg_dump | no |
 | Amazon Redshift | PostgreSQL protocol | – | no (experimental) |
@@ -83,6 +85,24 @@ Known limits:
   Grid edits become `ALTER TABLE … UPDATE` mutations (waited for) and
   lightweight `DELETE`s; key columns cannot be changed. Each HTTP request
   stands alone, so `SET` does not carry over between queries.
+- Cloudflare D1 is reached over Cloudflare's REST API: each statement is
+  one HTTPS request. The API token needs the *D1 Edit* permission (*D1
+  Read* for browsing only). Grid edits and restores go as one D1 batch, so
+  they apply all or nothing; D1 refuses `BEGIN` and `COMMIT` from outside a
+  Worker. D1's own `_cf_` tables are hidden and left out of backups.
+- Snowflake is reached over its SQL API with a programmatic access token,
+  or a key pair (an unencrypted or encrypted PKCS#8 key, AES or 3DES, as
+  Snowflake's guide makes it). Each request stands alone, so `USE` and
+  `ALTER SESSION` do not carry over between queries: set the warehouse,
+  role and `DATABASE.SCHEMA` in the connection instead. Grid edits run in
+  one transaction (a Snowflake Scripting block that rolls back on error);
+  restores stop at the first error, since each `CREATE` commits on its
+  own. Snowflake has no indexes, so the structure view shows the
+  clustering key; primary keys come from `SHOW PRIMARY KEYS` and are not
+  enforced by Snowflake. The SQL script backup holds the tables and views
+  of every schema, but no stages, pipes, tasks or procedures.
+- Cloudflare D1 and Snowflake are tested against local stand-ins that
+  answer the way the two APIs document, not against the real services.
 - Redis shows at most the first 1000 items of a hash, list, set, sorted set
   or stream, and streams are read-only. Module types (JSON, time series…)
   are shown as text. Redis Cluster and Sentinel are not supported.
@@ -247,8 +267,8 @@ On macOS, Ctrl is Cmd.
 - *Restore* reads TableRustin backups, plain `.sql` / `.sql.gz` scripts,
   `pg_dump` archives (through `pg_restore`), `mysqldump` files and SQLite
   and DuckDB database files; the kind is detected from the file. Every
-  engine except MySQL and ClickHouse restores in one transaction, so a
-  failed restore changes nothing.
+  engine except MySQL, ClickHouse and Snowflake restores in one transaction,
+  so a failed restore changes nothing.
 - Backup jobs (welcome screen → *Backups*) keep backups in a local folder,
   on S3 or any S3-compatible service (MinIO, R2, B2, Spaces…), over SFTP,
   or on an FTP / FTPS server, and delete all but the latest *N*.
@@ -432,6 +452,11 @@ TABLERUSTIN_TEST_CLICKHOUSE=127.0.0.1:8123:default::default \
 cargo test
 ```
 
+Cloudflare D1 and Snowflake need nothing: `tests/d1.rs` and
+`tests/snowflake.rs` start their own stand-ins for the two APIs. The
+Snowflake test signs in with the throwaway keys in `tests/fixtures/`, which
+are for the tests only.
+
 Redis and MongoDB take `host:port:user:password` (the user may be empty).
 The Redis test uses database 3 and the MongoDB test the `trtest` database,
 and both empty them:
@@ -453,6 +478,8 @@ cargo test
 | `src/libsql.rs` | LibSQL / Turso over HTTP (Hrana v2 pipelines and batches) |
 | `src/mssql.rs` | SQL Server over TDS: one connection, values as SQL Server prints them |
 | `src/clickhouse.rs` | ClickHouse over HTTP: TabSeparated results, Values literals for backups |
+| `src/d1.rs` | Cloudflare D1 over the Cloudflare REST API |
+| `src/snowflake.rs` | Snowflake over the SQL API: key-pair JWTs, partitions, value decoding |
 | `src/redisdb.rs` | Redis: key scanning, values, item edits as commands, the console |
 | `src/mongo.rs` | MongoDB: documents, indexes, the shell syntax parser and printer |
 | `src/ssh.rs` | SSH tunnels and host key checks |

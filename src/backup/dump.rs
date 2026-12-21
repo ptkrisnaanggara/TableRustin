@@ -62,7 +62,9 @@ impl BackupFormat {
             (BackupFormat::Native, DbKind::MySql) => "mysqldump",
             (BackupFormat::Native, DbKind::Sqlite) => "Database file",
             (BackupFormat::Native, DbKind::DuckDb) => "Database file",
-            (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse) => "Not available",
+            (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse | DbKind::Snowflake) => {
+                "Not available"
+            }
         }
     }
 
@@ -74,7 +76,9 @@ impl BackupFormat {
             (BackupFormat::Native, DbKind::MySql) => "sql.gz",
             (BackupFormat::Native, DbKind::Sqlite) => "sqlite",
             (BackupFormat::Native, DbKind::DuckDb) => "duckdb",
-            (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse) => "sql.gz",
+            (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse | DbKind::Snowflake) => {
+                "sql.gz"
+            }
         }
     }
 
@@ -104,7 +108,11 @@ impl BackupFormat {
             (BackupFormat::Sql, DbKind::ClickHouse) => {
                 "Tables (with their engine and settings), data and views, written by TableRustin."
             }
-            (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse) => {
+            (BackupFormat::Sql, DbKind::Snowflake) => {
+                "Tables and views of every schema, with their data, written by TableRustin. \
+                 Stages, pipes, tasks and procedures are not included."
+            }
+            (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse | DbKind::Snowflake) => {
                 "TableRustin has no native backup for this engine."
             }
             (BackupFormat::Native, DbKind::Postgres) => {
@@ -227,7 +235,7 @@ pub async fn backup_to_file(
         }
         (BackupFormat::Native, DbKind::Postgres) => pg_dump(db, cfg, path).await?,
         (BackupFormat::Native, DbKind::MySql) => mysqldump(db, cfg, path).await?,
-        (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse) => {
+        (BackupFormat::Native, DbKind::MsSql | DbKind::ClickHouse | DbKind::Snowflake) => {
             unreachable!("no native backup")
         }
     };
@@ -248,6 +256,7 @@ pub async fn current_database(db: &Database) -> Result<String> {
         DbKind::DuckDb => "SELECT current_database()",
         DbKind::MsSql => "SELECT DB_NAME()",
         DbKind::ClickHouse => "SELECT currentDatabase()",
+        DbKind::Snowflake => "SELECT CURRENT_DATABASE()",
     };
     db.run(sql)
         .await?
@@ -278,6 +287,7 @@ pub async fn write_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
         DbKind::DuckDb => duck_sql(db, out).await,
         DbKind::MsSql => mssql_sql(db, out).await,
         DbKind::ClickHouse => clickhouse_sql(db, out).await,
+        DbKind::Snowflake => snowflake_sql(db, out).await,
     }
 }
 
@@ -420,11 +430,15 @@ async fn insert_columns(
     let mut header = String::new();
     let mut batch: Vec<String> = Vec::with_capacity(batch_size);
     let mut rows = 0u64;
+    // Snowflake refuses PARSE_JSON and the like in a VALUES list, so its
+    // rows go in as SELECTs.
+    let snowflake = kind == DbKind::Snowflake;
     let flush = |out: &mut (dyn Write + Send), header: &str, batch: &mut Vec<String>| {
         if batch.is_empty() {
             return Ok::<(), anyhow::Error>(());
         }
-        writeln!(out, "{header}{};", batch.join(",\n"))?;
+        let sep = if snowflake { "\nUNION ALL\n" } else { ",\n" };
+        writeln!(out, "{header}{};", batch.join(sep))?;
         batch.clear();
         Ok(())
     };
@@ -433,9 +447,17 @@ async fn insert_columns(
         |cols, values: &[String]| {
             if header.is_empty() {
                 let names: Vec<String> = cols.iter().map(|c| quote_ident(kind, c)).collect();
-                header = format!("INSERT INTO {qualified} ({}) VALUES\n", names.join(", "));
+                header = if snowflake {
+                    format!("INSERT INTO {qualified} ({})\n", names.join(", "))
+                } else {
+                    format!("INSERT INTO {qualified} ({}) VALUES\n", names.join(", "))
+                };
             }
-            batch.push(format!("({})", values.join(", ")));
+            batch.push(if snowflake {
+                format!("SELECT {}", values.join(", "))
+            } else {
+                format!("({})", values.join(", "))
+            });
             rows += 1;
             if batch.len() >= batch_size {
                 flush(&mut *out, &header, &mut batch)?;
@@ -447,6 +469,71 @@ async fn insert_columns(
     flush(out, &header, &mut batch)?;
     stats.rows += rows;
     Ok(())
+}
+
+/// Puts `qualified` in place of the object name that follows `word` (TABLE
+/// or VIEW) in a CREATE statement, so the object is restored into its own
+/// schema rather than the session's.
+fn qualify_create(ddl: &str, word: &str, qualified: &str) -> String {
+    let upper = ddl.to_ascii_uppercase();
+    let Some(at) = upper.find(&format!("{word} ")) else {
+        return ddl.to_string();
+    };
+    let start = at + word.len() + 1;
+    let rest = &ddl[start..];
+    let skipped = rest.len() - rest.trim_start().len();
+    let rest = rest.trim_start();
+    let mut end = 0;
+    let mut quoted = false;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            c if !quoted && (c.is_whitespace() || c == '(') => break,
+            _ => {}
+        }
+        end = i + c.len_utf8();
+    }
+    format!("{}{qualified}{}", &ddl[..start + skipped], &rest[end..])
+}
+
+async fn snowflake_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
+    let k = DbKind::Snowflake;
+    let mut stats = DumpStats::default();
+    let tables = db.tables().await?;
+    let schemas: std::collections::BTreeSet<String> =
+        tables.iter().filter_map(|t| t.schema.clone()).collect();
+    for s in &schemas {
+        writeln!(out, "CREATE SCHEMA IF NOT EXISTS {};", quote_ident(k, s))?;
+    }
+    writeln!(out)?;
+    let ddl = |word: &'static str, t: &TableRef| {
+        let name = t.qualified(k);
+        async move {
+            let rs = db
+                .run(&format!(
+                    "SELECT GET_DDL({}, {})",
+                    quote_literal(k, Some(word)),
+                    quote_literal(k, Some(&name))
+                ))
+                .await?;
+            let text = rs.cell(0, 0).unwrap_or_default().to_string();
+            Ok::<String, anyhow::Error>(statement(&qualify_create(&text, word, &name)))
+        }
+    };
+    for t in tables.iter().filter(|t| !t.is_view) {
+        let table = t.table_ref();
+        writeln!(out, "-- Table {}", table.qualified(k))?;
+        writeln!(out, "{}", ddl("TABLE", &table).await?)?;
+        insert_rows(db, &table, out, &mut stats).await?;
+        writeln!(out)?;
+        stats.tables += 1;
+    }
+    for t in tables.iter().filter(|t| t.is_view) {
+        let table = t.table_ref();
+        writeln!(out, "-- View {}", table.qualified(k))?;
+        writeln!(out, "{}\n", ddl("VIEW", &table).await?)?;
+    }
+    Ok(stats)
 }
 
 async fn sqlite_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
@@ -1267,6 +1354,26 @@ async fn mysqldump(db: &Database, cfg: &ConnectionConfig, path: &Path) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snowflake_ddl_is_qualified() {
+        assert_eq!(
+            qualify_create(
+                "create or replace TABLE ITEMS (\n\tID NUMBER(38,0)\n);",
+                "TABLE",
+                "\"SALES\".\"ITEMS\""
+            ),
+            "create or replace TABLE \"SALES\".\"ITEMS\" (\n\tID NUMBER(38,0)\n);"
+        );
+        assert_eq!(
+            qualify_create(
+                "create or replace view \"My View\"(A) as select 1 as a;",
+                "VIEW",
+                "\"S\".\"My View\""
+            ),
+            "create or replace view \"S\".\"My View\"(A) as select 1 as a;"
+        );
+    }
 
     #[test]
     fn strips_view_definer() {

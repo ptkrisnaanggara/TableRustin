@@ -1,6 +1,7 @@
 TableRustin is a fast, native database client written in Rust. One app for
-PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, DuckDB, ClickHouse, LibSQL
-(Turso), CockroachDB, Redshift, Greenplum, SingleStore, Redis and MongoDB.
+PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, DuckDB, ClickHouse,
+Snowflake, Cloudflare D1, LibSQL (Turso), CockroachDB, Redshift, Greenplum,
+SingleStore, Redis and MongoDB.
 
 ## Downloads
 

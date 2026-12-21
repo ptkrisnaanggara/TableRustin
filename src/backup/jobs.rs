@@ -590,6 +590,9 @@ pub async fn reachable(job: &BackupJob, connections: &ConnectionStore) -> bool {
         targets.push(host_port(&crate::libsql::http_url(&cfg.host)));
     } else if engine == crate::config::Engine::CloudflareD1 {
         targets.push(host_port(&crate::d1::api_base()));
+    } else if engine == crate::config::Engine::Snowflake {
+        let account = crate::config::snowflake_account(&cfg.host);
+        targets.push(host_port(&crate::snowflake::api_base(&account)));
     } else if !engine.is_server() {
     } else if cfg.ssh.enabled {
         targets.push((cfg.ssh.host.clone(), cfg.ssh.port));

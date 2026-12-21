@@ -20,6 +20,7 @@ pub mod mssql;
 pub mod plugins;
 pub mod redisdb;
 pub mod secret;
+pub mod snowflake;
 pub mod sql;
 pub mod ssh;
 

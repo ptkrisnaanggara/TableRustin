@@ -77,8 +77,9 @@ by or sponsored by the makers of any database or service it connects to, or
 of any other database client.
 
 PostgreSQL, MySQL, MariaDB, Microsoft SQL Server, SQLite, DuckDB,
-ClickHouse, LibSQL, Turso, CockroachDB, Amazon Redshift, Greenplum,
-SingleStore, Redis, MongoDB, Amazon S3 and other names are trademarks of
+ClickHouse, Snowflake, Cloudflare, Cloudflare D1, LibSQL, Turso, CockroachDB,
+Amazon Redshift, Greenplum, SingleStore, Redis, MongoDB, Amazon S3 and other
+names are trademarks of
 their respective owners. Their names and logos are used only to show which
 database a connection uses.
 

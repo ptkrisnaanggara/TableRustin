@@ -225,6 +225,40 @@ pub fn change_sql(kind: DbKind, table: &TableRef, change: &Change) -> Result<Vec
                     }
                     out
                 }
+                DbKind::Snowflake => {
+                    let mut out = Vec::new();
+                    let col = q(&old.name);
+                    if old.data_type.trim() != new.data_type.trim() {
+                        out.push(format!(
+                            "ALTER TABLE {t} ALTER COLUMN {col} SET DATA TYPE {};",
+                            new.data_type.trim()
+                        ));
+                    }
+                    if old.nullable != new.nullable {
+                        let verb = if new.nullable { "DROP" } else { "SET" };
+                        out.push(format!(
+                            "ALTER TABLE {t} ALTER COLUMN {col} {verb} NOT NULL;"
+                        ));
+                    }
+                    if old.default.trim() != new.default.trim() {
+                        if new.default.trim().is_empty() {
+                            out.push(format!("ALTER TABLE {t} ALTER COLUMN {col} DROP DEFAULT;"));
+                        } else {
+                            // Only a sequence's NEXTVAL can be set afterwards.
+                            out.push(format!(
+                                "ALTER TABLE {t} ALTER COLUMN {col} SET DEFAULT {};",
+                                new.default.trim()
+                            ));
+                        }
+                    }
+                    if old.name != new.name {
+                        out.push(format!(
+                            "ALTER TABLE {t} RENAME COLUMN {col} TO {};",
+                            q(new.name.trim())
+                        ));
+                    }
+                    out
+                }
                 DbKind::Postgres | DbKind::DuckDb => {
                     let mut out = Vec::new();
                     let col = q(&old.name);
@@ -275,6 +309,11 @@ pub fn change_sql(kind: DbKind, table: &TableRef, change: &Change) -> Result<Vec
                 name.trim().to_string()
             };
             let cols = columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+            if kind == DbKind::Snowflake {
+                bail!(
+                    "Snowflake tables have no indexes: it prunes data by micro-partition instead."
+                );
+            }
             if kind == DbKind::ClickHouse {
                 if *unique {
                     bail!("ClickHouse has no unique indexes.");
@@ -309,6 +348,12 @@ pub fn change_sql(kind: DbKind, table: &TableRef, change: &Change) -> Result<Vec
                     "EXEC sp_rename {}, {};",
                     quote_literal(kind, Some(&t)),
                     quote_literal(kind, Some(to.trim()))
+                ),
+                // Unqualified, the new name would move the table into the
+                // session's schema.
+                DbKind::Snowflake => format!(
+                    "ALTER TABLE {t} RENAME TO {};",
+                    TableRef::new(table.schema.as_deref(), to.trim()).qualified(kind)
                 ),
                 DbKind::MySql | DbKind::ClickHouse => format!(
                     "RENAME TABLE {t} TO {};",
