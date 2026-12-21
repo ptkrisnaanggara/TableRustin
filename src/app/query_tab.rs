@@ -8,6 +8,7 @@ use tablerustin::complete::{self, Catalog, Item, ItemKind};
 use tablerustin::config::{DbKind, SafeMode};
 use tablerustin::db::{Database, StatementOutcome};
 use tablerustin::history::QueryLog;
+use tablerustin::multicursor::{self, Caret};
 use tablerustin::sql;
 
 use super::dialogs::{Dialog, ExportDialog, ExportSource};
@@ -69,6 +70,13 @@ pub struct QueryTab {
     /// Scroll the editor so that this char index shows.
     scroll_to_char: Option<usize>,
     find: Option<FindBar>,
+    /// Every caret when there are several (the last is the main one, the
+    /// one the text field itself shows); empty with one caret.
+    carets: Vec<Caret>,
+    /// Where an Alt+drag (block selection) started, as (line, column).
+    block_from: Option<(usize, usize)>,
+    /// The editor's text layout and where it was drawn, last frame.
+    layout: Option<(Arc<egui::Galley>, egui::Pos2, egui::Rect)>,
 }
 
 #[derive(Default)]
@@ -110,6 +118,9 @@ impl QueryTab {
             select_range: None,
             scroll_to_char: None,
             find: None,
+            carets: Vec::new(),
+            block_from: None,
+            layout: None,
         }
     }
 
@@ -368,6 +379,239 @@ impl QueryTab {
         }
     }
 
+    /// The carets to start from: the existing ones, or the text field's.
+    fn base_carets(&self) -> Vec<Caret> {
+        if self.carets.len() > 1 {
+            return self.carets.clone();
+        }
+        let cursor = self.last_cursor.unwrap_or(0);
+        let (a, b) = self.sel_range.unwrap_or((cursor, cursor));
+        vec![Caret::range(a, b)]
+    }
+
+    /// Takes a new list of carets: several, or one shown by the text field.
+    fn set_carets(&mut self, mut carets: Vec<Caret>) {
+        multicursor::normalize(&mut carets);
+        self.completion = None;
+        if carets.len() > 1 {
+            self.carets = carets;
+        } else {
+            self.carets.clear();
+            if let Some(c) = carets.first() {
+                self.select_range = Some((c.anchor, c.head, true));
+            }
+        }
+    }
+
+    /// Several carets: the keys that add them, the mouse (Cmd+click,
+    /// Alt+drag), and typing, deleting and moving at all of them.
+    fn multi_cursor_input(
+        &mut self,
+        ctx: &egui::Context,
+        key: &dyn Fn(super::keymap::Action) -> bool,
+        focused: bool,
+    ) {
+        use super::keymap::Action as K;
+        use multicursor::Move;
+        if focused {
+            if key(K::SelectNext) {
+                let c = multicursor::select_next(&self.sql, &self.base_carets());
+                self.set_carets(c);
+            }
+            if key(K::SelectAllOccurrences) {
+                let c = multicursor::select_all(&self.sql, &self.base_carets());
+                self.set_carets(c);
+            }
+            let above = key(K::CaretAbove);
+            let below = key(K::CaretBelow);
+            if above || below {
+                let c = multicursor::add_vertical(&self.sql, &self.base_carets(), above);
+                self.set_carets(c);
+            }
+        }
+
+        // The mouse, using last frame's layout.
+        if let Some((galley, origin, rect)) = self.layout.clone() {
+            let (pressed, down, pos, mods) = ctx.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.interact_pos(),
+                    i.modifiers,
+                )
+            });
+            let over = pos.is_some_and(|p| rect.contains(p));
+            let at = |p: egui::Pos2| galley.cursor_from_pos(p - origin).index.0;
+            if pressed && over {
+                if mods.alt && !mods.command {
+                    let cs: Vec<char> = self.sql.chars().collect();
+                    self.block_from = pos.map(|p| multicursor::line_col(&cs, at(p)));
+                } else if mods.command && !mods.alt {
+                    if let Some(p) = pos {
+                        let mut c = self.base_carets();
+                        c.push(Caret::at(at(p)));
+                        multicursor::normalize(&mut c);
+                        if c.len() > 1 {
+                            self.carets = c;
+                            self.completion = None;
+                        }
+                    }
+                } else {
+                    self.carets.clear();
+                }
+            }
+            if let Some(from) = self.block_from {
+                match pos.filter(|_| down) {
+                    Some(p) => {
+                        let cs: Vec<char> = self.sql.chars().collect();
+                        let to = multicursor::line_col(&cs, at(p));
+                        let c = multicursor::column_select(&self.sql, from, to);
+                        if c.len() > 1 {
+                            self.carets = c;
+                            self.completion = None;
+                        } else if let Some(c) = c.first() {
+                            self.carets.clear();
+                            self.select_range = Some((c.anchor, c.head, true));
+                        }
+                    }
+                    None => self.block_from = None,
+                }
+            }
+        }
+
+        if !focused || self.carets.len() < 2 {
+            return;
+        }
+        self.completion = None;
+        let mut carets = self.carets.clone();
+        let mut text = self.sql.clone();
+        let mut copied: Option<String> = None;
+        let mut single = false;
+        ctx.input_mut(|i| {
+            let events = std::mem::take(&mut i.events);
+            for e in events {
+                let mut keep = false;
+                match &e {
+                    egui::Event::Text(t) => (text, carets) = multicursor::insert(&text, &carets, t),
+                    egui::Event::Paste(t) => {
+                        let lines: Vec<&str> = t.lines().collect();
+                        (text, carets) = if lines.len() == carets.len() {
+                            multicursor::replace_each(&text, &carets, |n| lines[n].to_string())
+                        } else {
+                            multicursor::insert(&text, &carets, t)
+                        };
+                    }
+                    egui::Event::Copy => {
+                        copied = Some(multicursor::selected(&text, &carets).join("\n"));
+                    }
+                    egui::Event::Cut => {
+                        copied = Some(multicursor::selected(&text, &carets).join("\n"));
+                        let sel: Vec<Caret> =
+                            carets.iter().copied().filter(|c| !c.is_empty()).collect();
+                        if !sel.is_empty() {
+                            (text, carets) =
+                                multicursor::replace_each(&text, &carets, |_| String::new());
+                        }
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.command && !modifiers.ctrl => {
+                        let extend = modifiers.shift;
+                        let mv = |m| multicursor::move_carets(&text, &carets, m, extend);
+                        match key {
+                            Key::Backspace => {
+                                (text, carets) = multicursor::delete(&text, &carets, false)
+                            }
+                            Key::Delete => {
+                                (text, carets) = multicursor::delete(&text, &carets, true)
+                            }
+                            Key::Enter => {
+                                (text, carets) = multicursor::insert(&text, &carets, "\n")
+                            }
+                            Key::Tab => (text, carets) = multicursor::insert(&text, &carets, "\t"),
+                            Key::ArrowLeft => carets = mv(Move::Left),
+                            Key::ArrowRight => carets = mv(Move::Right),
+                            Key::ArrowUp => carets = mv(Move::Up),
+                            Key::ArrowDown => carets = mv(Move::Down),
+                            Key::Home => carets = mv(Move::LineStart),
+                            Key::End => carets = mv(Move::LineEnd),
+                            Key::Escape => single = true,
+                            _ => keep = true,
+                        }
+                    }
+                    // Released keys and the rest go on to the text field.
+                    _ => keep = true,
+                }
+                if keep {
+                    i.events.push(e);
+                }
+            }
+        });
+        if let Some(t) = copied {
+            ctx.copy_text(t);
+        }
+        self.sql = text;
+        if single {
+            let main = carets.last().copied().unwrap_or(Caret::at(0));
+            self.set_carets(vec![main]);
+            return;
+        }
+        self.set_carets(carets);
+        // Show the main caret in the text field.
+        if let (Some(id), Some(main)) = (self.editor_id, self.carets.last().copied()) {
+            if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+                state.cursor.set_char_range(Some(CCursorRange::two(
+                    CCursor::new(main.anchor),
+                    CCursor::new(main.head),
+                )));
+                state.store(ctx, id);
+            }
+        }
+    }
+
+    /// Draws the carets and selections the text field does not show.
+    fn paint_carets(&self, ui: &egui::Ui, output: &egui::text_edit::TextEditOutput) {
+        let painter = ui
+            .ctx()
+            .layer_painter(output.response.response.layer_id)
+            .with_clip_rect(output.text_clip_rect);
+        let v = ui.visuals();
+        let sel = v.selection.bg_fill;
+        let caret = v.text_cursor.stroke;
+        let pos = |i: usize| {
+            output
+                .galley
+                .pos_from_cursor(CCursor::new(i))
+                .translate(output.galley_pos.to_vec2())
+        };
+        let n = self.carets.len();
+        for c in &self.carets[..n.saturating_sub(1)] {
+            for i in c.start()..c.end() {
+                let (a, b) = (pos(i), pos(i + 1));
+                let right = if (a.top() - b.top()).abs() < 1.0 {
+                    b.left()
+                } else {
+                    a.left() + 6.0
+                };
+                painter.rect_filled(
+                    egui::Rect::from_min_max(a.left_top(), egui::pos2(right, a.bottom())),
+                    0.0,
+                    sel,
+                );
+            }
+            let h = pos(c.head);
+            painter.line_segment(
+                [h.center_top(), h.center_bottom()],
+                egui::Stroke::new(caret.width.max(1.5), caret.color),
+            );
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
     /// Applies `f` to the selection, or to all the SQL without one.
     fn transform(&mut self, f: fn(&str) -> String) {
         match self.sel_range.filter(|(a, b)| a < b) {
@@ -566,6 +810,7 @@ impl QueryTab {
         let editor_focused = self
             .editor_id
             .is_some_and(|id| ui.memory(|m| m.has_focus(id)));
+        self.multi_cursor_input(&ctx, &key, editor_focused);
         let force_complete = editor_focused && key(K::Suggest);
         if editor_focused && self.completion.is_some() {
             let (down, up, accept, close) = ui.input_mut(|i| {
@@ -726,7 +971,10 @@ impl QueryTab {
                         .layouter(&mut layouter)
                         .show(ui);
                     if output.response.has_focus() || output.cursor_range.is_some() {
-                        self.selection = output.cursor_range.filter(|r| !r.is_empty()).map(|r| {
+                        // With several carets there is no one selection
+                        // to run: Run takes the statement instead.
+                        let several = self.carets.len() > 1;
+                        self.selection = output.cursor_range.filter(|r| !r.is_empty() && !several).map(|r| {
                             let range = r.as_sorted_char_range();
                             self.sql.chars().skip(range.start.0).take(range.end.0 - range.start.0).collect()
                         });
@@ -748,12 +996,21 @@ impl QueryTab {
         if let Some(output) = editor_output {
             let id = output.response.response.id;
             self.editor_id = Some(id);
+            self.layout = Some((
+                output.galley.clone(),
+                output.galley_pos,
+                output.response.response.rect,
+            ));
+            if self.carets.len() > 1 {
+                self.paint_carets(ui, &output);
+            }
             let target = self
                 .move_cursor
                 .take()
                 .map(|p| (p, p, true))
                 .or_else(|| self.select_range.take());
             if let Some((a, b, focus)) = target {
+                self.carets.clear();
                 let mut state = output.state.clone();
                 state
                     .cursor

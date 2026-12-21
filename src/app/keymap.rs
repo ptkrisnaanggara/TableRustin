@@ -122,6 +122,9 @@ actions! {
     StructureView => ("navigation.structure", Navigation, "Show table structure", "Cmd+Ctrl+]", "Cmd+Alt+]"),
     ToggleSidebar => ("navigation.toggle_sidebar", Navigation, "Show or hide the sidebar", "Cmd+0", "Cmd+0"),
     SearchSidebar => ("navigation.search_sidebar", Navigation, "Search the sidebar", "Cmd+Shift+F", "Cmd+Shift+F"),
+    SplitPane => ("navigation.split_pane", Navigation, "Split into two panes, or join them", "Cmd+Shift+D", "Cmd+Shift+D"),
+    NextPane => ("navigation.next_pane", Navigation, "Next pane", "Cmd+Alt+]", "Cmd+Shift+]"),
+    PreviousPane => ("navigation.previous_pane", Navigation, "Previous pane", "Cmd+Alt+[", "Cmd+Shift+["),
 
     // Table data
     AddRow => ("table.add_row", TableData, "Add row", "Cmd+I", "Cmd+I"),
@@ -152,6 +155,10 @@ actions! {
     FindPrevious => ("editor.find_previous", SqlEditor, "Find previous", "Cmd+Shift+G", "Cmd+Shift+G, Shift+F3"),
     SaveSql => ("editor.save_sql", SqlEditor, "Save SQL to a file", "Cmd+Shift+S", "Cmd+Shift+S"),
     Suggest => ("editor.suggest", SqlEditor, "Show suggestions", "Ctrl+Space", "Ctrl+Space"),
+    SelectNext => ("editor.select_next", SqlEditor, "Select the next occurrence (adds a caret)", "Cmd+D", "Cmd+D"),
+    SelectAllOccurrences => ("editor.select_all_occurrences", SqlEditor, "Select every occurrence", "Cmd+Ctrl+G", "Cmd+Shift+L"),
+    CaretAbove => ("editor.caret_above", SqlEditor, "Add a caret above", "Ctrl+Shift+Up", "Cmd+Alt+Up"),
+    CaretBelow => ("editor.caret_below", SqlEditor, "Add a caret below", "Ctrl+Shift+Down", "Cmd+Alt+Down"),
     NextSuggestion => ("editor.next_suggestion", SqlEditor, "Next suggestion", "Ctrl+N", ""),
     PreviousSuggestion => ("editor.previous_suggestion", SqlEditor, "Previous suggestion", "Ctrl+P", ""),
 }
@@ -183,6 +190,22 @@ pub fn fixed() -> Vec<(Group, &'static str, String)> {
             .into(),
         ),
         (Group::TableData, "Deselect", "Esc".into()),
+        (
+            Group::SqlEditor,
+            "Add a caret where you click",
+            format!("{c}Click"),
+        ),
+        (
+            Group::SqlEditor,
+            "Block (column) selection",
+            if cfg!(target_os = "macos") {
+                "⌥Drag"
+            } else {
+                "Alt+Drag"
+            }
+            .into(),
+        ),
+        (Group::SqlEditor, "Back to one caret", "Esc".into()),
         (Group::SqlEditor, "Accept a suggestion", "Tab, Enter".into()),
         (Group::SqlEditor, "Close suggestions", "Esc".into()),
     ]

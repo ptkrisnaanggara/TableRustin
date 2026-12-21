@@ -149,6 +149,10 @@ Known limits:
   `WHERE` clause. Right-click a cell → *Filter: column = this value*.
 - Row details panel showing the selected row as a form.
 - Copy a value, a row or the whole page as CSV.
+- Split panes: ⇧⌘D / Ctrl+Shift+D shows two tabs side by side (drag the
+  divider to resize). Click a pane to make it the active one; keys and new
+  tabs go to that pane. Right-click a tab to *Open in Split Pane* or *Move
+  to Other Pane*; closing a pane's last tab joins the panes again.
 
 
 ![The orders table filtered to status = pending and total > 500, sorted by total](docs/screenshots/filter.png)
@@ -198,6 +202,14 @@ Known limits:
   ⌘⇧I / Ctrl+Shift+I puts it on one line.
 - Find and replace (⌘F, ⌘⌥F / Ctrl+F, Ctrl+H), comment lines (⌘/ / Ctrl+/),
   open and save `.sql` files (⌘O, ⌘⇧S / Ctrl+O, Ctrl+Shift+S).
+- Multiple cursors: ⌘D / Ctrl+D selects the next occurrence of the word or
+  selection, ⌃⌘G / Ctrl+Shift+L selects all of them, ⌘-click / Ctrl+click
+  adds a caret, ⌥-drag / Alt+drag selects a block (a column of text), and
+  ⌃⇧↑↓ / Ctrl+Alt+↑↓ adds a caret above or below. Typing, deleting, arrows,
+  Home/End, copy, cut and paste work at every caret (pasting as many lines
+  as there are carets puts one line at each). Esc goes back to one caret.
+
+![Split panes: the customers table on the left and a query on the right, where every "city" in three statements is selected at once for editing](docs/screenshots/split-multicursor.png)
 - *History* keeps the last 500 queries you ran; *Save…* keeps a query under
   a name, listed under *Saved*. Both live in `queries.json` next to the
   connections file.
@@ -371,6 +383,9 @@ and finds text in a query).
 | Show or hide the sidebar | ⌘0 | Ctrl+0 |
 | Search the sidebar | ⇧⌘F | Ctrl+Shift+F |
 | Go to tab 1–8, or the last tab | ⌘1 … ⌘9 | Ctrl+1 … Ctrl+9 |
+| Split into two panes, or join them | ⇧⌘D | Ctrl+Shift+D |
+| Next pane | ⌥⌘] | Ctrl+Shift+] |
+| Previous pane | ⌥⌘[ | Ctrl+Shift+[ |
 
 **Table data**
 
@@ -415,10 +430,17 @@ and finds text in a query).
 | Next suggestion | ⌃N | — |
 | Previous suggestion | ⌃P | — |
 | Accept / close a suggestion | Tab or ↩ / Esc | Tab or Enter / Esc |
+| Select the next occurrence (adds a caret) | ⌘D | Ctrl+D |
+| Select every occurrence | ⌃⌘G | Ctrl+Shift+L |
+| Add a caret above | ⌃⇧↑ | Ctrl+Alt+↑ |
+| Add a caret below | ⌃⇧↓ | Ctrl+Alt+↓ |
+| Add a caret | ⌘-click | Ctrl+click |
+| Block (column) selection | ⌥-drag | Alt+drag |
+| Back to one caret | Esc | Esc |
 
-Not available yet: split panes, several workspaces in one window,
-multiple cursors, the console log and the left-sidebar keys (open, delete
-and truncate the selected table; use its right-click menu).
+Not available yet: several workspaces in one window, the console log and
+the left-sidebar keys (open, delete and truncate the selected table; use
+its right-click menu).
 
 ## Build and run
 
@@ -567,6 +589,7 @@ cargo test
 |---|---|
 | `src/config.rs` | Saved connections, engines, tags, safe mode |
 | `src/sql.rs` | Quoting, filters, generated edit SQL, statement splitting |
+| `src/multicursor.rs` | Multiple carets in the SQL editor: typing, moving, select next / all, block selection |
 | `src/db.rs` | The database drivers: queries, schema, transactions |
 | `src/duck.rs` | DuckDB, embedded, behind a blocking thread |
 | `src/libsql.rs` | LibSQL / Turso over HTTP (Hrana v2 pipelines and batches) |

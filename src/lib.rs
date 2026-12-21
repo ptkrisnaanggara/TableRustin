@@ -18,6 +18,7 @@ pub mod history;
 pub mod libsql;
 pub mod mongo;
 pub mod mssql;
+pub mod multicursor;
 pub mod plugins;
 pub mod redisdb;
 pub mod secret;

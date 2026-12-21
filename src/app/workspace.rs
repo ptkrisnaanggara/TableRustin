@@ -85,6 +85,14 @@ pub struct Workspace {
     last_active: Option<u64>,
     navigating: bool,
     quick: Option<Quick>,
+    /// Two panes side by side, each with its own tabs.
+    split: bool,
+    /// The pane keys go to: 0 is the left one. `active` is its tab.
+    focused: usize,
+    /// The tab shown in the other pane.
+    other_active: Option<u64>,
+    /// The pane of each tab; tabs not listed are in pane 0.
+    pane_of: std::collections::HashMap<u64, usize>,
 }
 
 /// What a quick-open entry does.
@@ -129,6 +137,10 @@ impl Workspace {
             last_active: None,
             navigating: false,
             quick: None,
+            split: false,
+            focused: 0,
+            other_active: None,
+            pane_of: Default::default(),
         };
         ws.load_tables(worker);
         let db = ws.db.clone();
@@ -301,6 +313,7 @@ impl Workspace {
                 let mut tab = TableTab::new(id, table, info.is_view, self.db.kind, read_only);
                 tab.load(worker, &self.db, true);
                 self.tabs.push(Tab::Table(Box::new(tab)));
+                self.pane_of.insert(id, self.new_tab_pane());
                 id
             }
         };
@@ -311,10 +324,16 @@ impl Workspace {
                 t.load_structure(worker, &db);
             }
         }
-        self.active = Some(id);
+        self.activate(id);
     }
 
     fn new_query(&mut self, sql: String) {
+        let id = self.push_query(sql, self.new_tab_pane());
+        self.active = Some(id);
+    }
+
+    /// Adds a query tab to `pane` without showing it.
+    fn push_query(&mut self, sql: String, pane: usize) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.queries_opened += 1;
@@ -324,7 +343,104 @@ impl Workspace {
             self.db.kind,
             sql,
         ))));
+        self.pane_of.insert(id, pane);
+        id
+    }
+
+    // ---- panes ---------------------------------------------------------
+
+    fn new_tab_pane(&self) -> usize {
+        if self.split {
+            self.focused
+        } else {
+            0
+        }
+    }
+
+    fn pane(&self, id: u64) -> usize {
+        self.pane_of.get(&id).copied().unwrap_or(0)
+    }
+
+    fn pane_tabs(&self, pane: usize) -> Vec<u64> {
+        self.tabs
+            .iter()
+            .map(Tab::id)
+            .filter(|id| self.pane(*id) == pane)
+            .collect()
+    }
+
+    fn active_of(&self, pane: usize) -> Option<u64> {
+        if pane == self.focused {
+            self.active
+        } else {
+            self.other_active
+        }
+    }
+
+    /// Sends the keys to `pane`.
+    fn focus_pane(&mut self, pane: usize) {
+        if self.split && pane != self.focused {
+            std::mem::swap(&mut self.active, &mut self.other_active);
+            self.focused = pane;
+        }
+    }
+
+    /// Shows tab `id`, in whichever pane it is.
+    fn activate(&mut self, id: u64) {
+        let pane = self.pane(id);
+        self.focus_pane(pane);
         self.active = Some(id);
+    }
+
+    /// Split (Cmd+Shift+D): the current tab moves to a new pane on the
+    /// right, or a new query opens there. Again: one pane.
+    fn toggle_split(&mut self) {
+        if self.split {
+            self.join_panes();
+            return;
+        }
+        if self.tabs.is_empty() {
+            self.new_query(String::new());
+        }
+        let left = self.pane_tabs(0);
+        match self.active {
+            Some(id) if left.len() >= 2 => self.move_to_other(id),
+            _ => {
+                let q = self.push_query(String::new(), 1);
+                self.split = true;
+                self.other_active = self.active.or(left.first().copied());
+                self.active = Some(q);
+                self.focused = 1;
+            }
+        }
+    }
+
+    /// Moves tab `id` to the other pane (splitting if needed).
+    fn move_to_other(&mut self, id: u64) {
+        let from = self.pane(id);
+        let to = if self.split { 1 - from } else { 1 };
+        let from_shown = self.active_of(from);
+        self.split = true;
+        self.pane_of.insert(id, to);
+        let mut rest = self.pane_tabs(from);
+        if rest.is_empty() {
+            rest.push(self.push_query(String::new(), from));
+        }
+        let keep = from_shown.filter(|t| *t != id && rest.contains(t));
+        let from_active = keep.or(rest.first().copied());
+        self.focused = to;
+        self.active = Some(id);
+        self.other_active = from_active;
+    }
+
+    /// Back to one pane, keeping every tab.
+    fn join_panes(&mut self) {
+        let shown = self.active.or(self.other_active);
+        self.pane_of.clear();
+        self.split = false;
+        self.focused = 0;
+        self.other_active = None;
+        self.active = shown;
     }
 
     fn request_close(&mut self, id: u64) {
@@ -345,12 +461,22 @@ impl Workspace {
         let Some(pos) = self.tabs.iter().position(|t| t.id() == id) else {
             return;
         };
+        let pane = self.pane(id);
+        let siblings = self.pane_tabs(pane);
+        let at = siblings.iter().position(|t| *t == id).unwrap_or(0);
         self.tabs.remove(pos);
+        self.pane_of.remove(&id);
+        let rest = self.pane_tabs(pane);
+        let next = rest.get(at.min(rest.len().saturating_sub(1))).copied();
         if self.active == Some(id) {
-            self.active = self
-                .tabs
-                .get(pos.min(self.tabs.len().saturating_sub(1)))
-                .map(Tab::id);
+            self.active = next;
+        }
+        if self.other_active == Some(id) {
+            self.other_active = next;
+        }
+        // A pane with no tabs left closes.
+        if self.split && rest.is_empty() {
+            self.join_panes();
         }
     }
 
@@ -386,46 +512,22 @@ impl Workspace {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.content))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if !self.tabs.is_empty() {
-                    self.tab_strip(ui);
+                if self.split {
+                    let width = ui.available_width();
+                    egui::Panel::right("pane-right")
+                        .frame(egui::Frame::new().fill(p.content))
+                        .resizable(true)
+                        .default_size(width / 2.0)
+                        .size_range(260.0..=(width - 260.0).max(260.0))
+                        .show(ui, |ui| {
+                            self.pane_ui(ui, 1, worker, &mut request, &mut open_query);
+                        });
                 }
-                ui.spacing_mut().item_spacing.y = 6.0;
-                let db = self.db.clone();
-                let safe_mode = self.safe_mode();
-                match self
-                    .active
-                    .and_then(|id| self.tabs.iter_mut().find(|t| t.id() == id))
-                {
-                    Some(Tab::Table(t)) => {
-                        t.ui(ui, worker, &db);
-                        if let Some(s) = t.status.take() {
-                            self.status = Some(s);
-                        }
-                        if let Some(d) = t.request.take() {
-                            request = Some(d);
-                        }
-                        if let Some(sql) = t.open_query.take() {
-                            open_query = Some(sql);
-                        }
-                    }
-                    Some(Tab::Query(q)) => {
-                        let name = self.cfg.display_name();
-                        q.ui(
-                            ui,
-                            worker,
-                            &db,
-                            safe_mode,
-                            &self.catalog,
-                            &mut self.log,
-                            &name,
-                        );
-                        if let Some(d) = q.request.take() {
-                            request = Some(d);
-                        }
-                    }
-                    None => self.empty_state(ui),
-                }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(p.content))
+                    .show(ui, |ui| {
+                        self.pane_ui(ui, 0, worker, &mut request, &mut open_query);
+                    });
             });
         if let Some(d) = request {
             self.open_dialog(d);
@@ -447,6 +549,71 @@ impl Workspace {
                 Next::Close => self.dialog = None,
                 Next::Open(d) => self.open_dialog(*d),
             }
+        }
+    }
+
+    /// One pane: its tab strip and its shown tab. Keys go only to the
+    /// focused pane; a click in a pane focuses it.
+    fn pane_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        pane: usize,
+        worker: &Worker,
+        request: &mut Option<Dialog>,
+        open_query: &mut Option<String>,
+    ) {
+        if self.split
+            && pane != self.focused
+            && ui.input(|i| i.pointer.any_pressed())
+            && ui.rect_contains_pointer(ui.max_rect())
+        {
+            self.focus_pane(pane);
+        }
+        let was_blocked = super::keymap::blocked();
+        let unfocused = self.split && pane != self.focused;
+        if unfocused {
+            super::keymap::block(true);
+        }
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if !self.pane_tabs(pane).is_empty() {
+            self.tab_strip(ui, pane);
+        }
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let db = self.db.clone();
+        let safe_mode = self.safe_mode();
+        let shown = self.active_of(pane);
+        match shown.and_then(|id| self.tabs.iter_mut().find(|t| t.id() == id)) {
+            Some(Tab::Table(t)) => {
+                t.ui(ui, worker, &db);
+                if let Some(s) = t.status.take() {
+                    self.status = Some(s);
+                }
+                if let Some(d) = t.request.take() {
+                    *request = Some(d);
+                }
+                if let Some(sql) = t.open_query.take() {
+                    *open_query = Some(sql);
+                }
+            }
+            Some(Tab::Query(q)) => {
+                let name = self.cfg.display_name();
+                q.ui(
+                    ui,
+                    worker,
+                    &db,
+                    safe_mode,
+                    &self.catalog,
+                    &mut self.log,
+                    &name,
+                );
+                if let Some(d) = q.request.take() {
+                    *request = Some(d);
+                }
+            }
+            None => self.empty_state(ui),
+        }
+        if unfocused {
+            super::keymap::block(was_blocked);
         }
     }
 
@@ -584,20 +751,27 @@ impl Workspace {
             self.go(false);
         }
 
+        if key(K::SplitPane) {
+            self.toggle_split();
+        }
+        if (key(K::NextPane) || key(K::PreviousPane)) && self.split {
+            self.focus_pane(1 - self.focused);
+        }
+        let ids = self.pane_tabs(self.focused);
         let next = key(K::NextTab);
         let prev = key(K::PreviousTab);
-        if (next || prev) && !self.tabs.is_empty() {
+        if (next || prev) && !ids.is_empty() {
             let pos = self
                 .active
-                .and_then(|id| self.tabs.iter().position(|t| t.id() == id))
+                .and_then(|id| ids.iter().position(|t| *t == id))
                 .unwrap_or(0);
-            let n = self.tabs.len();
+            let n = ids.len();
             let new = if next {
                 (pos + 1) % n
             } else {
                 (pos + n - 1) % n
             };
-            self.active = Some(self.tabs[new].id());
+            self.active = Some(ids[new]);
         }
         // Cmd+1 … Cmd+8 pick a tab, Cmd+9 the last one.
         const DIGITS: [Key; 9] = [
@@ -615,10 +789,10 @@ impl Workspace {
             let hit = ctx.input_mut(|i| {
                 i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, *k))
             });
-            if hit && !self.tabs.is_empty() {
-                let idx = if n == 8 { self.tabs.len() - 1 } else { n };
-                if let Some(t) = self.tabs.get(idx) {
-                    self.active = Some(t.id());
+            if hit && !ids.is_empty() {
+                let idx = if n == 8 { ids.len() - 1 } else { n };
+                if let Some(t) = ids.get(idx) {
+                    self.active = Some(*t);
                 }
             }
         }
@@ -651,8 +825,8 @@ impl Workspace {
                 if let Some(cur) = self.active {
                     to.push(cur);
                 }
-                self.active = Some(id);
-                self.last_active = Some(id);
+                self.activate(id);
+                self.last_active = self.active;
                 return;
             }
         }
@@ -707,7 +881,7 @@ impl Workspace {
                 self.quick = None;
                 match pick {
                     Pick::Table(t) => self.open_table(&t, View::Data, worker),
-                    Pick::Tab(id) => self.active = Some(id),
+                    Pick::Tab(id) => self.activate(id),
                     Pick::Saved(name, sql) => {
                         self.new_query(sql);
                         if let Some(Tab::Query(q)) = self.tabs.last_mut() {
@@ -1107,12 +1281,16 @@ impl Workspace {
 
     /// Safari-style tabs: equal widths, the active tab merges into the
     /// content below, the close button shows on hover at the left.
-    fn tab_strip(&mut self, ui: &mut egui::Ui) {
+    fn tab_strip(&mut self, ui: &mut egui::Ui, pane: usize) {
         let p = theme::pal(ui);
         let h = 30.0;
         let mut close = None;
         let mut activate = None;
-        let n = self.tabs.len().max(1);
+        let mut move_other = None;
+        let ids = self.pane_tabs(pane);
+        let shown = self.active_of(pane);
+        let focused = !self.split || pane == self.focused;
+        let n = ids.len().max(1);
         let avail = ui.available_width();
         let w = (avail / n as f32).clamp(120.0, 240.0);
         let (strip, _) = ui.allocate_exact_size(egui::vec2(avail, h), egui::Sense::hover());
@@ -1123,9 +1301,9 @@ impl Workspace {
             strip.bottom() - 0.5,
             egui::Stroke::new(1.0, p.separator),
         );
-        let scroll_id = ui.make_persistent_id("tab-scroll");
+        let scroll_id = ui.make_persistent_id(("tab-scroll", pane));
         let mut offset: f32 = ui.data(|d| d.get_temp(scroll_id)).unwrap_or(0.0);
-        let total = w * self.tabs.len() as f32;
+        let total = w * ids.len() as f32;
         let max_off = (total - avail).max(0.0);
         if ui.rect_contains_pointer(strip) {
             let d = ui.input(|i| i.smooth_scroll_delta);
@@ -1133,9 +1311,10 @@ impl Workspace {
         }
         offset = offset.clamp(0.0, max_off);
         ui.data_mut(|d| d.insert_temp(scroll_id, offset));
-        for (i, tab) in self.tabs.iter().enumerate() {
+        let in_pane = self.tabs.iter().filter(|t| ids.contains(&t.id()));
+        for (i, tab) in in_pane.enumerate() {
             let id = tab.id();
-            let selected = self.active == Some(id);
+            let selected = shown == Some(id);
             let rect = egui::Rect::from_min_size(
                 egui::pos2(strip.left() + i as f32 * w - offset, strip.top()),
                 egui::vec2(w, h),
@@ -1150,6 +1329,14 @@ impl Workspace {
             );
             if selected {
                 painter.rect_filled(rect, 0.0, p.content);
+                // With two panes, the one that gets the keys is marked.
+                if self.split && focused {
+                    painter.hline(
+                        rect.x_range(),
+                        rect.top() + 1.0,
+                        egui::Stroke::new(2.0, p.accent),
+                    );
+                }
                 painter.vline(
                     rect.left(),
                     rect.y_range(),
@@ -1164,10 +1351,7 @@ impl Workspace {
                 if resp.hovered() {
                     painter.rect_filled(rect.shrink2(egui::vec2(0.0, 0.0)), 0.0, p.hover);
                 }
-                let next_selected = self
-                    .tabs
-                    .get(i + 1)
-                    .is_some_and(|t| self.active == Some(t.id()));
+                let next_selected = ids.get(i + 1).is_some_and(|t| shown == Some(*t));
                 if !next_selected {
                     painter.vline(
                         rect.right(),
@@ -1179,6 +1363,22 @@ impl Workspace {
             if resp.clicked() {
                 activate = Some(id);
             }
+            let split = self.split;
+            resp.context_menu(|ui| {
+                let label = if split {
+                    "Move to Other Pane"
+                } else {
+                    "Open in Split Pane"
+                };
+                if ui.button(label).clicked() {
+                    move_other = Some(id);
+                    ui.close();
+                }
+                if ui.button("Close Tab").clicked() {
+                    close = Some(id);
+                    ui.close();
+                }
+            });
             if resp.middle_clicked() {
                 close = Some(id);
             }
@@ -1205,7 +1405,11 @@ impl Workspace {
                 egui::pos2(x0 + 6.0, rect.center().y),
                 egui::vec2(12.0, 12.0),
             );
-            let icon_color = if selected { p.accent } else { p.secondary };
+            let icon_color = if selected && focused {
+                p.accent
+            } else {
+                p.secondary
+            };
             icons::paint(&painter, icon_rect, icon, icon_color);
             painter.galley(
                 egui::pos2(x0 + 18.0, rect.center().y - galley.size().y / 2.0),
@@ -1247,7 +1451,10 @@ impl Workspace {
             }
         }
         if let Some(id) = activate {
-            self.active = Some(id);
+            self.activate(id);
+        }
+        if let Some(id) = move_other {
+            self.move_to_other(id);
         }
         if let Some(id) = close {
             self.request_close(id);
