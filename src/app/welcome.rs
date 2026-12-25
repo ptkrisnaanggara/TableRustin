@@ -5,6 +5,7 @@ use tablerustin::config::{ConnectionConfig, ConnectionStore, Engine, SafeMode, S
 
 use super::chrome;
 use super::icons::{self, Icon};
+use super::import_ui::{ImportSheet, Outcome as Imported};
 use super::theme;
 
 pub enum Action {
@@ -90,6 +91,7 @@ pub struct Welcome {
     confirm_delete: Option<String>,
     search: String,
     group_sheet: Option<GroupSheet>,
+    import: Option<ImportSheet>,
     /// Set when the About window should open.
     pub show_about: bool,
     pub show_shortcuts: bool,
@@ -122,6 +124,7 @@ impl Welcome {
             confirm_delete: None,
             search: String::new(),
             group_sheet: None,
+            import: None,
             show_about: false,
             show_shortcuts: false,
         }
@@ -144,7 +147,7 @@ impl Welcome {
     ) -> Option<Action> {
         let mut action = None;
         let p = theme::pal(ui);
-        if self.form.is_none() {
+        if self.form.is_none() && self.import.is_none() {
             use super::keymap::{pressed, Action as K};
             if ui.input_mut(|i| pressed(i, K::NewConnection)) {
                 self.page = Page::Connections;
@@ -185,6 +188,19 @@ impl Welcome {
         }
         self.confirm_delete_ui(ui.ctx());
         self.group_sheet_ui(ui.ctx());
+        if let Some(sheet) = &mut self.import {
+            match sheet.ui(ui.ctx(), &self.store) {
+                Imported::Stay => {}
+                Imported::Close => self.import = None,
+                Imported::Import(connections) => {
+                    self.import = None;
+                    for c in connections {
+                        self.store.upsert(c);
+                    }
+                    self.save_store();
+                }
+            }
+        }
         action
     }
 
@@ -314,6 +330,15 @@ impl Welcome {
                     ConnectionConfig::for_engine(Engine::Sqlite),
                     true,
                 ));
+            }
+            ui.add_space(2.0);
+            if ui
+                .add_sized([w, 28.0], egui::Button::new("Import Connections…"))
+                .on_hover_text("From DBeaver or TablePlus")
+                .clicked()
+            {
+                self.page = Page::Connections;
+                self.import = Some(ImportSheet::new(&self.store));
             }
             ui.add_space(2.0);
             if ui

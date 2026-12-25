@@ -9,12 +9,13 @@ use eframe::egui::{self, Key, RichText};
 use egui_extras::{Column, TableBuilder};
 use tablerustin::config::DbKind;
 use tablerustin::db::{ColumnInfo, Database, ResultSet};
+use tablerustin::relations::{key_of_column, ForeignKey, Link};
 use tablerustin::sql::{self, Browse, Cell, Filter, FilterOp, RowEdit, TableRef};
 
 use super::dialogs::{
     After, ColumnEditor, Dialog, ExportDialog, ExportSource, ImportDialog, IndexEditor,
 };
-use super::grid::{self, ROW_HEIGHT};
+use super::grid::{self, Editing, ROW_HEIGHT};
 use super::icons::{self, Icon};
 use super::{err_text, plugins_ui, theme, Event, Structure, TableLoad, Worker};
 use tablerustin::plugins;
@@ -23,14 +24,6 @@ use tablerustin::plugins;
 pub enum View {
     Data,
     Structure,
-}
-
-/// A cell being edited in place.
-struct Editing {
-    row: usize,
-    col: usize,
-    text: String,
-    focus: bool,
 }
 
 pub struct TableTab {
@@ -48,7 +41,7 @@ pub struct TableTab {
     page_size: usize,
     sort: Option<(String, bool)>,
 
-    filters: Vec<Filter>,
+    pub filters: Vec<Filter>,
     raw_where: String,
     show_filters: bool,
     applied_where: Option<String>,
@@ -88,6 +81,11 @@ pub struct TableTab {
     last_change: Option<((usize, usize), std::time::Instant)>,
     /// The cell shown in the Quick Look window.
     quick_look: Option<(usize, usize)>,
+    /// Rows of another table to show, for the workspace.
+    pub open_link: Option<Link>,
+    /// The filters of the link this tab was opened for. The sidebar opens
+    /// the whole table in a tab of its own.
+    pub link: Option<Vec<Filter>>,
 }
 
 /// The pending changes at one moment.
@@ -141,7 +139,17 @@ impl TableTab {
             redo: Vec::new(),
             last_change: None,
             quick_look: None,
+            open_link: None,
+            link: None,
         }
+    }
+
+    /// Starts with a link's filters applied.
+    pub fn filter_by(&mut self, filters: Vec<Filter>) {
+        self.filters = filters.clone();
+        self.applied_where = sql::where_clause(self.kind, &self.filters, "");
+        self.show_filters = true;
+        self.link = Some(filters);
     }
 
     /// Reloads columns, data and (if it was shown) the structure, after the
@@ -154,7 +162,13 @@ impl TableTab {
     }
 
     pub fn title(&self) -> String {
-        self.table.name.clone()
+        match &self.link {
+            Some(f) if *f == self.filters => {
+                let values: Vec<&str> = f.iter().map(|f| f.value.as_str()).collect();
+                format!("{} · {}", self.table.name, values.join(", "))
+            }
+            _ => self.table.name.clone(),
+        }
     }
 
     pub fn pending_count(&self) -> usize {
@@ -592,15 +606,21 @@ impl TableTab {
 
     // ---- UI ------------------------------------------------------------
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, worker: &Worker, db: &Arc<Database>) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        worker: &Worker,
+        db: &Arc<Database>,
+        keys: &[ForeignKey],
+    ) {
         self.shortcuts(ui, worker, db);
         self.toolbar(ui, worker, db);
         match self.view {
-            View::Data => self.data_view(ui, worker, db),
+            View::Data => self.data_view(ui, worker, db, keys),
             View::Structure => {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(16, 12))
-                    .show(ui, |ui| self.structure_view(ui, db.kind));
+                    .show(ui, |ui| self.structure_view(ui, db.kind, keys));
             }
         }
         self.review_window(ui.ctx(), worker, db);
@@ -1133,7 +1153,13 @@ impl TableTab {
         }
     }
 
-    fn data_view(&mut self, ui: &mut egui::Ui, worker: &Worker, db: &Arc<Database>) {
+    fn data_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        worker: &Worker,
+        db: &Arc<Database>,
+        keys: &[ForeignKey],
+    ) {
         let p = theme::pal(ui);
         egui::Panel::bottom(("pager", self.id))
             .frame(
@@ -1168,7 +1194,7 @@ impl TableTab {
                 egui::ScrollArea::horizontal()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.grid(ui, worker, db);
+                        self.grid(ui, worker, db, keys);
                     });
             });
     }
@@ -1272,8 +1298,34 @@ impl TableTab {
         });
     }
 
-    fn grid(&mut self, ui: &mut egui::Ui, worker: &Worker, db: &Arc<Database>) {
+    /// The row a key leads to from a row of this grid (or, with `users`, the
+    /// rows that lead here).
+    fn link_from(&self, r: usize, key: &ForeignKey, users: bool) -> Option<Link> {
         let names = self.column_names();
+        let value = |c: &str| {
+            let i = names.iter().position(|n| n == c)?;
+            self.value(r, i)
+        };
+        if users {
+            key.users(&value)
+        } else {
+            key.target(&value)
+        }
+    }
+
+    fn grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        worker: &Worker,
+        db: &Arc<Database>,
+        keys: &[ForeignKey],
+    ) {
+        let names = self.column_names();
+        let follow: Vec<Option<&ForeignKey>> = names
+            .iter()
+            .map(|n| key_of_column(keys, &self.table, n))
+            .collect();
+        let users: Vec<&ForeignKey> = keys.iter().filter(|k| k.ref_table == self.table).collect();
         let types: Vec<String> = names
             .iter()
             .map(|n| {
@@ -1357,7 +1409,13 @@ impl TableTab {
                                     .truncate()
                                     .sense(egui::Sense::click()),
                             )
-                            .on_hover_text(format!("{n}\n{}\nClick to sort", types[i]));
+                            .on_hover_text(match follow[i] {
+                                Some(k) => format!(
+                                    "{n}\n{}\nPoints at {}\nClick to sort",
+                                    types[i], k.ref_table.name
+                                ),
+                                None => format!("{n}\n{}\nClick to sort", types[i]),
+                            });
                         if let Some(asc) = sorted {
                             let (r, _) =
                                 ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
@@ -1411,7 +1469,7 @@ impl TableTab {
                     if num.clicked() {
                         actions.push(CellAction::Select(r, 0));
                     }
-                    for c in 0..names.len() {
+                    for (c, follow) in follow.iter().copied().enumerate() {
                         let editing_here = self
                             .editing
                             .as_ref()
@@ -1438,6 +1496,26 @@ impl TableTab {
                                     egui::StrokeKind::Inside,
                                 );
                             }
+                            // The arrow of a foreign key, right of its value.
+                            let link = follow.filter(|_| {
+                                !editing_here && matches!(self.value(r, c), Some(Some(_)))
+                            });
+                            let rest = match link {
+                                Some(key) => {
+                                    let id = ui.scope_id().with(("follow", r, c));
+                                    let (rest, clicked) =
+                                        grid::follow_button(ui, id, &key.ref_table.name);
+                                    if clicked {
+                                        actions.push(CellAction::Follow(
+                                            self.link_from(r, key, false),
+                                        ));
+                                    }
+                                    rest
+                                }
+                                None => ui.max_rect(),
+                            };
+                            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rest));
+                            let ui = &mut inside;
                             if editing_here {
                                 let e = self.editing.as_mut().unwrap();
                                 let resp = ui.add(
@@ -1489,7 +1567,10 @@ impl TableTab {
                         if resp.double_clicked() {
                             actions.push(CellAction::Edit(r, c));
                         }
-                        resp.context_menu(|ui| self.cell_menu(ui, r, c, &names, &mut actions));
+                        resp.context_menu(|ui| {
+                            self.link_menu(ui, r, follow, &users, &mut actions);
+                            self.cell_menu(ui, r, c, &names, &mut actions)
+                        });
                     }
                 });
             });
@@ -1526,6 +1607,10 @@ impl TableTab {
                     self.edits.remove(&(r, c));
                 }
                 CellAction::Delete(r) => self.toggle_delete(r),
+                CellAction::Follow(Some(link)) => self.open_link = Some(link),
+                CellAction::Follow(None) => {
+                    self.status = Some("Part of this key is NULL, so it points at no row.".into())
+                }
                 CellAction::Duplicate(r) => self.add_row(Some(r)),
                 CellAction::Plugin(plugin, function, target, r, c) => {
                     self.run_plugin(ui.ctx(), plugin, &function, target, r, c)
@@ -1543,6 +1628,45 @@ impl TableTab {
                     self.apply_filters(worker, db);
                 }
             }
+        }
+    }
+
+    /// Where a cell's foreign key leads, and what leads to its row.
+    fn link_menu(
+        &self,
+        ui: &mut egui::Ui,
+        r: usize,
+        follow: Option<&ForeignKey>,
+        users: &[&ForeignKey],
+        actions: &mut Vec<CellAction>,
+    ) {
+        let mut shown = false;
+        if let Some(link) = follow.and_then(|k| self.link_from(r, k, false)) {
+            shown = true;
+            if ui.button(format!("Go to {}", link.table.name)).clicked() {
+                actions.push(CellAction::Follow(Some(link)));
+                ui.close();
+            }
+        }
+        if !users.is_empty() && r < self.loaded_rows() {
+            shown = true;
+            ui.menu_button("Referenced By", |ui| {
+                ui.set_min_width(200.0);
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for k in users {
+                            let label = format!("{} ({})", k.table.name, k.columns.join(", "));
+                            if ui.button(label).clicked() {
+                                actions.push(CellAction::Follow(self.link_from(r, k, true)));
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+        }
+        if shown {
+            ui.separator();
         }
     }
 
@@ -1908,7 +2032,7 @@ impl TableTab {
         }
     }
 
-    fn structure_view(&mut self, ui: &mut egui::Ui, kind: DbKind) {
+    fn structure_view(&mut self, ui: &mut egui::Ui, kind: DbKind, keys: &[ForeignKey]) {
         let p = theme::pal(ui);
         if self.structure_loading {
             ui.spinner();
@@ -2075,6 +2199,38 @@ impl TableTab {
                             }
                         });
                 });
+                let own: Vec<&ForeignKey> = keys
+                    .iter()
+                    .filter(|k| k.table == table || k.ref_table == table)
+                    .collect();
+                if !own.is_empty() {
+                    ui.add_space(20.0);
+                    section(ui, "Foreign Keys", Some(own.len()), None);
+                    theme::card(ui, |ui| {
+                        egui::Grid::new(("structure-keys", self.id))
+                            .striped(true)
+                            .num_columns(3)
+                            .spacing([20.0, 8.0])
+                            .show(ui, |ui| {
+                                for k in own {
+                                    let side = |t: &TableRef, c: &[String]| {
+                                        format!("{} ({})", t.name, c.join(", "))
+                                    };
+                                    ui.label(RichText::new(side(&k.table, &k.columns)).monospace());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "→ {}",
+                                            side(&k.ref_table, &k.ref_columns)
+                                        ))
+                                        .monospace()
+                                        .color(p.secondary),
+                                    );
+                                    ui.label(RichText::new(&k.name).small().color(p.tertiary));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
                     ui.label(theme::title("Definition", 13.5));
@@ -2104,6 +2260,8 @@ enum CellAction {
     SetDefault(usize, usize),
     Revert(usize, usize),
     Delete(usize),
+    /// Open the row a foreign key names; `None` if the key is incomplete.
+    Follow(Option<Link>),
     Duplicate(usize),
     FilterBy(String, Cell),
     /// Run a plugin action: (plugin, function, target, cell).
@@ -2219,6 +2377,27 @@ mod tests {
                 "INSERT INTO \"t\" DEFAULT VALUES;",
             ]
         );
+    }
+
+    #[test]
+    fn links_open_filtered() {
+        let mut t = tab_with(vec![vec![Some("1".into()), Some("7".into())]], true);
+        let key = ForeignKey {
+            name: String::new(),
+            table: t.table.clone(),
+            columns: vec!["name".into()],
+            ref_table: TableRef::new(None, "names"),
+            ref_columns: vec!["id".into()],
+        };
+        let link = t.link_from(0, &key, false).unwrap();
+        assert_eq!(link.table.name, "names");
+        let mut to = TableTab::new(2, link.table, false, DbKind::Sqlite, false);
+        to.filter_by(link.filters);
+        assert_eq!(to.applied_where.as_deref(), Some("\"id\" = '7'"));
+        assert_eq!(to.title(), "names · 7");
+        // An edit that is not committed yet is followed too; NULL is not.
+        t.set_value(0, 1, None);
+        assert_eq!(t.link_from(0, &key, false), None);
     }
 
     #[test]

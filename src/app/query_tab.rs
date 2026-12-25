@@ -1,5 +1,6 @@
 //! A SQL query tab: an editor with highlighting and a result per statement.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use eframe::egui::text::{CCursor, CCursorRange};
@@ -7,13 +8,18 @@ use eframe::egui::{self, text::LayoutJob, Color32, FontId, Key, RichText, TextFo
 use tablerustin::complete::{self, Catalog, Item, ItemKind};
 use tablerustin::config::{DbKind, SafeMode};
 use tablerustin::db::{Database, StatementOutcome};
+use tablerustin::explain;
 use tablerustin::history::QueryLog;
 use tablerustin::multicursor::{self, Caret};
+use tablerustin::relations::{ForeignKey, Link};
 use tablerustin::session::{Cancel, QuerySession, RunOptions};
+use tablerustin::source::Source;
 use tablerustin::sql;
 
 use super::dialogs::{Dialog, ExportDialog, ExportSource};
 use super::icons::Icon;
+use super::plan_ui::{self, PlanView};
+use super::result_edit::ResultEdit;
 use super::{grid, theme, Event, Worker};
 
 /// The open autocomplete list.
@@ -82,7 +88,22 @@ pub struct QueryTab {
     block_from: Option<(usize, usize)>,
     /// The editor's text layout and where it was drawn, last frame.
     layout: Option<(Arc<egui::Galley>, egui::Pos2, egui::Rect)>,
+    /// Counts the runs, to tell late answers about an earlier one.
+    run_number: u64,
+    /// Changes to the results whose table is known, by result.
+    edits: BTreeMap<usize, ResultEdit>,
+    /// The result whose changes are being reviewed.
+    review: Option<usize>,
+    committing: bool,
+    commit_error: Option<String>,
+    /// Shown instead of the results.
+    plan: Option<PlanView>,
+    /// Rows of a table to show, for the workspace.
+    pub open_link: Option<Link>,
 }
+
+/// The most results of one run that are looked up for editing.
+const MAX_EDITABLE: usize = 10;
 
 /// Rows kept per result; the toolbar offers the choices.
 const ROW_LIMITS: [usize; 4] = [1_000, 10_000, 100_000, usize::MAX];
@@ -170,6 +191,13 @@ impl QueryTab {
             carets: Vec::new(),
             block_from: None,
             layout: None,
+            run_number: 0,
+            edits: BTreeMap::new(),
+            review: None,
+            committing: false,
+            commit_error: None,
+            plan: None,
+            open_link: None,
         }
     }
 
@@ -261,7 +289,7 @@ impl QueryTab {
     }
 
     /// Whether the last run had a statement that may have changed the schema.
-    pub fn on_finished(&mut self, outcomes: Vec<StatementOutcome>) -> bool {
+    pub fn on_finished(&mut self, outcomes: Vec<StatementOutcome>, worker: &Worker) -> bool {
         self.running = false;
         let wrote = outcomes
             .iter()
@@ -288,21 +316,292 @@ impl QueryTab {
             "{} statement(s) in {total} ms",
             self.outcomes.len()
         ));
+        self.find_sources(worker);
         wrote
+    }
+
+    /// Rows with changes that are not committed.
+    pub fn pending(&self) -> usize {
+        self.edits.values().map(ResultEdit::pending).sum()
+    }
+
+    /// Looks up which tables the results come from, so that their cells can
+    /// be edited and their foreign keys followed.
+    fn find_sources(&self, worker: &Worker) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        // An open transaction may show rows nobody else can see.
+        if session.in_transaction() {
+            return;
+        }
+        // What was read before a later statement wrote may be out of date.
+        let first = self
+            .outcomes
+            .iter()
+            .rposition(|o| sql::is_write(self.kind, &o.sql))
+            .map_or(0, |i| i + 1);
+        let wanted: Vec<(usize, String, Vec<String>)> = self.outcomes[first..]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| {
+                let rs = o.result.as_ref().ok().filter(|r| r.returned_rows)?;
+                Some((first + i, o.sql.clone(), rs.columns.clone()))
+            })
+            .take(MAX_EDITABLE)
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let (tab, run) = (self.id, self.run_number);
+        worker.spawn(async move {
+            let mut found = Vec::new();
+            for (i, sql, columns) in wanted {
+                // Without an answer the result is simply not editable.
+                if let Ok(Some(source)) = session.source(&sql, &columns).await {
+                    found.push((i, source));
+                }
+            }
+            Event::Sources { tab, run, found }
+        });
+    }
+
+    pub fn on_sources(&mut self, run: u64, found: Vec<(usize, Source)>, safe_mode: SafeMode) {
+        if run != self.run_number || self.running {
+            return;
+        }
+        let read_only = safe_mode == SafeMode::ReadOnly;
+        self.edits = found
+            .into_iter()
+            .filter(|(i, s)| {
+                self.outcomes
+                    .get(*i)
+                    .and_then(|o| o.result.as_ref().ok())
+                    .is_some_and(|r| r.columns.len() == s.map.len())
+            })
+            .map(|(i, s)| (i, ResultEdit::new(s, read_only)))
+            .collect();
+    }
+
+    pub fn on_plan(&mut self, sql: String, result: Result<explain::Plan, String>) {
+        self.running = false;
+        self.plan = Some(PlanView::new(sql, result));
+    }
+
+    /// The statement at the cursor, or the selection.
+    fn current(&self) -> String {
+        if let Some(t) = self.selection.clone().filter(|s| !s.trim().is_empty()) {
+            return t;
+        }
+        let cursor = self.last_cursor.unwrap_or(self.sql.chars().count());
+        tablerustin::editing::statement_at(self.kind, &self.sql, cursor)
+            .unwrap_or_else(|| self.sql.clone())
+    }
+
+    /// Shows how the server runs the current statement.
+    fn explain(&mut self, worker: &Worker, db: &Arc<Database>, analyze: bool) {
+        let mut statements = sql::split_statements(self.kind, &self.current());
+        let Some(stmt) = statements.pop() else {
+            return;
+        };
+        if !statements.is_empty() {
+            let e = "Select one statement to explain, or put the cursor in it.";
+            self.plan = Some(PlanView::new(self.current(), Err(e.into())));
+            return;
+        }
+        self.running = true;
+        self.cancel = Arc::default();
+        let (session, cancel, tab) = (self.session(db), self.cancel.clone(), self.id);
+        worker.spawn(async move {
+            let result = session.explain(&stmt, analyze, cancel).await;
+            Event::Plan {
+                tab,
+                sql: stmt,
+                result,
+            }
+        });
+    }
+
+    fn explain_menu(&mut self, ui: &mut egui::Ui, worker: &Worker, db: &Arc<Database>) {
+        let mut chosen = None;
+        ui.add_enabled_ui(!self.running, |ui| {
+            ui.menu_button("Explain", |ui| {
+                ui.set_min_width(200.0);
+                if ui
+                    .button("Show Plan")
+                    .on_hover_text("How the server would run the statement. It is not run.")
+                    .clicked()
+                {
+                    chosen = Some(false);
+                    ui.close();
+                }
+                let can = explain::can_analyze(self.kind);
+                if ui
+                    .add_enabled(can, egui::Button::new("Run and Measure"))
+                    .on_hover_text(
+                        "Runs the statement and shows what each step took. \
+                         Not for statements that change data.",
+                    )
+                    .on_disabled_hover_text("This database only gives estimates.")
+                    .clicked()
+                {
+                    chosen = Some(true);
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("How the server runs the statement at the cursor, or the selection");
+        });
+        if let Some(analyze) = chosen {
+            self.explain(worker, db, analyze);
+        }
+    }
+
+    fn commit(&mut self, index: usize, worker: &Worker, db: &Arc<Database>) {
+        let open = self.session.as_ref().is_some_and(|s| s.in_transaction());
+        if open {
+            // It may hold locks on these very rows.
+            self.commit_error =
+                Some("Commit or roll back this tab's open transaction first.".into());
+            return;
+        }
+        let Some((edit, Ok(rs))) = self
+            .edits
+            .get(&index)
+            .zip(self.outcomes.get(index).map(|o| o.result.as_ref()))
+        else {
+            return;
+        };
+        let statements = edit.statements(self.kind, rs);
+        self.committing = true;
+        self.commit_error = None;
+        let (db, tab) = (db.clone(), self.id);
+        worker.spawn(async move {
+            Event::Committed {
+                tab,
+                result: db
+                    .run_transaction(statements)
+                    .await
+                    .map_err(super::err_text),
+            }
+        });
+    }
+
+    /// Returns a message for the status bar.
+    pub fn on_committed(&mut self, result: Result<u64, String>) -> Option<String> {
+        self.committing = false;
+        let index = self.review?;
+        let edit = self.edits.get_mut(&index)?;
+        match result {
+            Err(e) => {
+                self.commit_error = Some(e);
+                None
+            }
+            Ok(n) => {
+                self.review = None;
+                self.status = None;
+                let wanted = edit.pending() as u64;
+                if n < wanted {
+                    // Someone changed or deleted the others in the meantime.
+                    edit.discard();
+                    return Some(format!(
+                        "Only {n} of {wanted} rows were changed: the others are no longer there. \
+                         Run the query again to see the table as it is."
+                    ));
+                }
+                if let Ok(rs) = &mut self.outcomes[index].result {
+                    edit.applied(rs);
+                }
+                Some(format!(
+                    "{wanted} row{} updated.",
+                    if wanted == 1 { "" } else { "s" }
+                ))
+            }
+        }
+    }
+
+    fn review_window(&mut self, ctx: &egui::Context, worker: &Worker, db: &Arc<Database>) {
+        let Some(index) = self.review else {
+            return;
+        };
+        let statements = match (
+            self.edits.get(&index),
+            self.outcomes.get(index).map(|o| &o.result),
+        ) {
+            (Some(edit), Some(Ok(rs))) => edit.statements(self.kind, rs),
+            _ => Vec::new(),
+        };
+        if statements.is_empty() {
+            self.review = None;
+            return;
+        }
+        let (mut commit, mut discard, mut close) = (false, false, false);
+        let id = egui::Id::unique(("review-result", self.id));
+        let modal = theme::modal(ctx, id).show(ctx, |ui| {
+            ui.set_width(640.0);
+            ui.label(theme::title("Review Changes", 15.0));
+            ui.add_space(2.0);
+            let n = statements.len();
+            ui.label(
+                RichText::new(format!(
+                    "{n} statement{} will run in one transaction. If one fails, nothing is changed.",
+                    if n == 1 { "" } else { "s" }
+                ))
+                .color(theme::secondary(ui)),
+            );
+            if let Some(e) = &self.commit_error {
+                ui.add_space(4.0);
+                theme::status_label(ui, e, false);
+            }
+            ui.add_space(10.0);
+            theme::code_block(ui, &statements.join("\n"), 340.0);
+            theme::dialog_buttons(ui, |ui| {
+                commit = theme::primary_button(ui, "Commit", !self.committing).clicked();
+                close = theme::button(ui, "Cancel", !self.committing).clicked();
+                if self.committing {
+                    ui.spinner();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if theme::toolbar_button(ui, None, "Copy SQL", true).clicked() {
+                        ui.ctx().copy_text(statements.join("\n"));
+                    }
+                    discard = theme::toolbar_button(ui, None, "Discard All", !self.committing)
+                        .clicked();
+                });
+            });
+        });
+        if commit {
+            self.commit(index, worker, db);
+        }
+        if discard {
+            if let Some(e) = self.edits.get_mut(&index) {
+                e.discard();
+            }
+        }
+        if (close || modal.should_close()) && !self.committing {
+            self.review = None;
+            self.commit_error = None;
+        }
     }
 
     /// Runs the selection; without one, everything (`all`) or the
     /// statement under the cursor.
     fn run(&mut self, worker: &Worker, db: &Arc<Database>, safe_mode: SafeMode, all: bool) {
-        let selected = self.selection.clone().filter(|s| !s.trim().is_empty());
-        let text = match selected {
-            Some(t) => t,
-            None if all => self.sql.clone(),
-            None => {
-                let cursor = self.last_cursor.unwrap_or(self.sql.chars().count());
-                tablerustin::editing::statement_at(self.kind, &self.sql, cursor)
-                    .unwrap_or_else(|| self.sql.clone())
-            }
+        if self.committing {
+            return;
+        }
+        if self.pending() > 0 {
+            self.status = Some("Commit or discard your changes before running again.".into());
+            return;
+        }
+        let selected = self
+            .selection
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let text = if all && !selected {
+            self.sql.clone()
+        } else {
+            self.current()
         };
         let statements = sql::split_statements(self.kind, &text);
         if statements.is_empty() {
@@ -323,23 +622,38 @@ impl QueryTab {
                     ),
                 }];
                 self.active_result = 0;
+                self.forget_results();
             }
             SafeMode::ConfirmWrites if !writes.is_empty() => self.confirm = Some(statements),
             _ => self.execute(worker, db, statements),
         }
     }
 
-    fn execute(&mut self, worker: &Worker, db: &Arc<Database>, statements: Vec<String>) {
-        self.running = true;
-        self.status = None;
-        let session = match &self.session {
+    /// Drops what belongs to the results shown so far.
+    fn forget_results(&mut self) {
+        self.run_number += 1;
+        self.edits.clear();
+        self.review = None;
+        self.commit_error = None;
+        self.plan = None;
+    }
+
+    fn session(&mut self, db: &Arc<Database>) -> Arc<QuerySession> {
+        match &self.session {
             Some(s) if s.is_for(db) => s.clone(),
             _ => {
                 let s = Arc::new(QuerySession::new(db.clone()));
                 self.session = Some(s.clone());
                 s
             }
-        };
+        }
+    }
+
+    fn execute(&mut self, worker: &Worker, db: &Arc<Database>, statements: Vec<String>) {
+        self.running = true;
+        self.status = None;
+        self.forget_results();
+        let session = self.session(db);
         self.cancel = Arc::default();
         let options = RunOptions {
             max_rows: row_limit(worker.context()),
@@ -855,6 +1169,7 @@ impl QueryTab {
         catalog: &Catalog,
         log: &mut QueryLog,
         connection: &str,
+        keys: &[ForeignKey],
     ) {
         use egui::Modifiers as M;
         // Record a finished run in the history.
@@ -951,6 +1266,7 @@ impl QueryTab {
                             self.title.clone()
                         });
                     }
+                    self.explain_menu(ui, worker, db);
                     self.snippets_menu(ui);
                     let mut limit = row_limit(&ctx);
                     egui::ComboBox::from_id_salt(("row-limit", self.id))
@@ -1227,11 +1543,18 @@ impl QueryTab {
                     .fill(p.content)
                     .inner_margin(egui::Margin::symmetric(10, 8)),
             )
-            .show(ui, |ui| self.results(ui));
+            .show(ui, |ui| self.results(ui, keys));
+        self.review_window(ui.ctx(), worker, db);
         self.confirm_window(ui.ctx(), worker, db);
     }
 
-    fn results(&mut self, ui: &mut egui::Ui) {
+    fn results(&mut self, ui: &mut egui::Ui, keys: &[ForeignKey]) {
+        if let Some(plan) = &mut self.plan {
+            if plan.ui(ui, !self.outcomes.is_empty()) == plan_ui::Outcome::Close {
+                self.plan = None;
+            }
+            return;
+        }
         if self.outcomes.is_empty() {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
@@ -1305,14 +1628,59 @@ impl QueryTab {
                             },
                         )));
                     }
+                    let Some(e) = self.edits.get_mut(&self.active_result) else {
+                        return;
+                    };
+                    let p = theme::pal(ui);
+                    ui.add_space(8.0);
+                    let n = e.pending();
+                    if n > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{n} edited row{}",
+                                if n == 1 { "" } else { "s" }
+                            ))
+                            .color(p.orange),
+                        );
+                        ui.add_space(4.0);
+                        if theme::button(ui, "Review and Commit…", !self.running).clicked() {
+                            self.review = Some(self.active_result);
+                            self.commit_error = None;
+                        }
+                        if theme::toolbar_button(ui, None, "Discard", true).clicked() {
+                            e.discard();
+                        }
+                    } else if let Some(why) = e.locked() {
+                        ui.label(RichText::new("Not editable").color(p.tertiary))
+                            .on_hover_text(why);
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Double-click a cell to edit {}",
+                                e.table_name()
+                            ))
+                            .color(p.tertiary),
+                        );
+                    }
                 });
-                grid::result_grid(
+                let mut edit = self.edits.get_mut(&self.active_result);
+                let acts = grid::result_grid_with(
                     ui,
                     egui::Id::unique(("result", self.id, self.active_result)),
                     &rs.columns,
                     &rs.rows,
                     &mut self.selected_cell,
+                    edit.as_deref_mut().map(|e| e.extras(keys)),
                 );
+                if let Some(e) = edit {
+                    for act in acts {
+                        match e.act(rs, keys, act) {
+                            Ok(Some(link)) => self.open_link = Some(link),
+                            Ok(None) => {}
+                            Err(why) => self.status = Some(why),
+                        }
+                    }
+                }
             }
             Ok(rs) => {
                 theme::status_label(

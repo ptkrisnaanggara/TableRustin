@@ -37,6 +37,8 @@ pub enum Icon {
     Ellipsis,
     Folder,
     Puzzle,
+    Diagram,
+    Follow,
 }
 
 /// Draws `icon` to fit inside `rect`.
@@ -264,6 +266,18 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             poly(vec![at(0.51, 0.30), at(0.74, 0.30), at(0.74, 0.53)]);
             let _ = p.add(Shape::circle_stroke(at(0.44, 0.21), s * 0.10, st));
             let _ = p.add(Shape::circle_stroke(at(0.83, 0.60), s * 0.10, st));
+        }
+        Icon::Diagram => {
+            // Two tables joined by a line.
+            for (a, b) in [((0.06, 0.10), (0.46, 0.44)), ((0.54, 0.56), (0.94, 0.90))] {
+                let b = Rect::from_min_max(at(a.0, a.1), at(b.0, b.1));
+                p.rect_stroke(b, CornerRadius::same(1), st, StrokeKind::Inside);
+            }
+            poly(vec![at(0.26, 0.44), at(0.26, 0.73), at(0.54, 0.73)]);
+        }
+        Icon::Follow => {
+            line(at(0.24, 0.76), at(0.78, 0.22));
+            poly(vec![at(0.36, 0.22), at(0.78, 0.22), at(0.78, 0.64)]);
         }
         Icon::Ellipsis => {
             for x in [0.2, 0.5, 0.8] {

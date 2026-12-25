@@ -57,6 +57,53 @@ pub fn initial_width(header: &str, rows: &[Vec<Cell>], col: usize) -> f32 {
     (longest as f32 * 7.5 + 16.0).clamp(60.0, 360.0)
 }
 
+/// Leaves room at the right of a cell for an arrow to the row a foreign key
+/// names. Draw the value in the space returned; true when it was clicked.
+pub fn follow_button(ui: &mut egui::Ui, id: egui::Id, target: &str) -> (egui::Rect, bool) {
+    let all = ui.max_rect();
+    let p = super::theme::pal(ui);
+    let at = egui::Rect::from_min_max(egui::pos2(all.right() - 18.0, all.top()), all.max);
+    let resp = ui
+        .interact(at, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Go to {target}"));
+    let color = if resp.hovered() { p.accent } else { p.tertiary };
+    let icon = egui::Rect::from_center_size(at.center(), egui::vec2(10.0, 10.0));
+    super::icons::paint(ui.painter(), icon, super::icons::Icon::Follow, color);
+    let rest = egui::Rect::from_min_max(all.min, egui::pos2(at.left(), all.bottom()));
+    (rest, resp.clicked())
+}
+
+/// A cell being edited in place.
+pub struct Editing {
+    pub row: usize,
+    pub col: usize,
+    pub text: String,
+    pub focus: bool,
+}
+
+/// What a result grid can do beyond showing values.
+pub struct Extras<'a> {
+    /// Changed cells, by (row, column).
+    pub edits: &'a std::collections::BTreeMap<(usize, usize), Cell>,
+    /// Which columns can be edited.
+    pub editable: Vec<bool>,
+    /// The table each column's values lead to.
+    pub follow: Vec<Option<String>>,
+    pub editing: &'a mut Option<Editing>,
+}
+
+/// What the user did in a result grid.
+pub enum Act {
+    Edit(usize, usize),
+    /// The editor at this cell was left.
+    Commit(usize, usize),
+    Cancel(usize, usize),
+    SetNull(usize, usize),
+    Revert(usize, usize),
+    Follow(usize, usize),
+}
+
 /// A virtualised, read-only grid of query results.
 pub fn result_grid(
     ui: &mut egui::Ui,
@@ -65,6 +112,19 @@ pub fn result_grid(
     rows: &[Vec<Cell>],
     selected: &mut Option<(usize, usize)>,
 ) {
+    result_grid_with(ui, id, columns, rows, selected, None);
+}
+
+/// A result grid whose cells may be edited and followed.
+pub fn result_grid_with(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    columns: &[String],
+    rows: &[Vec<Cell>],
+    selected: &mut Option<(usize, usize)>,
+    mut extras: Option<Extras<'_>>,
+) -> Vec<Act> {
+    let mut acts = Vec::new();
     let mut builder = TableBuilder::new(ui)
         // Widths are remembered per id; include the columns so a new result
         // with different columns gets fresh widths.
@@ -116,9 +176,62 @@ pub fn result_grid(
                     );
                 });
                 for (c, value) in rows[r].iter().enumerate() {
-                    let (_, resp) = row.col(|ui| cell_label(ui, Some(value)));
+                    let edit = extras.as_ref().and_then(|x| x.edits.get(&(r, c)));
+                    let edited = edit.is_some();
+                    let value = edit.unwrap_or(value);
+                    let can_edit = extras.as_ref().is_some_and(|x| x.editable[c]);
+                    let follow = extras
+                        .as_ref()
+                        .and_then(|x| x.follow[c].clone())
+                        .filter(|_| value.is_some());
+                    let mut in_editor = false;
+                    let (_, resp) = row.col(|ui| {
+                        if edited {
+                            let bg = super::theme::edited_bg(ui);
+                            ui.painter().rect_filled(ui.max_rect(), 0.0, bg);
+                        }
+                        let editing = extras
+                            .as_mut()
+                            .and_then(|x| x.editing.as_mut().filter(|e| (e.row, e.col) == (r, c)));
+                        if let Some(e) = editing {
+                            in_editor = true;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut e.text)
+                                    .desired_width(f32::INFINITY)
+                                    .margin(egui::Margin::symmetric(2, 0)),
+                            );
+                            if std::mem::take(&mut e.focus) {
+                                resp.request_focus();
+                            }
+                            if resp.lost_focus() {
+                                let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                acts.push(if cancel {
+                                    Act::Cancel(r, c)
+                                } else {
+                                    Act::Commit(r, c)
+                                });
+                            }
+                        } else if let Some(target) = &follow {
+                            let (rest, clicked) =
+                                follow_button(ui, ui.scope_id().with(("follow", r, c)), target);
+                            if clicked {
+                                acts.push(Act::Follow(r, c));
+                            }
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
+                                cell_label(ui, Some(value))
+                            });
+                        } else {
+                            cell_label(ui, Some(value));
+                        }
+                    });
+                    if in_editor {
+                        continue;
+                    }
                     if resp.clicked() {
                         *selected = Some((r, c));
+                    }
+                    if resp.double_clicked() && can_edit {
+                        acts.push(Act::Edit(r, c));
                     }
                     resp.context_menu(|ui| {
                         if ui.button("Copy value").clicked() {
@@ -132,10 +245,33 @@ pub fn result_grid(
                             ));
                             ui.close();
                         }
+                        if let Some(target) = &follow {
+                            if ui.button(format!("Go to {target}")).clicked() {
+                                acts.push(Act::Follow(r, c));
+                                ui.close();
+                            }
+                        }
+                        if !can_edit {
+                            return;
+                        }
+                        ui.separator();
+                        if ui.button("Edit").clicked() {
+                            acts.push(Act::Edit(r, c));
+                            ui.close();
+                        }
+                        if ui.button("Set NULL").clicked() {
+                            acts.push(Act::SetNull(r, c));
+                            ui.close();
+                        }
+                        if edited && ui.button("Revert cell").clicked() {
+                            acts.push(Act::Revert(r, c));
+                            ui.close();
+                        }
                     });
                 }
             });
         });
+    acts
 }
 
 pub fn row_number_width(rows: usize) -> f32 {

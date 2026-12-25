@@ -43,6 +43,10 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 rust-s3 = { version = "0.39", default-features = false, features = ["tokio-rustls-tls"] }
 notify-rust = "4"
 aes-gcm = "0.10"
+# Read the files other database clients keep their connections in.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+plist = { version = "1", default-features = false }
 base64 = "0.22"
 flate2 = "1"
 russh-sftp = "2"

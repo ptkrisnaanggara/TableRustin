@@ -5,6 +5,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Key, RichText};
 use tablerustin::config::{ConnectionConfig, SafeMode};
 use tablerustin::db::{Database, TableInfo};
+use tablerustin::relations::{ForeignKey, Link};
 use tablerustin::sql::TableRef;
 
 use tablerustin::complete::Catalog;
@@ -14,6 +15,7 @@ use super::dialogs::{
     After, BackupDialog, CreateTable, Dialog, DialogState, ExportDialog, ExportSource,
     ImportDialog, Next, RestoreDialog,
 };
+use super::erd_tab::ErdTab;
 use super::icons::{self, Icon};
 use super::query_tab::QueryTab;
 use super::table_tab::{TableTab, View};
@@ -22,6 +24,7 @@ use super::{err_text, theme, Event, Worker};
 pub enum Tab {
     Table(Box<TableTab>),
     Query(Box<QueryTab>),
+    Diagram(Box<ErdTab>),
 }
 
 impl Tab {
@@ -29,6 +32,7 @@ impl Tab {
         match self {
             Tab::Table(t) => t.id,
             Tab::Query(q) => q.id,
+            Tab::Diagram(d) => d.id,
         }
     }
 
@@ -36,13 +40,15 @@ impl Tab {
         match self {
             Tab::Table(t) => t.title(),
             Tab::Query(q) => q.title.clone(),
+            Tab::Diagram(_) => "Diagram".into(),
         }
     }
 
     fn pending(&self) -> usize {
         match self {
             Tab::Table(t) => t.pending_count(),
-            Tab::Query(_) => 0,
+            Tab::Query(q) => q.pending(),
+            Tab::Diagram(_) => 0,
         }
     }
 }
@@ -72,6 +78,10 @@ pub struct Workspace {
     dialog: Option<Dialog>,
     dialog_state: DialogState,
     catalog: Catalog,
+    /// Every foreign key of the database; empty until (or unless) loaded.
+    keys: Vec<ForeignKey>,
+    /// Rows to show in a tab of their own.
+    pending_link: Option<Link>,
     databases: Vec<String>,
     current_db: String,
     /// Set when the user picks another database: the app reconnects.
@@ -126,6 +136,8 @@ impl Workspace {
             dialog: None,
             dialog_state: DialogState::default(),
             catalog: Catalog::default(),
+            keys: Vec::new(),
+            pending_link: None,
             databases: Vec::new(),
             current_db: String::new(),
             switch_db: None,
@@ -176,6 +188,8 @@ impl Workspace {
             .map_err(err_text);
             Event::Catalog(result)
         });
+        let db = self.db.clone();
+        worker.spawn(async move { Event::ForeignKeys(db.foreign_keys().await.map_err(err_text)) });
     }
 
     fn open_dialog(&mut self, dialog: Dialog) {
@@ -249,19 +263,42 @@ impl Workspace {
                 }
             }
             Event::Committed { tab, result } => {
-                if let Some(Tab::Table(t)) = self.tab_mut(tab) {
-                    t.on_committed(result, worker, &db);
-                    self.status = t.status.take();
-                }
+                let status = match self.tab_mut(tab) {
+                    Some(Tab::Table(t)) => {
+                        t.on_committed(result, worker, &db);
+                        t.status.take()
+                    }
+                    Some(Tab::Query(q)) => q.on_committed(result),
+                    _ => None,
+                };
+                self.status = status;
             }
             Event::QueryFinished { tab, outcomes } => {
                 let mut wrote = false;
                 if let Some(Tab::Query(q)) = self.tab_mut(tab) {
-                    wrote = q.on_finished(outcomes);
+                    wrote = q.on_finished(outcomes, worker);
                 }
                 if wrote {
                     // The script may have created or dropped tables.
                     self.load_tables(worker);
+                }
+            }
+            Event::Sources { tab, run, found } => {
+                let safe_mode = self.safe_mode();
+                if let Some(Tab::Query(q)) = self.tab_mut(tab) {
+                    q.on_sources(run, found, safe_mode);
+                }
+            }
+            Event::Plan { tab, sql, result } => {
+                if let Some(Tab::Query(q)) = self.tab_mut(tab) {
+                    q.on_plan(sql, result);
+                }
+            }
+            // Without them there are no links; nothing else needs them.
+            Event::ForeignKeys(result) => self.keys = result.unwrap_or_default(),
+            Event::Diagram { tab, result } => {
+                if let Some(Tab::Diagram(d)) = self.tab_mut(tab) {
+                    d.on_loaded(result);
                 }
             }
             Event::DialogDone(result) => {
@@ -301,7 +338,8 @@ impl Workspace {
     fn open_table(&mut self, info: &TableInfo, view: View, worker: &Worker) {
         let table = info.table_ref();
         let existing = self.tabs.iter().find_map(|t| match t {
-            Tab::Table(tt) if tt.table == table => Some(tt.id),
+            // A link's tab shows some of the rows only.
+            Tab::Table(tt) if tt.table == table && tt.link.is_none() => Some(tt.id),
             _ => None,
         });
         let id = match existing {
@@ -324,6 +362,54 @@ impl Workspace {
                 t.load_structure(worker, &db);
             }
         }
+        self.activate(id);
+    }
+
+    /// Shows the rows a foreign key leads to.
+    fn follow(&mut self, link: Link, worker: &Worker) {
+        let existing = self.tabs.iter().find_map(|t| match t {
+            Tab::Table(tt)
+                if tt.table == link.table
+                    && tt.link.as_ref() == Some(&link.filters)
+                    && tt.filters == link.filters =>
+            {
+                Some(tt.id)
+            }
+            _ => None,
+        });
+        if let Some(id) = existing {
+            return self.activate(id);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let is_view = self
+            .tables
+            .iter()
+            .any(|t| t.is_view && t.table_ref() == link.table);
+        let read_only = self.safe_mode() == SafeMode::ReadOnly;
+        let mut tab = TableTab::new(id, link.table, is_view, self.db.kind, read_only);
+        tab.filter_by(link.filters);
+        tab.load(worker, &self.db, true);
+        self.tabs.push(Tab::Table(Box::new(tab)));
+        self.pane_of.insert(id, self.new_tab_pane());
+        self.activate(id);
+    }
+
+    fn open_diagram(&mut self, worker: &Worker) {
+        let open = self
+            .tabs
+            .iter()
+            .find(|t| matches!(t, Tab::Diagram(_)))
+            .map(Tab::id);
+        if let Some(id) = open {
+            return self.activate(id);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut tab = ErdTab::new(id);
+        tab.load(worker, &self.db);
+        self.tabs.push(Tab::Diagram(Box::new(tab)));
+        self.pane_of.insert(id, self.new_tab_pane());
         self.activate(id);
     }
 
@@ -490,7 +576,7 @@ impl Workspace {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, worker: &Worker) {
         self.shortcuts(ui, worker);
-        self.top_bar(ui);
+        self.top_bar(ui, worker);
         self.status_bar(ui);
         let p = theme::pal(ui);
         if self.show_sidebar {
@@ -534,6 +620,9 @@ impl Workspace {
         }
         if let Some(sql) = open_query {
             self.new_query(sql);
+        }
+        if let Some(link) = self.pending_link.take() {
+            self.follow(link, worker);
         }
         self.closing_window(ui.ctx());
         if let Some(dialog) = &mut self.dialog {
@@ -584,7 +673,10 @@ impl Workspace {
         let shown = self.active_of(pane);
         match shown.and_then(|id| self.tabs.iter_mut().find(|t| t.id() == id)) {
             Some(Tab::Table(t)) => {
-                t.ui(ui, worker, &db);
+                t.ui(ui, worker, &db, &self.keys);
+                if let Some(l) = t.open_link.take() {
+                    self.pending_link = Some(l);
+                }
                 if let Some(s) = t.status.take() {
                     self.status = Some(s);
                 }
@@ -605,9 +697,25 @@ impl Workspace {
                     &self.catalog,
                     &mut self.log,
                     &name,
+                    &self.keys,
                 );
+                if let Some(l) = q.open_link.take() {
+                    self.pending_link = Some(l);
+                }
                 if let Some(d) = q.request.take() {
                     *request = Some(d);
+                }
+            }
+            Some(Tab::Diagram(d)) => {
+                d.ui(ui, worker, &db);
+                // Reuses the tab the sidebar would open.
+                if let Some(table) = d.open_table.take() {
+                    let info = TableInfo {
+                        schema: table.schema,
+                        name: table.name,
+                        is_view: false,
+                    };
+                    self.open_table(&info, View::Data, worker);
                 }
             }
             None => self.empty_state(ui),
@@ -842,6 +950,7 @@ impl Workspace {
                 icon: match t {
                     Tab::Table(_) => Icon::Table,
                     Tab::Query(_) => Icon::Query,
+                    Tab::Diagram(_) => Icon::Diagram,
                 },
                 value: Pick::Tab(t.id()),
             });
@@ -924,7 +1033,7 @@ impl Workspace {
         }
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
+    fn top_bar(&mut self, ui: &mut egui::Ui, worker: &Worker) {
         let p = theme::pal(ui);
         let color = theme::tag_color(self.cfg.tag);
         egui::Panel::top("connection-bar")
@@ -1008,6 +1117,12 @@ impl Workspace {
                             .clicked()
                         {
                             self.new_query(String::new());
+                        }
+                        if theme::toolbar_button(ui, Some(Icon::Diagram), "Diagram", true)
+                            .on_hover_text("The tables and the foreign keys between them")
+                            .clicked()
+                        {
+                            self.open_diagram(worker);
                         }
                         let read_only = self.cfg.safe_mode == SafeMode::ReadOnly;
                         if theme::toolbar_button(ui, Some(Icon::Upload), "Restore", !read_only)
@@ -1396,6 +1511,7 @@ impl Workspace {
                 Tab::Table(_) => Icon::Table,
                 Tab::Query(q) if q.running => Icon::Clock,
                 Tab::Query(_) => Icon::Query,
+                Tab::Diagram(_) => Icon::Diagram,
             };
             let fg = if selected { p.text } else { p.secondary };
             let font = egui::FontId::proportional(12.5);

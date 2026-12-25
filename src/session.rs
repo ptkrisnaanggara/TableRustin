@@ -19,7 +19,9 @@ use crate::config::{DbKind, Engine};
 use crate::db::{
     decode_mysql, decode_pg, decode_sqlite, error_text, Database, Pool, ResultSet, StatementOutcome,
 };
-use crate::sql;
+use crate::explain::{self, Plan};
+use crate::source::{self, Source};
+use crate::sql::{self, TableRef};
 
 /// Shown for a statement the user stopped.
 pub const STOPPED: &str = "Stopped.";
@@ -263,16 +265,24 @@ impl QuerySession {
                 }
             }
             Pool::Sqlite(pool) => {
+                if opts.cancel.is_cancelled() {
+                    return self.none_ran(statements);
+                }
+                // Taken in a task of its own, which a stop leaves alone: a
+                // connection that is dropped while the pool checks it is
+                // closed, and an in-memory database goes with it.
+                let pool = pool.clone();
+                let taken = tokio::spawn(async move { pool.acquire().await });
                 let conn = tokio::select! {
-                    c = pool.acquire() => c,
+                    c = taken => c.map_err(|e| e.to_string()),
                     _ = opts.cancel.cancelled() => return self.none_ran(statements),
                 };
-                let mut conn = match conn {
+                let mut conn = match conn.and_then(|c| c.map_err(|e| e.to_string())) {
                     Ok(c) => c,
                     Err(e) => {
                         return vec![StatementOutcome {
                             sql: String::new(),
-                            result: Err(e.to_string()),
+                            result: Err(e),
                         }]
                     }
                 };
@@ -334,6 +344,175 @@ impl QuerySession {
             }
         }
         out
+    }
+
+    /// The table a result comes from, if `sql` reads just one and its rows
+    /// show that table's own. Names are looked up on this tab's connection:
+    /// `SET search_path`, `USE` and temporary tables may give them another
+    /// meaning than they have elsewhere.
+    pub async fn source(&self, sql: &str, result: &[String]) -> anyhow::Result<Option<Source>> {
+        let kind = self.db.kind;
+        let Some(query) = source::single_table(kind, sql) else {
+            return Ok(None);
+        };
+        let name = query.table.folded(kind);
+        let schema = query.schema.as_ref().map(|s| s.folded(kind));
+        let text = |v: &str| sql::quote_literal(kind, Some(v));
+        let written = TableRef {
+            schema: schema.clone(),
+            name: name.clone(),
+        }
+        .qualified(kind);
+        let table = match kind {
+            DbKind::Postgres => {
+                // Edits write keys back as they are shown, so dates must
+                // look the way other connections read them.
+                let rs = self
+                    .ask(format!(
+                        "SELECT n.nspname, c.relname, current_setting('DateStyle') \
+                         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE c.oid = to_regclass({}) AND c.relkind IN ('r', 'p') \
+                         AND c.relpersistence <> 't'",
+                        text(&written)
+                    ))
+                    .await?;
+                match (rs.cell(0, 0), rs.cell(0, 1), rs.cell(0, 2)) {
+                    (Some(s), Some(t), Some(style)) if style.starts_with("ISO") => {
+                        TableRef::new(Some(s), t)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            DbKind::MySql => {
+                let here = self.ask("SELECT DATABASE()".into()).await?;
+                let usual = self.db.run("SELECT DATABASE()").await?;
+                let db = usual.cell(0, 0);
+                if db.is_none()
+                    || here.cell(0, 0) != db
+                    || schema.as_deref().is_some_and(|s| Some(s) != db)
+                {
+                    return Ok(None);
+                }
+                let made = self.ask(format!("SHOW CREATE TABLE {written}")).await?;
+                if !made
+                    .cell(0, 1)
+                    .is_some_and(|c| c.to_ascii_uppercase().starts_with("CREATE TABLE"))
+                {
+                    return Ok(None);
+                }
+                TableRef::new(None, &name)
+            }
+            DbKind::Sqlite => {
+                let main = schema
+                    .as_deref()
+                    .is_none_or(|s| s.eq_ignore_ascii_case("main"));
+                if !main {
+                    return Ok(None);
+                }
+                // A temporary table hides one of the same name. Engines
+                // reached over HTTP keep none.
+                if matches!(self.db.pool, Pool::Sqlite(_)) {
+                    let temp = self
+                        .ask(format!(
+                            "SELECT 1 FROM sqlite_temp_master WHERE lower(name) = lower({})",
+                            text(&name)
+                        ))
+                        .await?;
+                    if !temp.rows.is_empty() {
+                        return Ok(None);
+                    }
+                }
+                // The name as it was created, which foreign keys use.
+                let rs = self
+                    .ask(format!(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' \
+                         AND lower(name) = lower({})",
+                        text(&name)
+                    ))
+                    .await?;
+                match rs.cell(0, 0) {
+                    Some(n) => TableRef::new(None, n),
+                    None => return Ok(None),
+                }
+            }
+            DbKind::DuckDb => {
+                let rs = self
+                    .ask(format!(
+                        "SELECT schema_name, table_name, temporary, schema_name = current_schema() \
+                         FROM duckdb_tables() WHERE lower(table_name) = lower({}) \
+                         AND (temporary OR database_name = current_database())",
+                        text(&name)
+                    ))
+                    .await?;
+                let yes = |r: usize, c: usize| matches!(rs.cell(r, c), Some("true" | "t" | "1"));
+                if (0..rs.rows.len()).any(|r| yes(r, 2)) {
+                    return Ok(None);
+                }
+                let found = (0..rs.rows.len()).find(|&r| match &schema {
+                    Some(s) => rs.cell(r, 0).is_some_and(|x| x.eq_ignore_ascii_case(s)),
+                    None => yes(r, 3),
+                });
+                match found.and_then(|r| rs.cell(r, 0).zip(rs.cell(r, 1))) {
+                    Some((s, t)) => TableRef::new(Some(s), t),
+                    None => return Ok(None),
+                }
+            }
+            DbKind::MsSql => {
+                let id = format!("OBJECT_ID({}, N'U')", text(&written));
+                let rs = self
+                    .ask(format!(
+                        "SELECT OBJECT_SCHEMA_NAME({id}), OBJECT_NAME({id})"
+                    ))
+                    .await?;
+                match (rs.cell(0, 0), rs.cell(0, 1)) {
+                    (Some(s), Some(t)) => TableRef::new(Some(s), t),
+                    _ => return Ok(None),
+                }
+            }
+            DbKind::ClickHouse | DbKind::Snowflake | DbKind::Redis | DbKind::MongoDb => {
+                return Ok(None)
+            }
+        };
+        let columns = self.db.columns(&table).await?;
+        Ok(query.map(kind, &columns, result).map(|map| Source {
+            table,
+            columns,
+            map,
+        }))
+    }
+
+    /// The plan of one statement. With `analyze` it is also run, which is
+    /// refused for statements that write.
+    pub async fn explain(
+        &self,
+        stmt: &str,
+        analyze: bool,
+        cancel: Arc<Cancel>,
+    ) -> Result<Plan, String> {
+        let kind = self.db.kind;
+        let mariadb = analyze
+            && kind == DbKind::MySql
+            && self
+                .ask("SELECT VERSION()".into())
+                .await
+                .is_ok_and(|v| v.cell(0, 0).is_some_and(|v| v.contains("MariaDB")));
+        let query = explain::explain_sql(kind, self.db.engine, mariadb, stmt, analyze)?;
+        let opts = RunOptions {
+            max_rows: usize::MAX,
+            cancel,
+        };
+        match self.run(vec![query], &opts).await.pop() {
+            Some(o) => explain::parse(kind, &o.result?, analyze),
+            None => Err("The server returned no plan.".into()),
+        }
+    }
+
+    /// Runs one statement of our own on the tab's connection.
+    async fn ask(&self, sql: String) -> anyhow::Result<ResultSet> {
+        match self.run(vec![sql], &RunOptions::default()).await.pop() {
+            Some(o) => o.result.map_err(anyhow::Error::msg),
+            None => Ok(ResultSet::default()),
+        }
     }
 
     fn note_all(&self, out: &[StatementOutcome]) {
@@ -498,6 +677,205 @@ mod tests {
         r
     }
 
+    /// The table behind a result, and an edit made through it.
+    async fn sources(db: Arc<Database>, schema: Option<&str>) {
+        use crate::sql::{edit_sql, RowEdit};
+        let s = QuerySession::new(db.clone());
+        let opts = RunOptions::default();
+        for q in [
+            "DROP TABLE IF EXISTS tr_source",
+            "CREATE TABLE tr_source (id INTEGER PRIMARY KEY, name VARCHAR(20))",
+            "INSERT INTO tr_source VALUES (1, 'a'), (2, 'b')",
+        ] {
+            one(&s, q, &opts).await.unwrap();
+        }
+        let find = |q: &'static str| {
+            let (s, opts) = (&s, &opts);
+            async move {
+                let rs = one(s, q, opts).await.unwrap();
+                let source = s.source(q, &rs.columns).await.unwrap();
+                (rs, source)
+            }
+        };
+        let (rs, src) =
+            find("SELECT upper(name) AS up, name AS n, id FROM tr_source x WHERE id = 2").await;
+        let src = src.expect("one table");
+        assert_eq!(src.table, TableRef::new(schema, "tr_source"));
+        assert_eq!(src.map, [None, Some(1), Some(0)]);
+        assert_eq!(src.key(), Ok(vec![2]));
+        let edit = RowEdit::Update {
+            key: vec![("id".into(), rs.rows[0][2].clone())],
+            changes: vec![("name".into(), Some("it's \\ new".into()))],
+        };
+        db.run_transaction(vec![edit_sql(db.kind, &src.table, &edit)])
+            .await
+            .unwrap();
+        let (rs, src) = find("SELECT name FROM tr_source ORDER BY id").await;
+        assert_eq!(rs.rows[0][0].as_deref(), Some("a"));
+        assert_eq!(rs.rows[1][0].as_deref(), Some("it's \\ new"));
+        assert!(src.unwrap().key().is_err(), "the key is not shown");
+        assert!(find("SELECT a.* FROM tr_source a, tr_source b")
+            .await
+            .1
+            .is_none());
+
+        // A temporary table of the same name hides the real one.
+        one(
+            &s,
+            "CREATE TEMPORARY TABLE tr_source (id INTEGER PRIMARY KEY, name VARCHAR(20))",
+            &opts,
+        )
+        .await
+        .unwrap();
+        assert!(find("SELECT * FROM tr_source").await.1.is_none());
+        let drop = match db.kind {
+            DbKind::MySql => "DROP TEMPORARY TABLE tr_source",
+            DbKind::Postgres => "DROP TABLE pg_temp.tr_source",
+            _ => "DROP TABLE temp.tr_source",
+        };
+        one(&s, drop, &opts).await.unwrap();
+        assert!(find("SELECT * FROM tr_source").await.1.is_some());
+        one(&s, "DROP TABLE tr_source", &opts).await.unwrap();
+    }
+
+    /// Real plans: every engine's output must read as a tree that names the
+    /// table, and a write must not run.
+    async fn plans(db: Arc<Database>) {
+        let s = QuerySession::new(db.clone());
+        let opts = RunOptions::default();
+        let memory = if db.kind == DbKind::ClickHouse {
+            "ENGINE = MergeTree ORDER BY id"
+        } else {
+            ""
+        };
+        one(&s, "DROP TABLE IF EXISTS tr_plan", &opts)
+            .await
+            .unwrap();
+        one(
+            &s,
+            &format!("CREATE TABLE tr_plan (id INTEGER, name VARCHAR(20)) {memory}"),
+            &opts,
+        )
+        .await
+        .unwrap();
+        one(
+            &s,
+            "INSERT INTO tr_plan VALUES (1, 'a'), (2, 'b'), (3, 'b')",
+            &opts,
+        )
+        .await
+        .unwrap();
+        let q = "SELECT a.name, count(*) FROM tr_plan a JOIN tr_plan b ON a.name = b.name \
+                 WHERE a.id > 1 GROUP BY a.name ORDER BY a.name";
+        fn all(n: &explain::Node) -> Vec<&explain::Node> {
+            let mut v = vec![n];
+            v.extend(n.children.iter().flat_map(all));
+            v
+        }
+        for analyze in [false, true] {
+            if analyze && !explain::can_analyze(db.kind) {
+                assert!(s.explain(q, true, Arc::default()).await.is_err());
+                continue;
+            }
+            let plan = s.explain(q, analyze, Arc::default()).await.unwrap();
+            let nodes: Vec<_> = plan.roots.iter().flat_map(all).collect();
+            let seen = format!("{nodes:?}");
+            // Shown with --nocapture, to read real plans by eye.
+            println!("{:?} analyze={analyze}\n{plan:#?}", db.kind);
+            assert!(nodes.len() >= 3, "{seen}");
+            assert!(
+                seen.contains("tr_plan") || seen.contains("SCAN a") || seen.contains(" on a\""),
+                "{seen}"
+            );
+            if analyze {
+                assert!(plan.by_time(), "{seen}");
+                assert!(nodes.iter().any(|n| n.actual_rows.is_some()), "{seen}");
+                let sum: f64 = nodes.iter().filter_map(|n| plan.share(n)).sum();
+                assert!((sum - 1.0).abs() < 0.01, "{sum}");
+            }
+        }
+        let write = "DELETE FROM tr_plan WHERE id = 1";
+        assert!(s.explain(write, true, Arc::default()).await.is_err());
+        if db.kind != DbKind::ClickHouse {
+            s.explain(write, false, Arc::default()).await.unwrap();
+        }
+        let left = one(&s, "SELECT count(*) FROM tr_plan", &opts)
+            .await
+            .unwrap();
+        assert_eq!(left.cell(0, 0), Some("3"));
+        one(&s, "DROP TABLE tr_plan", &opts).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plans_embedded() {
+        for engine in [Engine::Sqlite, Engine::DuckDb] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.db").display().to_string();
+            plans(Database::connect(&cfg(engine, &path)).await.unwrap()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn plans_servers() {
+        crate::init_tls();
+        for (var, engine) in [
+            ("TABLERUSTIN_TEST_PG", Engine::Postgres),
+            ("TABLERUSTIN_TEST_MYSQL", Engine::MySql),
+            ("TABLERUSTIN_TEST_CLICKHOUSE", Engine::ClickHouse),
+        ] {
+            if let Some(c) = server(var, engine) {
+                plans(Database::connect(&c).await.unwrap()).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sources_embedded() {
+        for (engine, schema) in [(Engine::Sqlite, None), (Engine::DuckDb, Some("main"))] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.db").display().to_string();
+            let db = Database::connect(&cfg(engine, &path)).await.unwrap();
+            sources(db, schema).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sources_servers() {
+        crate::init_tls();
+        if let Some(c) = server("TABLERUSTIN_TEST_PG", Engine::Postgres) {
+            let db = Database::connect(&c).await.unwrap();
+            sources(db.clone(), Some("public")).await;
+            // The same name can mean another table in this tab.
+            let s = QuerySession::new(db);
+            let opts = RunOptions::default();
+            for q in [
+                "DROP SCHEMA IF EXISTS tr_other CASCADE",
+                "CREATE SCHEMA tr_other",
+                "CREATE TABLE tr_other.tr_path (id INTEGER PRIMARY KEY)",
+                "SET search_path = tr_other",
+            ] {
+                one(&s, q, &opts).await.unwrap();
+            }
+            let q = "SELECT * FROM tr_path";
+            let src = s.source(q, &["id".into()]).await.unwrap().unwrap();
+            assert_eq!(src.table, TableRef::new(Some("tr_other"), "tr_path"));
+            one(&s, "SET datestyle = 'German'", &opts).await.unwrap();
+            assert!(s.source(q, &["id".into()]).await.unwrap().is_none());
+            one(&s, "DROP SCHEMA tr_other CASCADE", &opts)
+                .await
+                .unwrap();
+        }
+        if let Some(c) = server("TABLERUSTIN_TEST_MYSQL", Engine::MySql) {
+            let db = Database::connect(&c).await.unwrap();
+            sources(db.clone(), None).await;
+            let s = QuerySession::new(db);
+            let opts = RunOptions::default();
+            one(&s, "USE information_schema", &opts).await.unwrap();
+            let src = s.source("SELECT * FROM tables", &["x".into()]).await;
+            assert!(src.unwrap().is_none());
+        }
+    }
+
     const SERIES: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
                           WHERE i < 2000000000) SELECT count(*) FROM n";
 
@@ -547,6 +925,31 @@ mod tests {
             .await
             .unwrap();
         round_trip(db, SERIES).await;
+    }
+
+    /// Stopping while the connection is being taken must not close it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sqlite_stop_keeps_the_connection() {
+        let db = Database::connect(&cfg(Engine::Sqlite, ":memory:"))
+            .await
+            .unwrap();
+        db.run("CREATE TABLE kept (id INTEGER)").await.unwrap();
+        let s = QuerySession::new(db);
+        for i in 0..300 {
+            let opts = RunOptions::default();
+            let cancel = opts.cancel.clone();
+            if i % 3 == 0 {
+                cancel.cancel();
+            }
+            let stop = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_micros(i)).await;
+                cancel.cancel();
+            });
+            let _ = one(&s, "SELECT 1", &opts).await;
+            stop.await.unwrap();
+        }
+        let r = one(&s, "SELECT count(*) FROM kept", &RunOptions::default()).await;
+        assert_eq!(r.unwrap().cell(0, 0), Some("0"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

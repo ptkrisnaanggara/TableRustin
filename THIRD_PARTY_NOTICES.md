@@ -25,9 +25,9 @@ package, linked below.
 - **DuckDB** (https://duckdb.org), MIT License, compiled into the app
   through the duckdb crate.
 
-## Rust crates (882)
+## Rust crates (884)
 
-Licences in use: MIT OR Apache-2.0 (397), MIT (182), Apache-2.0 OR MIT (106), MIT/Apache-2.0 (41), Apache-2.0 (38), Unicode-3.0 (18), Zlib OR Apache-2.0 OR MIT (14), Unlicense OR MIT (9), BSD-3-Clause (8), MIT OR Apache-2.0 OR Zlib (7), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (7), Apache-2.0/MIT (5), Zlib (4), BSL-1.0 (3), Apache-2.0 OR ISC OR MIT (3), ISC (3), (MIT OR Apache-2.0) AND Unicode-3.0 (3), Apache-2.0 AND MIT (2), MPL-2.0 (2), Unlicense/MIT (2), MIT OR Zlib OR Apache-2.0 (2), BSD-3-Clause OR Apache-2.0 (2), BSD-3-Clause OR MIT OR Apache-2.0 (2), MIT OR Apache-2.0 OR LGPL-2.1-or-later (2), BSD-2-Clause OR Apache-2.0 OR MIT (2), 0BSD OR MIT OR Apache-2.0 (1), Apache-2.0 OR MIT OR Zlib (1), BSD-2-Clause (1), ISC AND (Apache-2.0 OR ISC) (1), ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) (1), MIT / Apache-2.0 (1), CC0-1.0 OR MIT-0 OR Apache-2.0 (1), (Apache-2.0 OR MIT) AND BSD-3-Clause (1), (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 (1), MIT OR Apache-2.0 OR BSD-1-Clause (1), (MIT OR Apache-2.0) AND Apache-2.0 (1), Apache-2.0 AND ISC (1), Apache-2.0 OR BSL-1.0 (1), Apache-2.0 OR GPL-2.0-only (1), MPL-2.0+ (1), CC0-1.0 (1), CDLA-Permissive-2.0 (1), Apache-2.0 OR BSL-1.0 OR MIT (1).
+Licences in use: MIT OR Apache-2.0 (397), MIT (184), Apache-2.0 OR MIT (106), MIT/Apache-2.0 (41), Apache-2.0 (38), Unicode-3.0 (18), Zlib OR Apache-2.0 OR MIT (14), Unlicense OR MIT (9), BSD-3-Clause (8), MIT OR Apache-2.0 OR Zlib (7), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (7), Apache-2.0/MIT (5), Zlib (4), BSL-1.0 (3), Apache-2.0 OR ISC OR MIT (3), ISC (3), (MIT OR Apache-2.0) AND Unicode-3.0 (3), Apache-2.0 AND MIT (2), MPL-2.0 (2), Unlicense/MIT (2), MIT OR Zlib OR Apache-2.0 (2), BSD-3-Clause OR Apache-2.0 (2), BSD-3-Clause OR MIT OR Apache-2.0 (2), MIT OR Apache-2.0 OR LGPL-2.1-or-later (2), BSD-2-Clause OR Apache-2.0 OR MIT (2), 0BSD OR MIT OR Apache-2.0 (1), Apache-2.0 OR MIT OR Zlib (1), BSD-2-Clause (1), ISC AND (Apache-2.0 OR ISC) (1), ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) (1), MIT / Apache-2.0 (1), CC0-1.0 OR MIT-0 OR Apache-2.0 (1), (Apache-2.0 OR MIT) AND BSD-3-Clause (1), (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 (1), MIT OR Apache-2.0 OR BSD-1-Clause (1), (MIT OR Apache-2.0) AND Apache-2.0 (1), Apache-2.0 AND ISC (1), Apache-2.0 OR BSL-1.0 (1), Apache-2.0 OR GPL-2.0-only (1), MPL-2.0+ (1), CC0-1.0 (1), CDLA-Permissive-2.0 (1), Apache-2.0 OR BSL-1.0 OR MIT (1).
 
 | Crate | Version | Licence |
 |---|---|---|
@@ -521,6 +521,7 @@ Licences in use: MIT OR Apache-2.0 (397), MIT (182), Apache-2.0 OR MIT (106), MI
 | [pkcs8](https://github.com/RustCrypto/formats) | 0.11.0 | Apache-2.0 OR MIT |
 | [pkg-config](https://github.com/rust-lang/pkg-config-rs) | 0.3.34 | MIT OR Apache-2.0 |
 | [plain](https://github.com/randomites/plain) | 0.2.3 | MIT/Apache-2.0 |
+| [plist](https://github.com/ebarnard/rust-plist/) | 1.11.0 | MIT |
 | [png](https://github.com/image-rs/image-png) | 0.18.1 | MIT OR Apache-2.0 |
 | [poll-promise](https://github.com/EmbarkStudios/poll-promise) | 0.3.0 | MIT OR Apache-2.0 |
 | [polling](https://github.com/smol-rs/polling) | 3.12.0 | Apache-2.0 OR MIT |
@@ -546,6 +547,7 @@ Licences in use: MIT OR Apache-2.0 (397), MIT (182), Apache-2.0 OR MIT (106), MI
 | [pxfm](https://github.com/awxkee/pxfm) | 0.2.2 | BSD-3-Clause OR Apache-2.0 |
 | [quick-error](http://github.com/tailhook/quick-error) | 2.0.1 | MIT/Apache-2.0 |
 | [quick-xml](https://github.com/tafia/quick-xml) | 0.41.0 | MIT |
+| [quick-xml](https://github.com/tafia/quick-xml) | 0.42.0 | MIT |
 | [quinn](https://github.com/quinn-rs/quinn) | 0.11.12 | MIT OR Apache-2.0 |
 | [quinn-proto](https://github.com/quinn-rs/quinn) | 0.11.19 | MIT OR Apache-2.0 |
 | [quinn-udp](https://github.com/quinn-rs/quinn) | 0.5.16 | MIT OR Apache-2.0 |

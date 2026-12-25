@@ -562,7 +562,9 @@ pub fn status_label(ui: &mut egui::Ui, text: &str, ok: bool) {
             if ok { Icon::Check } else { Icon::Warning },
             if ok { p.green } else { p.red },
         );
-        ui.label(RichText::new(text).color(if ok { p.text } else { p.red }));
+        // Long messages of a server take several lines, not a wider window.
+        let text = RichText::new(text).color(if ok { p.text } else { p.red });
+        ui.add(egui::Label::new(text).wrap());
     });
 }
 

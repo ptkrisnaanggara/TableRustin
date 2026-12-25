@@ -142,6 +142,12 @@ Known limits:
   (OpenSSH, PEM or PuTTY; with or without a passphrase). Host keys are
   checked against `~/.ssh/known_hosts` and TableRustin's own list; a host
   seen for the first time is remembered, and a changed key is refused.
+- *Import Connections…* takes over connections from DBeaver
+  (`data-sources.json`, with the users and passwords in
+  `credentials-config.json` beside it) and TablePlus (`Connections.plist`).
+  Files in the usual places are found by themselves; you choose which
+  connections to import, and those already in the list are left out.
+  TablePlus keeps its passwords in the Mac's keychain, so type those again.
 - Switch to another database on the same server from the top bar.
 - `tablerustin path/to/file.sqlite` (or `.duckdb`) opens the file straight
   away; *Open Database File…* recognises SQLite and DuckDB files by content.
@@ -157,6 +163,12 @@ Known limits:
 - Filter bar: any number of `column / operator / value` conditions
   (`=`, `<>`, `<`, `>`, `contains`, `LIKE`, `IN`, `IS NULL`, …) plus a raw
   `WHERE` clause. Right-click a cell → *Filter: column = this value*.
+- Foreign keys are links: the arrow in a cell opens the row it points at,
+  and right-click → *Referenced By* shows the rows of other tables that point
+  at this one. Works in query results too, when they come from one table.
+- *Diagram* draws the tables and the foreign keys between them. Drag to
+  move, scroll or pinch, search to see one table with its
+  neighbours, double-click to open a table.
 - Row details panel showing the selected row as a form.
 - Copy a value, a row or the whole page as CSV.
 - Split panes: ⇧⌘D / Ctrl+Shift+D shows two tabs side by side (drag the
@@ -206,6 +218,15 @@ Known limits:
   (or the selection); ⌘⇧↩ / Ctrl+Shift+Enter runs them all.
 - Scripts are split into statements correctly (quotes, comments,
   PostgreSQL `$$` bodies); each statement gets its own result tab.
+- Edit cells right in a query's result: double-click, then *Review and
+  Commit…* shows the SQL first. This works when the rows are those of one
+  table and its primary key is among the columns, so not for joins, groups or
+  computed columns, nor on ClickHouse and Snowflake (which do not enforce
+  primary keys) or while the tab has a transaction open.
+- *Explain → Show Plan* draws how the server would run the statement as a
+  tree; *Run and Measure* runs it and marks the steps that took the most time.
+  PostgreSQL, Greenplum, MySQL, MariaDB and DuckDB have both; SQLite, LibSQL,
+  Cloudflare D1 and ClickHouse only the plan; the others neither yet.
 - *Stop* ends a running query on the server. On Snowflake, Cloudflare D1,
   LibSQL and ClickHouse it only stops waiting, and the server may finish it.
 - Results load at most 10,000 rows; the toolbar offers 1,000, 100,000 or all.

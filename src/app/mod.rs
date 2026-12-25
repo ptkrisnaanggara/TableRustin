@@ -5,15 +5,19 @@ mod about;
 mod backups;
 mod chrome;
 mod dialogs;
+mod erd_tab;
 mod grid;
 mod icons;
+mod import_ui;
 mod keymap;
 mod mongo_ws;
 mod palette;
 mod pick;
+mod plan_ui;
 mod plugins_ui;
 mod query_tab;
 mod redis_ws;
+mod result_edit;
 mod shortcuts_ui;
 mod table_tab;
 mod theme;
@@ -56,6 +60,23 @@ pub enum Event {
     Committed {
         tab: u64,
         result: Result<u64, String>,
+    },
+    /// The tables that results of run `run` come from, by result.
+    Sources {
+        tab: u64,
+        run: u64,
+        found: Vec<(usize, tablerustin::source::Source)>,
+    },
+    Plan {
+        tab: u64,
+        sql: String,
+        result: Result<tablerustin::explain::Plan, String>,
+    },
+    /// The database's foreign keys.
+    ForeignKeys(Result<Vec<tablerustin::relations::ForeignKey>, String>),
+    Diagram {
+        tab: u64,
+        result: Result<erd_tab::Schema, String>,
     },
     /// Work started by a workspace dialog finished; Ok carries a message.
     DialogDone(Result<String, String>),
