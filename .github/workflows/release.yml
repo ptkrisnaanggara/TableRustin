@@ -1,13 +1,13 @@
-# Builds TableRustin for Linux, macOS and Windows on every push to main (the
-# packages are kept as workflow artifacts), and when a version tag (v1.2.3)
-# is pushed, publishes them as a GitHub release. Releases are only made from
-# commits on main. To build again for an existing tag, run this workflow by
-# hand from the Actions tab and pick the tag under "Use workflow from".
+# Builds TableRustin for Linux, macOS and Windows when a version tag (v1.2.3)
+# is pushed, and publishes the packages as a GitHub release. Releases are only
+# made from commits on main. To test the packaging without a release, run this
+# workflow by hand from the Actions tab on main: the packages are kept as
+# workflow artifacts. To build again for an existing tag, pick the tag under
+# "Use workflow from".
 name: Release
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
