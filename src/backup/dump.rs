@@ -19,7 +19,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ConnectionConfig, DbKind};
+use crate::config::{ConnectionConfig, DbKind, SslMode};
 use crate::db::Database;
 use crate::sql::{quote_ident, quote_literal, TableRef};
 
@@ -1253,6 +1253,30 @@ pub fn pg_command(tool: &Path, db: &Database, cfg: &ConnectionConfig) -> tokio::
     if !cfg.password.is_empty() {
         cmd.env("PGPASSWORD", &cfg.password);
     }
+    let ca = cfg.ssl_ca.trim();
+    if !ca.is_empty() {
+        cmd.env("PGSSLROOTCERT", crate::ssh::expand_home(ca));
+    }
+    match cfg.ssl_mode {
+        // The tools' own default, or PGSSLMODE.
+        SslMode::Prefer => {}
+        SslMode::Disable => {
+            cmd.env("PGSSLMODE", "disable");
+        }
+        SslMode::Require => {
+            cmd.env("PGSSLMODE", "require");
+        }
+        SslMode::VerifyCa => {
+            cmd.env("PGSSLMODE", "verify-ca");
+        }
+        SslMode::VerifyFull => {
+            cmd.env("PGSSLMODE", "verify-full");
+            if ca.is_empty() {
+                // The computer's own list of authorities (PostgreSQL 16+).
+                cmd.env("PGSSLROOTCERT", "system");
+            }
+        }
+    }
     cmd.kill_on_drop(true);
     // No console window flashing up on Windows.
     #[cfg(windows)]
@@ -1262,6 +1286,45 @@ pub fn pg_command(tool: &Path, db: &Database, cfg: &ConnectionConfig) -> tokio::
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Whether a MySQL client program comes from MariaDB, which has its own
+/// TLS options (and may go by MySQL's names).
+fn is_mariadb_tool(tool: &Path) -> bool {
+    std::process::Command::new(tool)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("MariaDB"))
+}
+
+fn mysql_ssl_args(cfg: &ConnectionConfig, mariadb: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if mariadb {
+        // MariaDB has no way to check the authority but not the host name,
+        // so Verify CA is as strict as Verify full.
+        let options: &[&str] = match cfg.ssl_mode {
+            SslMode::Prefer => &[],
+            SslMode::Disable => &["--skip-ssl"],
+            SslMode::Require => &["--ssl", "--skip-ssl-verify-server-cert"],
+            SslMode::VerifyCa | SslMode::VerifyFull => &["--ssl", "--ssl-verify-server-cert"],
+        };
+        args.extend(options.iter().map(|s| s.to_string()));
+    } else {
+        let mode = match cfg.ssl_mode {
+            SslMode::Prefer => "PREFERRED",
+            SslMode::Disable => "DISABLED",
+            SslMode::Require => "REQUIRED",
+            SslMode::VerifyCa => "VERIFY_CA",
+            SslMode::VerifyFull => "VERIFY_IDENTITY",
+        };
+        args.push(format!("--ssl-mode={mode}"));
+    }
+    if !cfg.ssl_ca.trim().is_empty() && cfg.ssl_mode != SslMode::Disable {
+        let ca = crate::ssh::expand_home(cfg.ssl_ca.trim());
+        args.push(format!("--ssl-ca={}", ca.display()));
+    }
+    args
+}
 
 pub fn mysql_command(tool: &Path, db: &Database, cfg: &ConnectionConfig) -> std::process::Command {
     let (host, port) = db.endpoint();
@@ -1273,6 +1336,9 @@ pub fn mysql_command(tool: &Path, db: &Database, cfg: &ConnectionConfig) -> std:
     if !cfg.password.is_empty() {
         // Read by the client; keeps the password off the command line.
         cmd.env("MYSQL_PWD", &cfg.password);
+    }
+    if cfg.ssl_mode != SslMode::Prefer {
+        cmd.args(mysql_ssl_args(cfg, is_mariadb_tool(tool)));
     }
     #[cfg(windows)]
     {
@@ -1395,5 +1461,22 @@ mod tests {
             version_key(Path::new("/usr/lib/postgresql/17/bin"))
                 > version_key(Path::new("/usr/lib/postgresql/16/bin"))
         );
+    }
+
+    #[test]
+    fn mysql_tools_get_the_ssl_mode() {
+        let mut cfg = ConnectionConfig::new(DbKind::MySql);
+        cfg.ssl_mode = SslMode::VerifyCa;
+        cfg.ssl_ca = "/ca.pem".into();
+        assert_eq!(
+            mysql_ssl_args(&cfg, false),
+            ["--ssl-mode=VERIFY_CA", "--ssl-ca=/ca.pem"]
+        );
+        assert_eq!(
+            mysql_ssl_args(&cfg, true),
+            ["--ssl", "--ssl-verify-server-cert", "--ssl-ca=/ca.pem"]
+        );
+        cfg.ssl_mode = SslMode::Disable;
+        assert_eq!(mysql_ssl_args(&cfg, true), ["--skip-ssl"]);
     }
 }

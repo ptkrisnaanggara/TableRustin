@@ -9,6 +9,7 @@ use tablerustin::config::{DbKind, SafeMode};
 use tablerustin::db::{Database, StatementOutcome};
 use tablerustin::history::QueryLog;
 use tablerustin::multicursor::{self, Caret};
+use tablerustin::session::{Cancel, QuerySession, RunOptions};
 use tablerustin::sql;
 
 use super::dialogs::{Dialog, ExportDialog, ExportSource};
@@ -39,6 +40,10 @@ pub struct QueryTab {
     outcomes: Vec<StatementOutcome>,
     active_result: usize,
     pub running: bool,
+    /// The tab's own connection, opened on the first run.
+    session: Option<Arc<QuerySession>>,
+    /// Stops the current run.
+    cancel: Arc<Cancel>,
     /// Statements waiting for the user to confirm writes (safe mode).
     confirm: Option<Vec<String>>,
     /// Selected text in the editor, if any: runs instead of the whole script.
@@ -79,6 +84,48 @@ pub struct QueryTab {
     layout: Option<(Arc<egui::Galley>, egui::Pos2, egui::Rect)>,
 }
 
+/// Rows kept per result; the toolbar offers the choices.
+const ROW_LIMITS: [usize; 4] = [1_000, 10_000, 100_000, usize::MAX];
+const DEFAULT_ROW_LIMIT: usize = 10_000;
+
+fn row_limit_id() -> egui::Id {
+    egui::Id::unique("query-row-limit")
+}
+
+/// The chosen limit, shared by every query tab until the app closes.
+fn row_limit(ctx: &egui::Context) -> usize {
+    ctx.data(|d| d.get_temp(row_limit_id()))
+        .unwrap_or(DEFAULT_ROW_LIMIT)
+}
+
+/// 10000 -> "10,000".
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn limit_label(n: usize) -> String {
+    if n == usize::MAX {
+        "All rows".into()
+    } else {
+        format!("{} rows", thousands(n))
+    }
+}
+
+impl Drop for QueryTab {
+    /// A closed tab leaves nothing running on the server.
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 #[derive(Default)]
 struct FindBar {
     query: String,
@@ -98,6 +145,8 @@ impl QueryTab {
             outcomes: Vec::new(),
             active_result: 0,
             running: false,
+            session: None,
+            cancel: Arc::default(),
             confirm: None,
             selection: None,
             selected_cell: None,
@@ -216,7 +265,7 @@ impl QueryTab {
         self.running = false;
         let wrote = outcomes
             .iter()
-            .any(|o| o.result.is_ok() && sql::is_write(&o.sql));
+            .any(|o| o.result.is_ok() && sql::is_write(self.kind, &o.sql));
         // Show the first error, else the last statement that returned rows.
         self.active_result = outcomes
             .iter()
@@ -260,7 +309,10 @@ impl QueryTab {
             return;
         }
         self.last_run = Some(text.trim().to_string());
-        let writes: Vec<&String> = statements.iter().filter(|s| sql::is_write(s)).collect();
+        let writes: Vec<&String> = statements
+            .iter()
+            .filter(|s| sql::is_write(self.kind, s))
+            .collect();
         match safe_mode {
             SafeMode::ReadOnly if !writes.is_empty() => {
                 self.outcomes = vec![StatementOutcome {
@@ -280,9 +332,22 @@ impl QueryTab {
     fn execute(&mut self, worker: &Worker, db: &Arc<Database>, statements: Vec<String>) {
         self.running = true;
         self.status = None;
-        let (db, tab) = (db.clone(), self.id);
+        let session = match &self.session {
+            Some(s) if s.is_for(db) => s.clone(),
+            _ => {
+                let s = Arc::new(QuerySession::new(db.clone()));
+                self.session = Some(s.clone());
+                s
+            }
+        };
+        self.cancel = Arc::default();
+        let options = RunOptions {
+            max_rows: row_limit(worker.context()),
+            cancel: self.cancel.clone(),
+        };
+        let tab = self.id;
         worker.spawn(async move {
-            let outcomes = db.run_script(statements).await;
+            let outcomes = session.run(statements, &options).await;
             Event::QueryFinished { tab, outcomes }
         });
     }
@@ -887,10 +952,34 @@ impl QueryTab {
                         });
                     }
                     self.snippets_menu(ui);
+                    let mut limit = row_limit(&ctx);
+                    egui::ComboBox::from_id_salt(("row-limit", self.id))
+                        .selected_text(limit_label(limit))
+                        .show_ui(ui, |ui| {
+                            for n in ROW_LIMITS {
+                                if ui.selectable_value(&mut limit, n, limit_label(n)).clicked() {
+                                    ctx.data_mut(|d| d.insert_temp(row_limit_id(), n));
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("The most rows a query loads. The rest stay on the server.");
                     if self.running {
                         ui.add_space(8.0);
                         ui.spinner();
-                        ui.label(RichText::new("Running…").color(p.secondary));
+                        let stopping = self.cancel.is_cancelled();
+                        let text = if stopping {
+                            "Stopping…"
+                        } else {
+                            "Running…"
+                        };
+                        ui.label(RichText::new(text).color(p.secondary));
+                        if theme::button(ui, "Stop", !stopping)
+                            .on_hover_text("Stops the statement on the server")
+                            .clicked()
+                        {
+                            self.cancel.cancel();
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -915,6 +1004,13 @@ impl QueryTab {
                         if safe_mode != SafeMode::Off {
                             ui.add_space(6.0);
                             theme::capsule(ui, Icon::Lock, safe_mode.label());
+                        }
+                        if self.session.as_ref().is_some_and(|s| s.in_transaction()) {
+                            ui.add_space(6.0);
+                            theme::capsule(ui, Icon::Database, "Transaction open").on_hover_text(
+                                "COMMIT keeps its changes. ROLLBACK undoes them, and so does \
+                                 closing the connection.",
+                            );
                         }
                         if let Some(s) = &self.status {
                             ui.add_space(6.0);
@@ -1185,6 +1281,16 @@ impl QueryTab {
                         ))
                         .color(theme::secondary(ui)),
                     );
+                    if rs.truncated {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Not all rows are shown").color(theme::error_color(ui)),
+                        )
+                        .on_hover_text(
+                            "The query has more rows. Copying and exporting take only the rows \
+                             shown: choose a higher row limit in the toolbar and run it again.",
+                        );
+                    }
                     ui.add_space(8.0);
                     if theme::toolbar_button(ui, None, "Copy CSV", true).clicked() {
                         ui.ctx().copy_text(sql::to_csv(&rs.columns, &rs.rows));
@@ -1240,7 +1346,7 @@ impl QueryTab {
                     .color(theme::secondary(ui)),
             );
             ui.add_space(10.0);
-            let writes: Vec<String> = statements.iter().filter(|s| sql::is_write(s)).cloned().collect();
+            let writes: Vec<String> = statements.iter().filter(|s| sql::is_write(self.kind, s)).cloned().collect();
             theme::code_block(ui, &writes.join("\n"), 260.0);
             theme::dialog_buttons(ui, |ui| {
                 if theme::primary_button(ui, "Run", true).clicked() {

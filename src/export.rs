@@ -1,8 +1,12 @@
 //! Exporting rows to CSV, JSON or SQL, and reading CSV files to import.
 
+use std::io::Write;
+use std::path::Path;
+
 use anyhow::{bail, Context, Result};
 
 use crate::config::DbKind;
+use crate::db::Database;
 use crate::sql::{self, Cell, RowEdit, TableRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +36,91 @@ impl Format {
     }
 }
 
+/// Writes rows in `format` as they come, without holding them in memory.
+pub struct Writer<'a, W: Write> {
+    out: W,
+    format: Format,
+    kind: DbKind,
+    /// SQL output needs the table the rows go into.
+    table: &'a TableRef,
+    rows: usize,
+}
+
+impl<'a, W: Write> Writer<'a, W> {
+    pub fn new(out: W, format: Format, kind: DbKind, table: &'a TableRef) -> Self {
+        Self {
+            out,
+            format,
+            kind,
+            table,
+            rows: 0,
+        }
+    }
+
+    pub fn row(&mut self, columns: &[String], row: &[Cell]) -> Result<()> {
+        if self.rows == 0 {
+            self.start(columns)?;
+        }
+        match self.format {
+            Format::Csv => sql::write_csv_row(&mut self.out, row.iter().map(|c| c.as_deref()))?,
+            Format::Json => {
+                let obj: serde_json::Map<_, _> = columns
+                    .iter()
+                    .zip(row)
+                    .map(|(c, v)| {
+                        let v = match v {
+                            None => serde_json::Value::Null,
+                            Some(s) => serde_json::Value::String(s.clone()),
+                        };
+                        (c.clone(), v)
+                    })
+                    .collect();
+                let text = serde_json::to_string_pretty(&obj)?;
+                self.out
+                    .write_all(if self.rows == 0 { b"\n" } else { b",\n" })?;
+                // Line breaks inside values are escaped, so every line here
+                // is one of the object's own.
+                let lines: Vec<String> = text.lines().map(|l| format!("  {l}")).collect();
+                self.out.write_all(lines.join("\n").as_bytes())?;
+            }
+            Format::SqlInsert => {
+                writeln!(
+                    self.out,
+                    "{}",
+                    insert_for(self.kind, self.table, columns, row)
+                )?;
+            }
+        }
+        self.rows += 1;
+        Ok(())
+    }
+
+    fn start(&mut self, columns: &[String]) -> Result<()> {
+        match self.format {
+            Format::Csv => {
+                sql::write_csv_row(&mut self.out, columns.iter().map(|c| Some(c.as_str())))?
+            }
+            Format::Json => self.out.write_all(b"[")?,
+            Format::SqlInsert => {}
+        }
+        Ok(())
+    }
+
+    /// Ends the file and returns the number of rows. `columns` heads a file
+    /// that got no rows.
+    pub fn finish(mut self, columns: &[String]) -> Result<usize> {
+        if self.rows == 0 {
+            self.start(columns)?;
+        }
+        if self.format == Format::Json {
+            self.out
+                .write_all(if self.rows == 0 { b"]\n" } else { b"\n]\n" })?;
+        }
+        self.out.flush()?;
+        Ok(self.rows)
+    }
+}
+
 /// Renders rows in `format`. SQL output needs the table the rows go into.
 pub fn render(
     format: Format,
@@ -39,40 +128,51 @@ pub fn render(
     table: &TableRef,
     columns: &[String],
     rows: &[Vec<Cell>],
-) -> String {
-    match format {
-        Format::Csv => sql::to_csv(columns, rows),
-        Format::Json => {
-            let list: Vec<serde_json::Value> = rows
-                .iter()
-                .map(|row| {
-                    let obj = columns
-                        .iter()
-                        .zip(row)
-                        .map(|(c, v)| {
-                            let v = match v {
-                                None => serde_json::Value::Null,
-                                Some(s) => serde_json::Value::String(s.clone()),
-                            };
-                            (c.clone(), v)
-                        })
-                        .collect::<serde_json::Map<_, _>>();
-                    serde_json::Value::Object(obj)
-                })
-                .collect();
-            let mut s = serde_json::to_string_pretty(&list).unwrap_or_default();
-            s.push('\n');
-            s
-        }
-        Format::SqlInsert => {
-            let mut out = String::new();
-            for row in rows {
-                out.push_str(&insert_for(kind, table, columns, row));
-                out.push('\n');
-            }
-            out
-        }
+) -> Result<String> {
+    let mut out = Vec::new();
+    let mut w = Writer::new(&mut out, format, kind, table);
+    for row in rows {
+        w.row(columns, row)?;
     }
+    w.finish(columns)?;
+    Ok(String::from_utf8(out)?)
+}
+
+/// Exports the rows of `query` to `path`, writing them as they arrive. The
+/// file only appears once it is complete.
+pub async fn export_query(
+    db: &Database,
+    query: &str,
+    table: &TableRef,
+    format: Format,
+    path: &Path,
+) -> Result<usize> {
+    let name = path.file_name().context("choose a file to export to")?;
+    let part = path.with_file_name(format!(".{}.part", name.to_string_lossy()));
+    let result = async {
+        let file = std::fs::File::create(&part)
+            .with_context(|| format!("could not write {}", part.display()))?;
+        let mut w = Writer::new(std::io::BufWriter::new(file), format, db.kind, table);
+        let mut columns = db.for_each_row(query, |cols, row| w.row(cols, row)).await?;
+        if columns.is_empty() {
+            // Some servers name the columns only along with a row.
+            columns = db
+                .columns(table)
+                .await?
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+        }
+        let n = w.finish(&columns)?;
+        std::fs::rename(&part, path)
+            .with_context(|| format!("could not write {}", path.display()))?;
+        Ok(n)
+    }
+    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
 }
 
 fn insert_for(kind: DbKind, table: &TableRef, columns: &[String], row: &[Cell]) -> String {
@@ -87,11 +187,26 @@ pub struct CsvData {
     pub rows: Vec<Vec<Cell>>,
 }
 
+/// The character between fields: a tab in `.tsv` files, and in others whose
+/// first line has tabs but no comma.
+pub fn delimiter(path: &Path, text: &str) -> u8 {
+    let tsv = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
+    let first = text.lines().next().unwrap_or("");
+    if tsv || (first.contains('\t') && !first.contains(',')) {
+        b'\t'
+    } else {
+        b','
+    }
+}
+
 /// Reads CSV text whose first line is a header. With `empty_is_null`,
 /// empty fields become NULL, matching what `to_csv` writes for NULL.
-pub fn parse_csv(text: &str, empty_is_null: bool) -> Result<CsvData> {
+pub fn parse_csv(text: &str, delimiter: u8, empty_is_null: bool) -> Result<CsvData> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(true)
+        .delimiter(delimiter)
         .flexible(false)
         .from_reader(text.trim_start_matches('\u{feff}').as_bytes());
     let columns: Vec<String> = reader
@@ -116,7 +231,12 @@ pub fn parse_csv(text: &str, empty_is_null: bool) -> Result<CsvData> {
     Ok(CsvData { columns, rows })
 }
 
-/// INSERT statements for importing `data` into a table with `table_columns`.
+/// The most rows and (roughly) bytes in one INSERT. SQL Server takes no
+/// more than 1000 rows, Cloudflare D1 no more than 100 KB.
+const BATCH_ROWS: usize = 500;
+const BATCH_BYTES: usize = 64 * 1024;
+
+/// INSERT statements, of many rows each, for importing `data` into a table with `table_columns`.
 /// Every CSV column must exist in the table (matched without regard to case).
 pub fn import_statements(
     kind: DbKind,
@@ -131,11 +251,40 @@ pub fn import_statements(
             None => bail!("the table has no column named \"{c}\""),
         }
     }
-    Ok(data
-        .rows
-        .iter()
-        .map(|row| insert_for(kind, table, &mapped, row))
-        .collect())
+    let head = format!(
+        "INSERT INTO {} ({}) VALUES",
+        table.qualified(kind),
+        mapped
+            .iter()
+            .map(|c| sql::quote_ident(kind, c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut out = Vec::new();
+    let mut batch = String::new();
+    let mut count = 0;
+    for row in &data.rows {
+        let values = row
+            .iter()
+            .map(|v| sql::quote_literal(kind, v.as_deref()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if count == BATCH_ROWS || (count > 0 && batch.len() + values.len() > BATCH_BYTES) {
+            out.push(format!("{batch};"));
+            count = 0;
+        }
+        if count == 0 {
+            batch = head.clone();
+        }
+        batch.push_str(if count == 0 { "\n(" } else { ",\n(" });
+        batch.push_str(&values);
+        batch.push(')');
+        count += 1;
+    }
+    if count > 0 {
+        out.push(format!("{batch};"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -156,11 +305,11 @@ mod tests {
     fn json_and_sql() {
         let (cols, rows) = sample();
         let t = TableRef::new(None, "t");
-        let json = render(Format::Json, DbKind::Sqlite, &t, &cols, &rows);
+        let json = render(Format::Json, DbKind::Sqlite, &t, &cols, &rows).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v[0]["name"], "a, \"b\"");
         assert!(v[1]["name"].is_null());
-        let sql = render(Format::SqlInsert, DbKind::Sqlite, &t, &cols, &rows);
+        let sql = render(Format::SqlInsert, DbKind::Sqlite, &t, &cols, &rows).unwrap();
         assert_eq!(
             sql,
             "INSERT INTO \"t\" (\"id\", \"name\") VALUES ('1', 'a, \"b\"');\n\
@@ -172,19 +321,94 @@ mod tests {
     fn csv_round_trip_and_import() {
         let (cols, rows) = sample();
         let t = TableRef::new(None, "t");
-        let text = render(Format::Csv, DbKind::Sqlite, &t, &cols, &rows);
-        let data = parse_csv(&text, true).unwrap();
+        let text = render(Format::Csv, DbKind::Sqlite, &t, &cols, &rows).unwrap();
+        let data = parse_csv(&text, b',', true).unwrap();
         assert_eq!(data.columns, cols);
         assert_eq!(data.rows, rows);
-        let kept = parse_csv(&text, false).unwrap();
+        let kept = parse_csv(&text, b',', false).unwrap();
         assert_eq!(kept.rows[1][1].as_deref(), Some(""));
 
         let stmts =
             import_statements(DbKind::Sqlite, &t, &["ID".into(), "Name".into()], &data).unwrap();
-        assert_eq!(stmts.len(), 2);
-        assert!(stmts[0].starts_with("INSERT INTO \"t\" (\"ID\", \"Name\")"));
+        assert_eq!(
+            stmts,
+            ["INSERT INTO \"t\" (\"ID\", \"Name\") VALUES\n('1', 'a, \"b\"'),\n('2', NULL);"]
+        );
         let err = import_statements(DbKind::Sqlite, &t, &["id".into()], &data).unwrap_err();
         assert!(err.to_string().contains("name"));
-        assert!(parse_csv("a,b\n1\n", true).is_err());
+        assert!(parse_csv("a,b\n1\n", b',', true).is_err());
+    }
+
+    #[test]
+    fn json_layout_is_unchanged() {
+        let (cols, rows) = sample();
+        let t = TableRef::new(None, "t");
+        let json = render(Format::Json, DbKind::Sqlite, &t, &cols, &rows).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json, serde_json::to_string_pretty(&v).unwrap() + "\n");
+        let empty = render(Format::Json, DbKind::Sqlite, &t, &cols, &[]).unwrap();
+        assert_eq!(empty, "[]\n");
+        let empty = render(Format::Csv, DbKind::Sqlite, &t, &cols, &[]).unwrap();
+        assert_eq!(empty, "id,name\n");
+    }
+
+    #[test]
+    fn tab_separated_files() {
+        let text = "id\tname\n1\ta, b\n";
+        assert_eq!(delimiter(Path::new("x.TSV"), "id\n1\n"), b'\t');
+        assert_eq!(delimiter(Path::new("x.txt"), text), b'\t');
+        assert_eq!(delimiter(Path::new("x.csv"), "id,na\tme\n"), b',');
+        let data = parse_csv(text, delimiter(Path::new("x.tsv"), text), true).unwrap();
+        assert_eq!(data.columns, ["id", "name"]);
+        assert_eq!(data.rows[0][1].as_deref(), Some("a, b"));
+    }
+
+    /// Imports many rows, then exports them again in every format.
+    #[tokio::test]
+    async fn import_in_batches_then_stream_out() {
+        let mut cfg = crate::config::ConnectionConfig::new(DbKind::Sqlite);
+        cfg.database = ":memory:".into();
+        let db = Database::connect(&cfg).await.unwrap();
+        db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        let t = TableRef::new(None, "t");
+        let cols: Vec<String> = vec!["id".into(), "name".into()];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        let n = export_query(&db, "SELECT * FROM t", &t, Format::Csv, &path)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "id,name\n");
+
+        let data = CsvData {
+            columns: cols.clone(),
+            rows: (0..1201)
+                .map(|i| vec![Some(i.to_string()), Some(format!("it's {i}"))])
+                .collect(),
+        };
+        let stmts = import_statements(DbKind::Sqlite, &t, &cols, &data).unwrap();
+        assert_eq!(stmts.len(), 3);
+        assert_eq!(db.run_transaction(stmts).await.unwrap(), 1201);
+        for f in Format::ALL {
+            let n = export_query(&db, "SELECT * FROM t ORDER BY id", &t, f, &path)
+                .await
+                .unwrap();
+            assert_eq!(n, 1201);
+            let all = render(f, DbKind::Sqlite, &t, &cols, &data.rows).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), all);
+        }
+        // A failed export leaves the old file, and no half-written one.
+        let bad = export_query(&db, "SELECT * FROM nope", &t, Format::Csv, &path).await;
+        assert!(bad.is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let wide = CsvData {
+            columns: cols.clone(),
+            rows: vec![vec![Some("1".into()), Some("x".repeat(BATCH_BYTES))]; 3],
+        };
+        let stmts = import_statements(DbKind::Sqlite, &t, &cols, &wide).unwrap();
+        assert_eq!(stmts.len(), 3);
     }
 }

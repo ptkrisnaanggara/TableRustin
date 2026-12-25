@@ -23,6 +23,8 @@ pub struct ClickHouse {
     user: String,
     password: String,
     database: String,
+    /// Send every request with the server's read-only setting.
+    read_only: bool,
 }
 
 impl ClickHouse {
@@ -51,7 +53,19 @@ impl ClickHouse {
             user: user.trim().to_string(),
             password: password.to_string(),
             database: database.trim().to_string(),
+            read_only: false,
         })
+    }
+
+    /// Has the server refuse writes. A user that is already read-only may
+    /// not change the setting, and does not need it.
+    pub async fn make_read_only(&mut self) {
+        self.read_only = true;
+        if let Err(e) = self.run("SELECT 1").await {
+            if e.to_string().contains("readonly") {
+                self.read_only = false;
+            }
+        }
     }
 
     /// Sends one statement and returns the response, failed or not.
@@ -60,6 +74,10 @@ impl ClickHouse {
         let mut params: Vec<(&str, &str)> = vec![("default_format", format)];
         if !self.database.is_empty() {
             params.push(("database", &self.database));
+        }
+        if self.read_only {
+            // 2: no writes, but settings in a query are still allowed.
+            params.push(("readonly", "2"));
         }
         let mut req = self
             .client
@@ -181,7 +199,11 @@ impl ClickHouse {
                             "The {i} statements before it were applied (of {n}): ClickHouse has no transactions."
                         ),
                     };
-                    bail!("{}\n\nWhile running: {sql}\n\n{applied}", error_text(&e));
+                    bail!(
+                        "{}\n\nWhile running: {}\n\n{applied}",
+                        error_text(&e),
+                        crate::sql::excerpt(&sql)
+                    );
                 }
             }
         }

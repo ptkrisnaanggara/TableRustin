@@ -532,6 +532,7 @@ fn result_set(a: &Answer) -> ResultSet {
         rows_affected: affected,
         returned_rows: !a.columns.is_empty(),
         elapsed: Duration::ZERO,
+        truncated: false,
     }
 }
 

@@ -950,6 +950,14 @@ impl Workspace {
                     if self.cfg.safe_mode != SafeMode::Off {
                         theme::capsule(ui, Icon::Lock, self.cfg.safe_mode.label());
                     }
+                    if self.db.is_exposed() {
+                        ui.label(RichText::new("Not encrypted").size(12.0).color(p.red))
+                            .on_hover_text(
+                                "The server does not offer TLS, so the password and data can be \
+                                 read on the way. Turn on TLS on the server, or use an SSH tunnel. \
+                                 SSL mode Require refuses such connections.",
+                            );
+                    }
                     if self.databases.len() > 1 {
                         ui.add_space(4.0);
                         let (r, _) =

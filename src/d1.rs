@@ -292,6 +292,7 @@ fn result_set(r: &Value) -> ResultSet {
         rows,
         rows_affected: r["meta"]["changes"].as_u64().unwrap_or(0),
         elapsed: Duration::ZERO,
+        truncated: false,
     }
 }
 

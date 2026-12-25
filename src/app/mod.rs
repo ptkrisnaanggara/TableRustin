@@ -138,6 +138,10 @@ impl Worker {
         Self { rt, tx, rx, ctx }
     }
 
+    pub fn context(&self) -> &egui::Context {
+        &self.ctx
+    }
+
     pub fn spawn<F>(&self, fut: F)
     where
         F: Future<Output = Event> + Send + 'static,

@@ -22,6 +22,7 @@ pub mod multicursor;
 pub mod plugins;
 pub mod redisdb;
 pub mod secret;
+pub mod session;
 pub mod snowflake;
 pub mod sql;
 pub mod ssh;

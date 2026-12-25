@@ -7,18 +7,21 @@
 //! the same way the server drivers use the text protocol. Statements that
 //! cannot be wrapped (DML, DDL, PRAGMA) run as they are.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use duckdb::types::Value;
 
 use crate::db::{error_text, ResultSet, StatementOutcome};
+use crate::session::{Cancel, STOPPED};
 use crate::sql::{quote_literal, Cell};
 
 #[derive(Clone)]
 pub struct Duck {
     conn: Arc<Mutex<duckdb::Connection>>,
+    interrupt: Arc<duckdb::InterruptHandle>,
 }
 
 impl Duck {
@@ -31,6 +34,7 @@ impl Duck {
             duckdb::Connection::open(path)?
         };
         Ok(Self {
+            interrupt: conn.interrupt_handle(),
             conn: Arc::new(Mutex::new(conn)),
         })
     }
@@ -40,6 +44,7 @@ impl Duck {
         let config = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
         let conn = duckdb::Connection::open_with_flags(path.trim(), config)?;
         Ok(Self {
+            interrupt: conn.interrupt_handle(),
             conn: Arc::new(Mutex::new(conn)),
         })
     }
@@ -141,6 +146,60 @@ impl Duck {
         })
     }
 
+    /// Like [`Duck::run_script`], keeping at most `max` rows of each result
+    /// and stopping when `cancel` says so.
+    pub async fn run_limited(
+        &self,
+        statements: Vec<String>,
+        max: usize,
+        cancel: Arc<Cancel>,
+    ) -> Vec<StatementOutcome> {
+        // Set while the script holds the connection: only then may it be
+        // interrupted, as another tab may be using it before and after.
+        let active = Arc::new(AtomicBool::new(false));
+        let (busy, stop) = (active.clone(), cancel.clone());
+        let work = self.with(move |c| {
+            busy.store(true, Ordering::SeqCst);
+            let mut out = Vec::new();
+            for sql in statements {
+                let result = if stop.is_cancelled() {
+                    Err(STOPPED.to_string())
+                } else {
+                    run_on_max(c, &sql, max).map_err(|e| match stop.is_cancelled() {
+                        true => STOPPED.to_string(),
+                        false => error_text(&e),
+                    })
+                };
+                let failed = result.is_err();
+                out.push(StatementOutcome { sql, result });
+                if failed {
+                    break;
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+            Ok(out)
+        });
+        tokio::pin!(work);
+        let result = tokio::select! {
+            r = &mut work => r,
+            _ = cancel.cancelled() => loop {
+                if active.load(Ordering::SeqCst) {
+                    self.interrupt.interrupt();
+                }
+                // Again, in case it came just before the statement started.
+                if let Ok(r) = tokio::time::timeout(Duration::from_millis(200), &mut work).await {
+                    break r;
+                }
+            },
+        };
+        result.unwrap_or_else(|e| {
+            vec![StatementOutcome {
+                sql: String::new(),
+                result: Err(error_text(&e)),
+            }]
+        })
+    }
+
     pub async fn run_transaction(&self, statements: Vec<String>) -> Result<u64> {
         self.with(move |c| {
             c.execute_batch("BEGIN TRANSACTION")?;
@@ -151,8 +210,9 @@ impl Duck {
                     Err(e) => {
                         let _ = c.execute_batch("ROLLBACK");
                         bail!(
-                            "{}\n\nWhile running: {sql}\n\nNothing was changed.",
-                            error_text(&e)
+                            "{}\n\nWhile running: {}\n\nNothing was changed.",
+                            error_text(&e),
+                            crate::sql::excerpt(&sql)
                         );
                     }
                 }
@@ -278,11 +338,20 @@ fn stream_on(c: &duckdb::Connection, sql: &str, mut send: impl FnMut(Msg) -> boo
 }
 
 pub(crate) fn run_on(c: &duckdb::Connection, sql: &str) -> Result<ResultSet> {
+    run_on_max(c, sql, usize::MAX)
+}
+
+/// Runs a statement, reading at most `max` rows of a query's result.
+fn run_on_max(c: &duckdb::Connection, sql: &str, max: usize) -> Result<ResultSet> {
     let started = Instant::now();
     let mut out = ResultSet::default();
     if let Some(mut stmt) = prepare_as_text(c, sql) {
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
+            if out.rows.len() >= max {
+                out.truncated = true;
+                break;
+            }
             let n = row.as_ref().column_count();
             out.rows.push(
                 (0..n)
@@ -300,6 +369,11 @@ pub(crate) fn run_on(c: &duckdb::Connection, sql: &str) -> Result<ResultSet> {
     let mut rows = stmt.query([])?;
     let mut data: Vec<Vec<Cell>> = Vec::new();
     while let Some(row) = rows.next()? {
+        if data.len() >= max {
+            // Read on, so that a statement that writes finishes.
+            out.truncated = true;
+            continue;
+        }
         let n = row.as_ref().column_count();
         data.push(
             (0..n)

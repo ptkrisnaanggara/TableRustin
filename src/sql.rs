@@ -421,6 +421,8 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                 i += 1;
             }
             '\'' | '"' | '`' => {
+                let escapes =
+                    c == '\'' && (backslash_escapes(kind) || is_escape_string(kind, &chars, i));
                 cur.push(c);
                 i += 1;
                 while i < chars.len() {
@@ -434,7 +436,7 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                         }
                         break;
                     }
-                    if chars[i] == '\\' && c == '\'' {
+                    if chars[i] == '\\' && escapes {
                         if let Some(&n) = chars.get(i + 1) {
                             cur.push(n);
                             i += 1;
@@ -580,52 +582,371 @@ pub fn first_keyword(stmt: &str) -> String {
         .to_ascii_uppercase()
 }
 
-/// Whether a statement may change data or schema. Unknown statements count
-/// as writes, so safe mode errs on the side of asking.
-pub fn is_write(stmt: &str) -> bool {
-    let kw = first_keyword(stmt);
-    match kw.as_str() {
-        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "TABLE" | "PRAGMA" => {
-            // `SELECT ... INTO new_table` creates a table in PostgreSQL.
-            kw == "SELECT" && contains_word(stmt, "INTO")
+/// The unquoted words of a statement, upper-cased, with comments, string
+/// literals and quoted names left out.
+struct Words {
+    words: Vec<String>,
+    /// More text follows a `;`: the server may see several statements.
+    several: bool,
+}
+
+/// Whether a backslash escapes the next character in a plain `'...'`.
+fn backslash_escapes(kind: DbKind) -> bool {
+    matches!(kind, DbKind::MySql | DbKind::ClickHouse | DbKind::Snowflake)
+}
+
+fn words(kind: DbKind, stmt: &str) -> Words {
+    let c: Vec<char> = stmt.chars().collect();
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '@';
+    let mut out = Words {
+        words: Vec::new(),
+        several: false,
+    };
+    let mut ended = false;
+    // Set after `name.`: what follows is a column or table, not a keyword.
+    let mut qualified = false;
+    let mut after_name = false;
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        let next = c.get(i + 1).copied();
+        let name_before = std::mem::replace(&mut after_name, false);
+        if ch.is_whitespace() {
+            after_name = name_before;
+            i += 1;
+            continue;
         }
-        "WITH" => ["INSERT", "UPDATE", "DELETE", "MERGE"]
-            .iter()
-            .any(|w| contains_word(stmt, w)),
+        // Comments. MySQL needs a blank after `--`, and runs `/*! ... */`.
+        let dashes = ch == '-'
+            && next == Some('-')
+            && (kind != DbKind::MySql || c.get(i + 2).is_none_or(|n| n.is_whitespace()));
+        if dashes || (ch == '#' && kind == DbKind::MySql) {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && next == Some('*') {
+            i += 2;
+            let runs =
+                c.get(i) == Some(&'!') || (c.get(i) == Some(&'M') && c.get(i + 1) == Some(&'!'));
+            if kind == DbKind::MySql && runs {
+                // Skip the `!` and version number; read the rest as SQL.
+                while i < c.len() && (c[i] == 'M' || c[i] == '!' || c[i].is_ascii_digit()) {
+                    i += 1;
+                }
+                continue;
+            }
+            while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if ch == ';' {
+            ended = true;
+            i += 1;
+            continue;
+        }
+        out.several |= ended;
+        // PostgreSQL's $$ ... $$ and $tag$ ... $tag$ strings.
+        if ch == '$' && matches!(kind, DbKind::Postgres | DbKind::DuckDb | DbKind::Snowflake) {
+            if let Some(end) = dollar_quote_end(&c, i) {
+                i = end;
+                continue;
+            }
+        }
+        let close = match ch {
+            '\'' | '"' => Some(ch),
+            '`' if matches!(kind, DbKind::MySql | DbKind::ClickHouse | DbKind::Sqlite) => Some(ch),
+            '[' if matches!(kind, DbKind::MsSql | DbKind::Sqlite) => Some(']'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let escapes = ch != '`'
+                && ch != '['
+                && (backslash_escapes(kind) && (ch == '\'' || kind != DbKind::Snowflake)
+                    || (ch == '\'' && is_escape_string(kind, &c, i)));
+            i += 1;
+            while i < c.len() {
+                if c[i] == '\\' && escapes {
+                    i += 2;
+                } else if c[i] != close {
+                    i += 1;
+                } else if c.get(i + 1) == Some(&close) {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            i += 1;
+            after_name = ch != '\'';
+            qualified = false;
+            continue;
+        }
+        if is_word(ch) {
+            let start = i;
+            while i < c.len() && is_word(c[i]) {
+                i += 1;
+            }
+            let word: String = c[start..i].iter().collect();
+            // `1.` is a number, so a word after it is still a keyword.
+            after_name = !word.starts_with(|d: char| d.is_ascii_digit());
+            let word = word.to_uppercase();
+            // A column may be called `t.update`, but `pg_catalog.setval`
+            // is still the function.
+            let name = std::mem::replace(&mut qualified, false);
+            if !name || WRITE_FUNCTIONS.contains(&word.as_str()) {
+                out.words.push(word);
+            }
+            continue;
+        }
+        qualified = ch == '.' && name_before;
+        i += 1;
+    }
+    out
+}
+
+/// Whether the quote at `at` starts an `E'...'` string.
+fn is_escape_string(kind: DbKind, c: &[char], at: usize) -> bool {
+    matches!(kind, DbKind::Postgres | DbKind::DuckDb)
+        && at > 0
+        && matches!(c[at - 1], 'e' | 'E')
+        && (at < 2 || !(c[at - 2].is_alphanumeric() || c[at - 2] == '_'))
+}
+
+/// The index just past the dollar-quoted string starting at `at`, if one
+/// does.
+fn dollar_quote_end(c: &[char], at: usize) -> Option<usize> {
+    let mut j = at + 1;
+    while j < c.len() && (c[j].is_alphanumeric() || c[j] == '_') {
+        j += 1;
+    }
+    if c.get(j) != Some(&'$') || c[at + 1].is_ascii_digit() {
+        return None;
+    }
+    let tag = &c[at..=j];
+    let mut k = j + 1;
+    while k < c.len() && !c[k..].starts_with(tag) {
+        k += 1;
+    }
+    Some((k + tag.len()).min(c.len()))
+}
+
+/// Keywords that change data wherever they stand in a query.
+const WRITE_WORDS: [&str; 5] = ["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"];
+
+/// Functions that change something although they are called from a SELECT.
+const WRITE_FUNCTIONS: [&str; 18] = [
+    "SETVAL",
+    "NEXTVAL",
+    "SET_CONFIG",
+    "PG_TERMINATE_BACKEND",
+    "PG_CANCEL_BACKEND",
+    "PG_RELOAD_CONF",
+    "PG_ROTATE_LOGFILE",
+    "PG_SWITCH_WAL",
+    "PG_PROMOTE",
+    "LO_CREATE",
+    "LO_CREAT",
+    "LO_IMPORT",
+    "LO_EXPORT",
+    "LO_UNLINK",
+    "LO_PUT",
+    "LO_FROM_BYTEA",
+    "DBLINK",
+    "DBLINK_EXEC",
+];
+
+/// SQL Server runs the next statement without a `;` in between, so any of
+/// these may start one. The OPEN... functions run SQL given as text.
+const MSSQL_WRITE_WORDS: [&str; 35] = [
+    "EXEC",
+    "EXECUTE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TRUNCATE",
+    "GRANT",
+    "REVOKE",
+    "DENY",
+    "BACKUP",
+    "RESTORE",
+    "BULK",
+    "DBCC",
+    "KILL",
+    "SHUTDOWN",
+    "RECONFIGURE",
+    "WRITETEXT",
+    "UPDATETEXT",
+    "ENABLE",
+    "DISABLE",
+    "USE",
+    "SET",
+    "DECLARE",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVE",
+    "CHECKPOINT",
+    "SEND",
+    "RECEIVE",
+    "REVERT",
+    "ADD",
+    "OPENQUERY",
+    "OPENROWSET",
+    "OPENDATASOURCE",
+];
+
+/// PRAGMAs that only read when given an argument in parentheses.
+const READ_PRAGMAS: [&str; 12] = [
+    "TABLE_INFO",
+    "TABLE_XINFO",
+    "TABLE_LIST",
+    "INDEX_LIST",
+    "INDEX_INFO",
+    "INDEX_XINFO",
+    "FOREIGN_KEY_LIST",
+    "FOREIGN_KEY_CHECK",
+    "INTEGRITY_CHECK",
+    "QUICK_CHECK",
+    "STORAGE_INFO",
+    "SHOW",
+];
+
+/// PRAGMAs that change the file even without an argument.
+const WRITE_PRAGMAS: [&str; 6] = [
+    "WAL_CHECKPOINT",
+    "OPTIMIZE",
+    "INCREMENTAL_VACUUM",
+    "CHECKPOINT",
+    "FORCE_CHECKPOINT",
+    "IMPORT_DATABASE",
+];
+
+/// Whether a statement may change data or schema. Unknown statements count
+/// as writes, so safe mode errs on the side of asking. A user-defined
+/// function that writes cannot be recognised here: read-only connections
+/// are also opened read-only on the server where it has such a mode.
+pub fn is_write(kind: DbKind, stmt: &str) -> bool {
+    let w = words(kind, stmt);
+    if w.several {
+        return true;
+    }
+    let has = |list: &[&str]| w.words.iter().any(|x| list.contains(&x.as_str()));
+    let in_query = || {
+        has(&WRITE_WORDS)
+            || has(&WRITE_FUNCTIONS)
+            || (kind == DbKind::MsSql && has(&MSSQL_WRITE_WORDS))
+    };
+    match w.words.first().map_or("", String::as_str) {
+        "SELECT" | "WITH" | "VALUES" | "TABLE" | "FROM" | "SUMMARIZE" => in_query(),
+        "EXPLAIN" | "DESCRIBE" | "DESC" if kind != DbKind::MsSql => {
+            // EXPLAIN only plans; EXPLAIN ANALYZE runs the statement.
+            has(&["ANALYZE", "ANALYSE"])
+                && (in_query()
+                    || has(&["CREATE", "EXECUTE", "CALL", "REFRESH", "DECLARE", "REPLACE"]))
+        }
+        "SHOW" if kind != DbKind::MsSql => false,
+        "PRAGMA" => {
+            // `PRAGMA name` or `PRAGMA schema.name`.
+            let text = strip_comments(stmt);
+            let text = text.get("PRAGMA".len()..).unwrap_or("");
+            let end = text.find(['(', '=']).unwrap_or(text.len());
+            let name = text[..end].rsplit('.').next().unwrap_or("");
+            let name = name
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(['"', '`', '[', ']', '\''])
+                .to_ascii_uppercase();
+            text.contains('=')
+                || WRITE_PRAGMAS.contains(&name.as_str())
+                || (text.contains('(') && !READ_PRAGMAS.contains(&name.as_str()))
+        }
         _ => true,
     }
 }
 
-fn contains_word(stmt: &str, word: &str) -> bool {
-    stmt.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|w| w.eq_ignore_ascii_case(word))
+/// Whether a statement opens (`true`) or ends (`false`) a transaction.
+pub fn transaction_effect(kind: DbKind, stmt: &str) -> Option<bool> {
+    let w = words(kind, stmt).words;
+    let second = w.get(1).map_or("", String::as_str);
+    match w.first()?.as_str() {
+        "BEGIN" => Some(true),
+        "START" if second == "TRANSACTION" => Some(true),
+        "COMMIT" | "END" | "ABORT" => Some(false),
+        // ROLLBACK TO a savepoint keeps the transaction open.
+        "ROLLBACK" if !w.iter().any(|x| x == "TO") => Some(false),
+        _ => None,
+    }
 }
 
-/// Writes rows as CSV (RFC 4180). `NULL` becomes an empty field.
-pub fn to_csv(columns: &[String], rows: &[Vec<Cell>]) -> String {
-    fn field(s: &str) -> String {
+/// `stmt` with a LIMIT added, so the server does not send millions of rows
+/// that would not be shown. `None` when that could change what it means.
+pub fn limit_query(kind: DbKind, stmt: &str, rows: usize) -> Option<String> {
+    if matches!(kind, DbKind::MsSql | DbKind::Redis | DbKind::MongoDb) || is_write(kind, stmt) {
+        return None;
+    }
+    let w = words(kind, stmt).words;
+    let plain = matches!(w.first()?.as_str(), "SELECT" | "WITH")
+        && !w.iter().any(|x| {
+            matches!(
+                x.as_str(),
+                "LIMIT"
+                    | "OFFSET"
+                    | "FETCH"
+                    | "TOP"
+                    | "FOR"
+                    | "LOCK"
+                    | "FORMAT"
+                    | "SETTINGS"
+                    | "SAMPLE"
+                    | "PROCEDURE"
+            )
+        });
+    // The newline ends a trailing `--` comment.
+    let body = stmt.trim_end().trim_end_matches(';');
+    plain.then(|| format!("{body}\nLIMIT {rows}"))
+}
+
+/// The start of a long statement, for error messages.
+pub fn excerpt(sql: &str) -> String {
+    const MAX: usize = 600;
+    match sql.char_indices().nth(MAX) {
+        Some((at, _)) => format!("{}…", &sql[..at]),
+        None => sql.to_string(),
+    }
+}
+
+/// Writes one line of CSV (RFC 4180). `NULL` becomes an empty field.
+pub fn write_csv_row<'a>(
+    out: &mut impl std::io::Write,
+    fields: impl Iterator<Item = Option<&'a str>>,
+) -> std::io::Result<()> {
+    for (i, field) in fields.enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        let s = field.unwrap_or_default();
         if s.contains([',', '"', '\n', '\r']) {
-            format!("\"{}\"", s.replace('"', "\"\""))
+            write!(out, "\"{}\"", s.replace('"', "\"\""))?;
         } else {
-            s.to_string()
+            out.write_all(s.as_bytes())?;
         }
     }
-    let mut out = columns
-        .iter()
-        .map(|c| field(c))
-        .collect::<Vec<_>>()
-        .join(",");
-    out.push('\n');
+    out.write_all(b"\n")
+}
+
+/// Writes rows as CSV with a header line.
+pub fn to_csv(columns: &[String], rows: &[Vec<Cell>]) -> String {
+    let mut out = Vec::new();
+    // Writing to memory does not fail.
+    let _ = write_csv_row(&mut out, columns.iter().map(|c| Some(c.as_str())));
     for row in rows {
-        let line = row
-            .iter()
-            .map(|c| c.as_deref().map(field).unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join(",");
-        out.push_str(&line);
-        out.push('\n');
+        let _ = write_csv_row(&mut out, row.iter().map(|c| c.as_deref()));
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -758,15 +1079,111 @@ mod tests {
 
     #[test]
     fn write_detection() {
-        assert!(!is_write("  -- hi\n select * from t"));
-        assert!(!is_write("(SELECT 1)"));
-        assert!(!is_write("show tables"));
-        assert!(!is_write("with x as (select 1) select * from x"));
-        assert!(is_write("with x as (select 1) delete from t"));
-        assert!(is_write("select * into backup from t"));
-        assert!(is_write("UPDATE t SET a = 1"));
-        assert!(is_write("drop table t"));
-        assert!(is_write("vacuum"));
+        use DbKind::*;
+        let reads = [
+            (Postgres, "  -- hi\n select * from t"),
+            (Postgres, "(SELECT 1)"),
+            (MySql, "show create table t"),
+            (Postgres, "with x as (select 1) select * from x"),
+            (
+                Postgres,
+                "SELECT 'insert into', \"delete\" FROM t -- update",
+            ),
+            (Postgres, "SELECT $$ delete from t; $$"),
+            (Postgres, "SELECT t.update, 1 /* drop; delete */ FROM t;"),
+            (Postgres, "EXPLAIN DELETE FROM t"),
+            (Postgres, "EXPLAIN ANALYZE SELECT * FROM t"),
+            (MsSql, "SELECT [delete], 'exec' FROM dbo.[update]"),
+            (Sqlite, "PRAGMA table_info('t')"),
+            (Sqlite, "PRAGMA main.user_version"),
+            (MySql, r"SELECT 'a\'; delete from t'"),
+            (DuckDb, "FROM t"),
+        ];
+        for (k, q) in reads {
+            assert!(!is_write(k, q), "{k:?}: {q}");
+        }
+        let writes = [
+            (Postgres, "with x as (select 1) delete from t"),
+            (
+                Postgres,
+                "with x as (delete from t returning *) select * from x",
+            ),
+            (Postgres, "select * into backup from t"),
+            (MsSql, "WITH x AS (SELECT 1 a) SELECT * INTO t2 FROM x"),
+            (Postgres, "UPDATE t SET a = 1"),
+            (Postgres, "drop table t"),
+            (Sqlite, "vacuum"),
+            (Postgres, "EXPLAIN ANALYZE DELETE FROM t"),
+            (Postgres, "explain (analyze, buffers) update t set a = 1"),
+            (Postgres, "EXPLAIN ANALYZE CREATE TABLE x AS SELECT 1"),
+            (MsSql, "SELECT 1\nDELETE FROM t"),
+            (MsSql, "SELECT 1 EXEC sp_who"),
+            (MsSql, "SELECT 1.DROP TABLE t"),
+            (MsSql, "SELECT * FROM OPENQUERY(srv, 'DELETE FROM t')"),
+            (Sqlite, "PRAGMA user_version = 5"),
+            (Sqlite, "PRAGMA user_version(5)"),
+            (Sqlite, "PRAGMA wal_checkpoint"),
+            (Postgres, "SELECT setval('s', 1)"),
+            (
+                Postgres,
+                "SELECT pg_catalog . setval('s', 1), 1; DROP TABLE t",
+            ),
+            (Postgres, "SELECT 1; DELETE FROM t"),
+            // Standard strings end at the quote, whatever is before it.
+            (Postgres, r"SELECT '\'; DELETE FROM t; --'"),
+            (MySql, "SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */"),
+            (MySql, "SELECT * FROM t INTO OUTFILE '/tmp/x'"),
+        ];
+        for (k, q) in writes {
+            assert!(is_write(k, q), "{k:?}: {q}");
+        }
+    }
+
+    #[test]
+    fn schema_qualified_functions_are_writes() {
+        assert!(is_write(
+            DbKind::Postgres,
+            "SELECT pg_catalog.setval('s', 1)"
+        ));
+    }
+
+    #[test]
+    fn transactions_and_limits() {
+        let k = DbKind::Postgres;
+        assert_eq!(transaction_effect(k, "begin"), Some(true));
+        assert_eq!(transaction_effect(k, "START TRANSACTION"), Some(true));
+        assert_eq!(transaction_effect(k, "commit"), Some(false));
+        assert_eq!(transaction_effect(k, "ROLLBACK TO a"), None);
+        assert_eq!(transaction_effect(k, "select 1"), None);
+        assert_eq!(
+            limit_query(k, "SELECT * FROM t -- all", 11).as_deref(),
+            Some("SELECT * FROM t -- all\nLIMIT 11")
+        );
+        for q in [
+            "SELECT * FROM t LIMIT 5",
+            "SELECT * FROM t FOR UPDATE",
+            "DELETE FROM t",
+            "SELECT 1; SELECT 2",
+            "SHOW server_version",
+        ] {
+            assert_eq!(limit_query(k, q, 11), None, "{q}");
+        }
+        assert_eq!(limit_query(DbKind::MsSql, "SELECT * FROM t", 11), None);
+    }
+
+    #[test]
+    fn backslashes_end_standard_strings() {
+        let q = r"select '\'; select 2";
+        assert_eq!(split_statements(DbKind::Postgres, q).len(), 2);
+        assert_eq!(split_statements(DbKind::Sqlite, q).len(), 2);
+        assert_eq!(
+            split_statements(DbKind::MySql, r"select '\'; select 2'").len(),
+            1
+        );
+        assert_eq!(
+            split_statements(DbKind::Postgres, r"select E'\'; x'").len(),
+            1
+        );
     }
 
     #[test]

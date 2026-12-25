@@ -127,7 +127,17 @@ Known limits:
   with its own colour shown on the connection list and the workspace bar.
 - Safe mode per connection:
   - *Confirm writes*: asks before a query that changes data runs.
-  - *Read-only*: refuses queries that change data and locks the grid.
+  - *Read-only*: refuses queries that change data and locks the grid. The
+    server is told to refuse writes too, which also covers functions that
+    write, on PostgreSQL, CockroachDB, Greenplum, MySQL, MariaDB,
+    ClickHouse, SQLite and DuckDB. The others have no such mode, so there
+    TableRustin only checks the statement itself: use a database user
+    without write permission as well.
+- SSL mode for PostgreSQL and MySQL: *Disable*, *Prefer*, *Require*, *Verify
+  CA* or *Verify full*, with your own CA file if you need one. *Prefer* is
+  the default and connects without encryption when the server has none; the
+  workspace bar then shows *Not encrypted* (not for this computer or an SSH
+  tunnel).
 - SSH tunnel for PostgreSQL and MySQL, with a password or a private key
   (OpenSSH, PEM or PuTTY; with or without a passphrase). Host keys are
   checked against `~/.ssh/known_hosts` and TableRustin's own list; a host
@@ -171,8 +181,9 @@ Known limits:
 
 **Import and export**
 - Export a whole table, the rows matching the current filter, or a query
-  result to CSV, JSON or SQL `INSERT` statements.
-- Import a CSV file into a table. The header row names the columns; all rows
+  result to CSV, JSON or SQL `INSERT` statements. Tables are written to the
+  file as the rows arrive, so large ones do not fill the memory.
+- Import a CSV or TSV file into a table. The header row names the columns; all rows
   are inserted in one transaction, so a bad row leaves the table unchanged.
 
 **Editing**
@@ -195,6 +206,15 @@ Known limits:
   (or the selection); ⌘⇧↩ / Ctrl+Shift+Enter runs them all.
 - Scripts are split into statements correctly (quotes, comments,
   PostgreSQL `$$` bodies); each statement gets its own result tab.
+- *Stop* ends a running query on the server. On Snowflake, Cloudflare D1,
+  LibSQL and ClickHouse it only stops waiting, and the server may finish it.
+- Results load at most 10,000 rows; the toolbar offers 1,000, 100,000 or all.
+  A plain `SELECT` is sent with a matching `LIMIT`, and a result that was cut
+  off says so.
+- On PostgreSQL and MySQL every query tab has a connection of its own, so
+  `BEGIN` … `COMMIT`, `SET` and temporary tables carry over from one run to
+  the next. *Transaction open* is shown until you commit or roll back;
+  closing the tab rolls back.
 - Autocomplete for keywords, tables and columns, including `alias.column`
   and `schema.table`. It opens as you type (⌃Space / Ctrl+Space to open it by hand);
   arrows choose, Tab or Enter accepts, Escape closes.

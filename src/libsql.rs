@@ -206,7 +206,10 @@ impl LibSql {
         for (i, sql) in statements.iter().enumerate() {
             match &results[i + 1] {
                 Some(Ok(v)) => affected += v["affected_row_count"].as_u64().unwrap_or(0),
-                Some(Err(e)) => bail!("{e}\n\nWhile running: {sql}\n\nNothing was changed."),
+                Some(Err(e)) => bail!(
+                    "{e}\n\nWhile running: {}\n\nNothing was changed.",
+                    crate::sql::excerpt(sql)
+                ),
                 None => bail!("the server stopped before: {sql}\n\nNothing was changed."),
             }
         }
@@ -270,6 +273,7 @@ fn result_set(result: &Value) -> ResultSet {
         rows,
         rows_affected: result["affected_row_count"].as_u64().unwrap_or(0),
         elapsed: Duration::ZERO,
+        truncated: false,
     }
 }
 

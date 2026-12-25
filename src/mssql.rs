@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::db::{error_text, ResultSet, StatementOutcome};
+use crate::session::{Cancel, STOPPED};
 use crate::sql::{quote_literal, Cell};
 
 type Conn = Client<Compat<TcpStream>>;
@@ -36,6 +37,8 @@ pub const TYPE_SQL: &str = "CASE WHEN t.name IN ('varchar', 'char', 'varbinary',
 #[derive(Clone)]
 pub struct MsSql {
     conn: Arc<Mutex<Conn>>,
+    /// To connect again when a stopped statement leaves no way back.
+    config: Config,
 }
 
 /// Where and how to log in.
@@ -61,11 +64,12 @@ impl MsSql {
         if login.trust_cert {
             config.trust_cert();
         }
-        let conn = tokio::time::timeout(Duration::from_secs(15), open(config))
+        let conn = tokio::time::timeout(Duration::from_secs(15), open(config.clone()))
             .await
             .map_err(|_| anyhow!("timed out connecting to {}:{}", login.host, login.port))??;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            config,
         })
     }
 
@@ -144,6 +148,69 @@ impl MsSql {
         out
     }
 
+    /// Like [`MsSql::run_script`], keeping at most `max` rows of each result
+    /// and stopping when `cancel` says so. Also returns whether the
+    /// connection, and with it any open transaction, had to be replaced.
+    pub async fn run_limited(
+        &self,
+        statements: Vec<String>,
+        max: usize,
+        cancel: &Cancel,
+    ) -> (Vec<StatementOutcome>, bool) {
+        let mut out = Vec::new();
+        let mut lost = false;
+        let mut conn = tokio::select! {
+            c = self.conn.lock() => Some(c),
+            _ = cancel.cancelled() => None,
+        };
+        for sql in statements {
+            let result = match conn.as_deref_mut() {
+                Some(c) if !cancel.is_cancelled() => {
+                    let done = tokio::select! {
+                        r = run_on_max(c, &sql, max) => Some(r),
+                        _ = cancel.cancelled() => None,
+                    };
+                    match done {
+                        Some(r) => r.map_err(|e| error_text(&e)),
+                        None => match self.stop(c).await {
+                            Ok(replaced) => {
+                                lost = replaced;
+                                Err(STOPPED.to_string())
+                            }
+                            Err(e) => {
+                                lost = true;
+                                Err(format!(
+                                    "Stopped, but the connection was lost: {}. Reconnect to go on.",
+                                    error_text(&e)
+                                ))
+                            }
+                        },
+                    }
+                }
+                _ => Err(STOPPED.to_string()),
+            };
+            let failed = result.is_err();
+            out.push(StatementOutcome { sql, result });
+            if failed {
+                break;
+            }
+        }
+        (out, lost)
+    }
+
+    /// Has the server stop the running statement. If it does not answer,
+    /// opens a new connection instead and returns true.
+    async fn stop(&self, conn: &mut Conn) -> Result<bool> {
+        let wait = Duration::from_secs(5);
+        if let Ok(Ok(())) = tokio::time::timeout(wait, conn.cancel_query()).await {
+            return Ok(false);
+        }
+        *conn = tokio::time::timeout(Duration::from_secs(15), open(self.config.clone()))
+            .await
+            .map_err(|_| anyhow!("timed out connecting again"))??;
+        Ok(true)
+    }
+
     pub async fn run_transaction(&self, statements: Vec<String>) -> Result<u64> {
         let mut c = self.conn.lock().await;
         run_on(&mut c, "BEGIN TRANSACTION").await?;
@@ -155,8 +222,9 @@ impl MsSql {
                     // Some errors end the transaction themselves.
                     let _ = run_on(&mut c, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION").await;
                     bail!(
-                        "{}\n\nWhile running: {sql}\n\nNothing was changed.",
-                        error_text(&e)
+                        "{}\n\nWhile running: {}\n\nNothing was changed.",
+                        error_text(&e),
+                        crate::sql::excerpt(&sql)
                     );
                 }
             }
@@ -233,6 +301,12 @@ fn is_plain_dml(sql: &str) -> bool {
 }
 
 async fn run_on(c: &mut Conn, sql: &str) -> Result<ResultSet> {
+    run_on_max(c, sql, usize::MAX).await
+}
+
+/// Runs a statement, keeping at most `max` rows; the rest are read (so that
+/// the statement finishes) and dropped.
+async fn run_on_max(c: &mut Conn, sql: &str, max: usize) -> Result<ResultSet> {
     let started = Instant::now();
     let mut out = ResultSet::default();
     if is_plain_dml(sql) {
@@ -250,6 +324,10 @@ async fn run_on(c: &mut Conn, sql: &str) -> Result<ResultSet> {
                 out.columns = m.columns().iter().map(|c| c.name().to_string()).collect();
             }
             QueryItem::Row(row) if row.result_index() == 0 => {
+                if out.rows.len() >= max {
+                    out.truncated = true;
+                    continue;
+                }
                 out.rows.push(row.into_iter().map(|v| text(&v)).collect());
             }
             _ => {}

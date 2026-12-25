@@ -1,7 +1,7 @@
 //! The welcome screen: saved connections and the connection form.
 
 use eframe::egui::{self, RichText};
-use tablerustin::config::{ConnectionConfig, ConnectionStore, Engine, SafeMode, Tag};
+use tablerustin::config::{ConnectionConfig, ConnectionStore, Engine, SafeMode, SslMode, Tag};
 
 use super::chrome;
 use super::icons::{self, Icon};
@@ -1006,6 +1006,38 @@ impl Welcome {
                                     );
                                 });
                                 ui.end_row();
+                            }
+                            _ if form.cfg.uses_ssl_mode() => {
+                                form_label(ui, "SSL mode");
+                                ui.vertical(|ui| {
+                                    let opts: Vec<(SslMode, &str)> =
+                                        SslMode::ALL.iter().map(|m| (*m, m.label())).collect();
+                                    theme::segmented(ui, &mut form.cfg.ssl_mode, &opts);
+                                    ui.label(
+                                        RichText::new(form.cfg.ssl_mode.hint())
+                                            .size(11.5)
+                                            .color(theme::secondary(ui)),
+                                    );
+                                });
+                                ui.end_row();
+                                if matches!(
+                                    form.cfg.ssl_mode,
+                                    SslMode::VerifyCa | SslMode::VerifyFull
+                                ) {
+                                    form_label(ui, "CA file");
+                                    super::pick::path_field(
+                                        ui,
+                                        "ssl-ca",
+                                        &mut form.cfg.ssl_ca,
+                                        "optional, for a private authority",
+                                        280.0,
+                                        super::pick::Mode::Open(vec![
+                                            ("Certificates", vec!["pem", "crt", "cer"]),
+                                            ("All files", vec!["*"]),
+                                        ]),
+                                    );
+                                    ui.end_row();
+                                }
                             }
                             _ => {}
                         }

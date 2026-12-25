@@ -14,12 +14,14 @@ use anyhow::{anyhow, bail, Result};
 const NOT_SQL: &str = "This connection is not a SQL database.";
 use either::Either;
 use futures_util::TryStreamExt;
-use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow};
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
+use sqlx::mysql::{
+    MySqlConnectOptions, MySqlConnection, MySqlPool, MySqlPoolOptions, MySqlRow, MySqlSslMode,
+};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, Row, TypeInfo, ValueRef};
+use sqlx::{Column, Executor, Row, TypeInfo, ValueRef};
 
-use crate::config::{ConnectionConfig, DbKind, Engine};
+use crate::config::{ConnectionConfig, DbKind, Engine, SafeMode, SslMode};
 use crate::sql::{quote_literal, Cell, TableRef};
 
 /// The rows and columns a statement returned, or how many rows it changed.
@@ -30,6 +32,8 @@ pub struct ResultSet {
     pub rows_affected: u64,
     /// True when the statement produced rows (even zero of them, if known).
     pub returned_rows: bool,
+    /// There were more rows than are kept here.
+    pub truncated: bool,
     pub elapsed: Duration,
 }
 
@@ -80,7 +84,7 @@ pub struct StatementOutcome {
     pub result: std::result::Result<ResultSet, String>,
 }
 
-enum Pool {
+pub(crate) enum Pool {
     Postgres(PgPool),
     MySql(MySqlPool),
     Sqlite(SqlitePool),
@@ -96,7 +100,11 @@ enum Pool {
 pub struct Database {
     pub kind: DbKind,
     pub engine: Engine,
-    pool: Pool,
+    pub(crate) pool: Pool,
+    /// Opened for a read-only connection: sessions refuse writes.
+    read_only: bool,
+    /// Whether the server is reached over TLS, when that was left open.
+    encrypted: Option<bool>,
     /// Kept alive for as long as the pool uses it.
     tunnel: Option<crate::ssh::Tunnel>,
     /// Host and port the pool connects to (the local end of a tunnel).
@@ -107,7 +115,7 @@ pub struct Database {
 macro_rules! stream_rows {
     ($exec:expr, $sql:expr, $decode:path, $f:expr) => {
         async {
-            let mut stream = sqlx::raw_sql($sql).fetch_many($exec);
+            let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe($sql)).fetch_many($exec);
             let mut columns: Option<Vec<String>> = None;
             while let Some(item) = stream.try_next().await? {
                 if let Either::Right(row) = item {
@@ -124,6 +132,38 @@ macro_rules! stream_rows {
     };
 }
 
+/// Runs one raw statement through `$exec` and adds its results to `$out`,
+/// decoding each value with `$decode`. Rows past `$max` are read (so that
+/// the statement finishes) but not kept.
+macro_rules! fetch_into {
+    ($exec:expr, $sql:expr, $decode:path, $max:expr, $out:expr) => {{
+        let out: &mut $crate::db::ResultSet = $out;
+        let sql: &str = $sql;
+        let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_many($exec);
+        loop {
+            match stream.try_next().await {
+                Err(e) => break Err(anyhow::Error::from(e)),
+                Ok(None) => break Ok(()),
+                Ok(Some(either::Either::Left(done))) => out.rows_affected += done.rows_affected(),
+                Ok(Some(either::Either::Right(row))) => {
+                    use sqlx::{Column as _, Row as _};
+                    if !out.returned_rows {
+                        out.returned_rows = true;
+                        out.columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                    }
+                    if out.rows.len() >= $max {
+                        out.truncated = true;
+                        continue;
+                    }
+                    out.rows
+                        .push((0..row.len()).map(|i| $decode(&row, i)).collect());
+                }
+            }
+        }
+    }};
+}
+pub(crate) use fetch_into;
+
 /// Fetches every result of one raw statement through `$exec`, decoding
 /// each value with `$decode`.
 macro_rules! fetch_raw {
@@ -131,21 +171,7 @@ macro_rules! fetch_raw {
         async {
             let started = Instant::now();
             let mut out = ResultSet::default();
-            let mut stream = sqlx::raw_sql($sql).fetch_many($exec);
-            while let Some(item) = stream.try_next().await? {
-                match item {
-                    Either::Left(done) => out.rows_affected += done.rows_affected(),
-                    Either::Right(row) => {
-                        if !out.returned_rows {
-                            out.returned_rows = true;
-                            out.columns =
-                                row.columns().iter().map(|c| c.name().to_string()).collect();
-                        }
-                        out.rows
-                            .push((0..row.len()).map(|i| $decode(&row, i)).collect());
-                    }
-                }
-            }
+            fetch_into!($exec, $sql, $decode, usize::MAX, &mut out)?;
             out.elapsed = started.elapsed();
             Ok::<ResultSet, anyhow::Error>(out)
         }
@@ -198,8 +224,9 @@ macro_rules! transaction_on {
                         drop(conn.detach());
                     }
                     bail!(
-                        "{}\n\nWhile running: {sql}\n\nNothing was changed.",
-                        error_text(&e)
+                        "{}\n\nWhile running: {}\n\nNothing was changed.",
+                        error_text(&e),
+                        crate::sql::excerpt(&sql)
                     );
                 }
             }
@@ -304,7 +331,7 @@ fn literal_sqlite(row: &SqliteRow, i: usize) -> String {
     }
 }
 
-fn decode_pg(row: &PgRow, i: usize) -> Cell {
+pub(crate) fn decode_pg(row: &PgRow, i: usize) -> Cell {
     let raw = row.try_get_raw(i).ok()?;
     if raw.is_null() {
         return None;
@@ -320,7 +347,7 @@ fn decode_pg(row: &PgRow, i: usize) -> Cell {
         .or(Some(String::from("<unreadable>")))
 }
 
-fn decode_mysql(row: &MySqlRow, i: usize) -> Cell {
+pub(crate) fn decode_mysql(row: &MySqlRow, i: usize) -> Cell {
     let raw = row.try_get_raw(i).ok()?;
     if raw.is_null() {
         return None;
@@ -331,7 +358,7 @@ fn decode_mysql(row: &MySqlRow, i: usize) -> Cell {
         .or(Some(String::from("<unreadable>")))
 }
 
-fn decode_sqlite(row: &SqliteRow, i: usize) -> Cell {
+pub(crate) fn decode_sqlite(row: &SqliteRow, i: usize) -> Cell {
     let raw = row.try_get_raw(i).ok()?;
     if raw.is_null() {
         return None;
@@ -387,6 +414,161 @@ fn version_label(engine: Engine, v: &str) -> String {
     }
 }
 
+async fn prepare_postgres(
+    conn: &mut PgConnection,
+    engine: Engine,
+    read_only: bool,
+) -> sqlx::Result<()> {
+    if engine == Engine::CockroachDb {
+        // Keep DDL inside transactions, so a failed commit or restore
+        // changes nothing (older versions lack the setting and always
+        // behave this way).
+        let _ = conn.execute("SET autocommit_before_ddl = false").await;
+    }
+    if read_only {
+        let set = conn.execute("SET default_transaction_read_only = on").await;
+        // Redshift has no such setting; the SQL editor's check remains.
+        if engine != Engine::Redshift {
+            set?;
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_mysql(
+    conn: &mut MySqlConnection,
+    engine: Engine,
+    read_only: bool,
+) -> sqlx::Result<()> {
+    if read_only {
+        let set = conn.execute("SET SESSION TRANSACTION READ ONLY").await;
+        // SingleStore has no such setting; the SQL editor's check remains.
+        if engine != Engine::SingleStore {
+            set?;
+        }
+    }
+    Ok(())
+}
+
+/// Connects to PostgreSQL. Also returns whether the connection is
+/// encrypted, when the settings leave that to the server.
+async fn connect_postgres(
+    cfg: &ConnectionConfig,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<(PgPool, Option<bool>)> {
+    let engine = cfg.engine();
+    let read_only = cfg.safe_mode == SafeMode::ReadOnly;
+    let mut opts = PgConnectOptions::new()
+        .host(host)
+        .port(port)
+        .username(&cfg.user)
+        .application_name("TableRustin");
+    if !cfg.password.is_empty() {
+        opts = opts.password(&cfg.password);
+    }
+    if !cfg.database.is_empty() {
+        opts = opts.database(&cfg.database);
+    }
+    if !cfg.ssl_ca.trim().is_empty() {
+        opts = opts.ssl_root_cert(crate::ssh::expand_home(cfg.ssl_ca.trim()));
+    }
+    let pool = |opts: PgConnectOptions| {
+        PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(timeout)
+            .after_connect(move |conn, _| Box::pin(prepare_postgres(conn, engine, read_only)))
+            .connect_with(opts)
+    };
+    let mode = match cfg.ssl_mode {
+        // PGSSLMODE, which the options start from, decides when it is set.
+        SslMode::Prefer if std::env::var_os("PGSSLMODE").is_some() => {
+            return Ok((pool(opts).await?, None))
+        }
+        SslMode::Prefer => {
+            // Ask for TLS first, to know which of the two it became.
+            return match pool(opts.clone().ssl_mode(PgSslMode::Require)).await {
+                Ok(p) => Ok((p, Some(true))),
+                Err(sqlx::Error::Tls(_)) => {
+                    let p = pool(opts.ssl_mode(PgSslMode::Prefer)).await?;
+                    Ok((p, Some(false)))
+                }
+                Err(e) => Err(e.into()),
+            };
+        }
+        SslMode::Disable => PgSslMode::Disable,
+        SslMode::Require => PgSslMode::Require,
+        SslMode::VerifyCa => PgSslMode::VerifyCa,
+        SslMode::VerifyFull => PgSslMode::VerifyFull,
+    };
+    let pool = pool(opts.ssl_mode(mode)).await.map_err(tls_error)?;
+    Ok((pool, Some(mode_encrypts(cfg.ssl_mode))))
+}
+
+/// Like [`connect_postgres`], for MySQL and MariaDB.
+async fn connect_mysql(
+    cfg: &ConnectionConfig,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<(MySqlPool, Option<bool>)> {
+    let engine = cfg.engine();
+    let read_only = cfg.safe_mode == SafeMode::ReadOnly;
+    let mut opts = MySqlConnectOptions::new()
+        .host(host)
+        .port(port)
+        .username(&cfg.user);
+    if !cfg.password.is_empty() {
+        opts = opts.password(&cfg.password);
+    }
+    if !cfg.database.is_empty() {
+        opts = opts.database(&cfg.database);
+    }
+    if !cfg.ssl_ca.trim().is_empty() {
+        opts = opts.ssl_ca(crate::ssh::expand_home(cfg.ssl_ca.trim()));
+    }
+    let pool = |opts: MySqlConnectOptions| {
+        MySqlPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(timeout)
+            .after_connect(move |conn, _| Box::pin(prepare_mysql(conn, engine, read_only)))
+            .connect_with(opts)
+    };
+    let mode = match cfg.ssl_mode {
+        SslMode::Prefer => {
+            return match pool(opts.clone().ssl_mode(MySqlSslMode::Required)).await {
+                Ok(p) => Ok((p, Some(true))),
+                Err(sqlx::Error::Tls(_)) => {
+                    let p = pool(opts.ssl_mode(MySqlSslMode::Preferred)).await?;
+                    Ok((p, Some(false)))
+                }
+                Err(e) => Err(e.into()),
+            };
+        }
+        SslMode::Disable => MySqlSslMode::Disabled,
+        SslMode::Require => MySqlSslMode::Required,
+        SslMode::VerifyCa => MySqlSslMode::VerifyCa,
+        SslMode::VerifyFull => MySqlSslMode::VerifyIdentity,
+    };
+    let pool = pool(opts.ssl_mode(mode)).await.map_err(tls_error)?;
+    Ok((pool, Some(mode_encrypts(cfg.ssl_mode))))
+}
+
+fn mode_encrypts(mode: SslMode) -> bool {
+    mode != SslMode::Disable
+}
+
+fn tls_error(e: sqlx::Error) -> anyhow::Error {
+    let tls = matches!(e, sqlx::Error::Tls(_));
+    let e = anyhow::Error::from(e);
+    if tls {
+        e.context("The connection could not be encrypted as the SSL mode asks")
+    } else {
+        e
+    }
+}
+
 impl Database {
     pub async fn connect(cfg: &ConnectionConfig) -> Result<Arc<Self>> {
         cfg.validate().map_err(|e| anyhow!(e))?;
@@ -406,6 +588,8 @@ impl Database {
             Some(t) => ("127.0.0.1".to_string(), t.local_port),
             None => (cfg.host.trim().to_string(), cfg.port),
         };
+        let read_only = cfg.safe_mode == SafeMode::ReadOnly;
+        let mut encrypted = None;
         let pool = match cfg.kind {
             DbKind::Redis | DbKind::MongoDb => bail!(NOT_SQL),
             _ if engine == Engine::LibSql => {
@@ -429,7 +613,14 @@ impl Database {
             DbKind::DuckDb => {
                 let path = cfg.database.clone();
                 Pool::DuckDb(
-                    tokio::task::spawn_blocking(move || crate::duck::Duck::open(&path)).await??,
+                    tokio::task::spawn_blocking(move || {
+                        if read_only && path.trim() != ":memory:" {
+                            crate::duck::Duck::open_read_only(&path)
+                        } else {
+                            crate::duck::Duck::open(&path)
+                        }
+                    })
+                    .await??,
                 )
             }
             DbKind::MsSql => Pool::MsSql(
@@ -444,7 +635,7 @@ impl Database {
                 .await?,
             ),
             DbKind::ClickHouse => {
-                let ch = crate::clickhouse::ClickHouse::new(
+                let mut ch = crate::clickhouse::ClickHouse::new(
                     &host,
                     port,
                     cfg.https,
@@ -453,59 +644,21 @@ impl Database {
                     &cfg.database,
                 )?;
                 // Nothing is opened until the first query: check now.
+                if read_only {
+                    ch.make_read_only().await;
+                }
                 ch.run("SELECT 1").await?;
                 Pool::ClickHouse(ch)
             }
             DbKind::Postgres => {
-                let mut opts = PgConnectOptions::new()
-                    .host(&host)
-                    .port(port)
-                    .username(&cfg.user)
-                    .application_name("TableRustin");
-                if !cfg.password.is_empty() {
-                    opts = opts.password(&cfg.password);
-                }
-                if !cfg.database.is_empty() {
-                    opts = opts.database(&cfg.database);
-                }
-                let mut pool = PgPoolOptions::new()
-                    .max_connections(4)
-                    .acquire_timeout(timeout);
-                if engine == Engine::CockroachDb {
-                    // Keep DDL inside transactions, so a failed commit or
-                    // restore changes nothing (older versions lack the
-                    // setting and always behave this way).
-                    pool = pool.after_connect(|conn, _| {
-                        Box::pin(async move {
-                            let _ = sqlx::Executor::execute(
-                                &mut *conn,
-                                "SET autocommit_before_ddl = false",
-                            )
-                            .await;
-                            Ok(())
-                        })
-                    });
-                }
-                Pool::Postgres(pool.connect_with(opts).await?)
+                let (pool, tls) = connect_postgres(cfg, &host, port, timeout).await?;
+                encrypted = tls;
+                Pool::Postgres(pool)
             }
             DbKind::MySql => {
-                let mut opts = MySqlConnectOptions::new()
-                    .host(&host)
-                    .port(port)
-                    .username(&cfg.user);
-                if !cfg.password.is_empty() {
-                    opts = opts.password(&cfg.password);
-                }
-                if !cfg.database.is_empty() {
-                    opts = opts.database(&cfg.database);
-                }
-                Pool::MySql(
-                    MySqlPoolOptions::new()
-                        .max_connections(4)
-                        .acquire_timeout(timeout)
-                        .connect_with(opts)
-                        .await?,
-                )
+                let (pool, tls) = connect_mysql(cfg, &host, port, timeout).await?;
+                encrypted = tls;
+                Pool::MySql(pool)
             }
             DbKind::Sqlite => {
                 let opts = if cfg.database.trim() == ":memory:" {
@@ -513,7 +666,12 @@ impl Database {
                 } else {
                     SqliteConnectOptions::new()
                         .filename(cfg.database.trim())
-                        .create_if_missing(true)
+                        .create_if_missing(!read_only)
+                };
+                let opts = if read_only {
+                    opts.pragma("query_only", "ON")
+                } else {
+                    opts
                 };
                 // One connection: an in-memory database lives in its connection,
                 // and SQLite allows a single writer anyway.
@@ -530,9 +688,32 @@ impl Database {
             kind: cfg.kind,
             engine,
             pool,
+            read_only,
+            encrypted,
             tunnel,
             endpoint: (host, port),
         }))
+    }
+
+    /// Whether the traffic to the server crosses a network unencrypted.
+    pub fn is_exposed(&self) -> bool {
+        let host = self.endpoint.0.trim_matches(['[', ']']);
+        let local = host == "localhost"
+            || host.starts_with('/')
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        self.encrypted == Some(false) && !local
+    }
+
+    /// Settings every PostgreSQL session of this connection needs.
+    pub(crate) async fn prepare_postgres(&self, conn: &mut PgConnection) -> sqlx::Result<()> {
+        prepare_postgres(conn, self.engine, self.read_only).await
+    }
+
+    /// Settings every MySQL session of this connection needs.
+    pub(crate) async fn prepare_mysql(&self, conn: &mut MySqlConnection) -> sqlx::Result<()> {
+        prepare_mysql(conn, self.engine, self.read_only).await
     }
 
     /// Runs one statement (or a script the driver accepts as one).
@@ -1125,6 +1306,8 @@ impl Database {
             kind: DbKind::DuckDb,
             engine: Engine::DuckDb,
             pool: Pool::DuckDb(duck),
+            read_only: false,
+            encrypted: None,
             tunnel: None,
             endpoint: (String::new(), 0),
         }

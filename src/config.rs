@@ -408,6 +408,58 @@ impl SafeMode {
     }
 }
 
+/// How PostgreSQL and MySQL connections are encrypted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SslMode {
+    /// Never encrypt.
+    Disable,
+    /// Encrypt if the server can, else go on without.
+    #[default]
+    Prefer,
+    /// Encrypt or fail, without checking who the server is.
+    Require,
+    /// Also check that a trusted authority signed the certificate.
+    VerifyCa,
+    /// Also check that the certificate is for this host.
+    VerifyFull,
+}
+
+impl SslMode {
+    pub const ALL: [SslMode; 5] = [
+        SslMode::Disable,
+        SslMode::Prefer,
+        SslMode::Require,
+        SslMode::VerifyCa,
+        SslMode::VerifyFull,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SslMode::Disable => "Disable",
+            SslMode::Prefer => "Prefer",
+            SslMode::Require => "Require",
+            SslMode::VerifyCa => "Verify CA",
+            SslMode::VerifyFull => "Verify full",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            SslMode::Disable => "Never encrypted: the password and data can be read on the way.",
+            SslMode::Prefer => "Encrypted if the server supports it, otherwise not.",
+            SslMode::Require => "Always encrypted. The server's certificate is not checked.",
+            SslMode::VerifyCa => "Always encrypted, with a certificate from a trusted authority.",
+            SslMode::VerifyFull => {
+                "Always encrypted, with a trusted certificate issued for this host. The safest."
+            }
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == SslMode::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionConfig {
@@ -438,6 +490,13 @@ pub struct ConnectionConfig {
     /// ClickHouse: talk HTTPS instead of HTTP. Redis and MongoDB: use TLS.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub https: bool,
+    /// PostgreSQL and MySQL: whether and how to encrypt.
+    #[serde(skip_serializing_if = "SslMode::is_default")]
+    pub ssl_mode: SslMode,
+    /// PostgreSQL and MySQL: a PEM file with the authority to trust; empty
+    /// for the well-known public ones.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ssl_ca: String,
     /// The group the connection is listed under; empty for none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
@@ -485,6 +544,8 @@ impl ConnectionConfig {
             ssh: crate::ssh::SshConfig::default(),
             trust_server_cert: false,
             https: false,
+            ssl_mode: SslMode::default(),
+            ssl_ca: String::new(),
             group: String::new(),
             warehouse: String::new(),
             role: String::new(),
@@ -593,6 +654,11 @@ impl ConnectionConfig {
         }
     }
 
+    /// Whether [`ConnectionConfig::ssl_mode`] applies to this engine.
+    pub fn uses_ssl_mode(&self) -> bool {
+        matches!(self.kind, DbKind::Postgres | DbKind::MySql)
+    }
+
     /// Checks the fields that must be filled in before connecting.
     pub fn validate(&self) -> Result<(), String> {
         let engine = self.engine();
@@ -638,6 +704,13 @@ impl ConnectionConfig {
             }
             _ if self.host.trim().is_empty() => Err("Host is required.".into()),
             _ if self.port == 0 => Err("Port is required.".into()),
+            // The tunnel's end is this computer, which no certificate names.
+            _ if self.uses_ssl_mode()
+                && self.ssh.enabled
+                && self.ssl_mode == SslMode::VerifyFull =>
+            {
+                Err("Verify full cannot be used through an SSH tunnel: use Verify CA.".into())
+            }
             _ => self.ssh.validate(),
         }
     }
@@ -971,5 +1044,25 @@ mod tests {
         assert!(pg.validate().is_ok());
         pg.host.clear();
         assert!(pg.validate().is_err());
+    }
+
+    #[test]
+    fn ssl_mode_is_kept_and_old_files_still_load() {
+        let mut c = ConnectionConfig::new(DbKind::Postgres);
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(!text.contains("ssl_"), "{text}");
+        let old: ConnectionConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.ssl_mode, SslMode::Prefer);
+        c.ssl_mode = SslMode::VerifyFull;
+        c.ssl_ca = "/ca.pem".into();
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<ConnectionConfig>(&text).unwrap(), c);
+        assert!(c.validate().is_ok());
+        c.ssh.enabled = true;
+        c.ssh.host = "bastion".into();
+        c.ssh.user = "me".into();
+        assert!(c.validate().unwrap_err().contains("Verify CA"));
+        c.ssl_mode = SslMode::VerifyCa;
+        assert!(c.validate().is_ok());
     }
 }

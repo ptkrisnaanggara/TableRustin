@@ -804,6 +804,32 @@ impl Dialog {
                         let name = ex.name.clone();
                         worker.spawn(async move {
                             let result = async {
+                                if let Some(dir) =
+                                    path.parent().filter(|d| !d.as_os_str().is_empty())
+                                {
+                                    std::fs::create_dir_all(dir)?;
+                                }
+                                // Plugins get every row at once; the built-in
+                                // formats are written as the rows arrive.
+                                if let (
+                                    None,
+                                    ExportSource::Table {
+                                        table,
+                                        where_clause,
+                                    },
+                                ) = (&plugin, &source)
+                                {
+                                    let b = sql::Browse {
+                                        where_clause: where_clause.clone(),
+                                        order_by: None,
+                                        limit: 0,
+                                        offset: 0,
+                                    };
+                                    let query = sql::select_sql(db.kind, table, &b);
+                                    let n = export::export_query(&db, &query, table, format, &path)
+                                        .await?;
+                                    return Ok(format!("Exported {n} row(s) to {}.", path.display()));
+                                }
                                 let (table, columns, rows) = match source {
                                     ExportSource::Table {
                                         table,
@@ -835,13 +861,10 @@ impl Dialog {
                                             selected: None,
                                         },
                                     )?,
-                                    None => export::render(format, db.kind, &table, &columns, &rows),
+                                    None => {
+                                        export::render(format, db.kind, &table, &columns, &rows)?
+                                    }
                                 };
-                                if let Some(dir) =
-                                    path.parent().filter(|d| !d.as_os_str().is_empty())
-                                {
-                                    std::fs::create_dir_all(dir)?;
-                                }
                                 std::fs::write(&path, text)?;
                                 Ok::<_, anyhow::Error>(format!(
                                     "Exported {} row(s) to {}.",
@@ -885,7 +908,11 @@ impl Dialog {
                         worker.spawn(async move {
                             let result = async {
                                 let text = std::fs::read_to_string(&path)?;
-                                let data = export::parse_csv(&text, empty_is_null)?;
+                                let data = export::parse_csv(
+                                    &text,
+                                    export::delimiter(&path, &text),
+                                    empty_is_null,
+                                )?;
                                 let cols: Vec<String> = db
                                     .columns(&table)
                                     .await?
@@ -894,7 +921,7 @@ impl Dialog {
                                     .collect();
                                 let stmts =
                                     export::import_statements(db.kind, &table, &cols, &data)?;
-                                let n = stmts.len();
+                                let n = data.rows.len();
                                 db.run_transaction(stmts).await?;
                                 Ok::<_, anyhow::Error>(format!(
                                     "Imported {n} row(s) into {}.",
