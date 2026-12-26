@@ -200,12 +200,12 @@ impl Duck {
         })
     }
 
-    pub async fn run_transaction(&self, statements: Vec<String>) -> Result<u64> {
+    pub async fn run_transaction(&self, statements: Vec<String>, must_match: bool) -> Result<u64> {
         self.with(move |c| {
             c.execute_batch("BEGIN TRANSACTION")?;
             let mut affected = 0;
             for sql in statements {
-                match run_on(c, &sql) {
+                match run_on(c, &sql).and_then(|r| crate::db::check_match(must_match, &sql, r)) {
                     Ok(r) => affected += r.rows_affected,
                     Err(e) => {
                         let _ = c.execute_batch("ROLLBACK");
@@ -483,17 +483,20 @@ mod tests {
             .await
             .unwrap();
         let err = d
-            .run_transaction(vec![
-                "INSERT INTO t VALUES (1)".into(),
-                "INSERT INTO t VALUES (1)".into(),
-            ])
+            .run_transaction(
+                vec![
+                    "INSERT INTO t VALUES (1)".into(),
+                    "INSERT INTO t VALUES (1)".into(),
+                ],
+                false,
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Nothing was changed"));
         let r = d.run("SELECT count(*) FROM t").await.unwrap();
         assert_eq!(r.cell(0, 0), Some("0"));
         assert_eq!(
-            d.run_transaction(vec!["INSERT INTO t VALUES (1)".into()])
+            d.run_transaction(vec!["INSERT INTO t VALUES (1)".into()], false)
                 .await
                 .unwrap(),
             1

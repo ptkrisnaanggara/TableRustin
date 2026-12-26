@@ -4,6 +4,7 @@
 
 pub mod dump;
 pub mod jobs;
+pub mod pg;
 pub mod restore;
 pub mod service;
 pub mod storage;

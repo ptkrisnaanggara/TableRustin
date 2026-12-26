@@ -527,6 +527,7 @@ fn result_set(a: &Answer) -> ResultSet {
         0
     };
     ResultSet {
+        binary: Vec::new(),
         columns: a.columns.iter().map(|c| c.name.clone()).collect(),
         rows,
         rows_affected: affected,

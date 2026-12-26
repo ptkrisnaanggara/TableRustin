@@ -86,8 +86,9 @@ impl BackupFormat {
         match (self, kind) {
             (_, DbKind::Redis | DbKind::MongoDb) => "",
             (BackupFormat::Sql, DbKind::Postgres) => {
-                "Tables, data, sequences, indexes, constraints and views, written by TableRustin. \
-                 Custom types and functions are not included: use pg_dump for those."
+                "Tables, data, types, functions, sequences, indexes, constraints, views and \
+                 triggers, written by TableRustin. Users, permissions, policies and comments \
+                 are not included: use pg_dump for those."
             }
             (BackupFormat::Sql, DbKind::MySql) => {
                 "Tables, data and views, written by TableRustin. Routines and events are not included."
@@ -268,7 +269,7 @@ pub async fn current_database(db: &Database) -> Result<String> {
 
 // ---- built-in SQL --------------------------------------------------------
 
-type Out<'a> = &'a mut (dyn Write + Send);
+pub(super) type Out<'a> = &'a mut (dyn Write + Send);
 
 /// Writes a SQL script that recreates the database `db` is connected to.
 pub async fn write_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
@@ -283,7 +284,7 @@ pub async fn write_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
         DbKind::Redis | DbKind::MongoDb => bail!("Backups are not available for this database."),
         DbKind::Sqlite => sqlite_sql(db, out).await,
         DbKind::MySql => mysql_sql(db, out).await,
-        DbKind::Postgres => pg_sql(db, out).await,
+        DbKind::Postgres => super::pg::write(db, out).await,
         DbKind::DuckDb => duck_sql(db, out).await,
         DbKind::MsSql => mssql_sql(db, out).await,
         DbKind::ClickHouse => clickhouse_sql(db, out).await,
@@ -400,7 +401,85 @@ async fn insert_rows(
     out: Out<'_>,
     stats: &mut DumpStats,
 ) -> Result<()> {
-    insert_columns(db, table, None, out, stats).await
+    let kept = insertable_columns(db, table).await?;
+    insert_columns(db, table, kept.as_deref(), out, stats).await
+}
+
+/// The columns a row can be inserted with, if some cannot: the server fills
+/// in generated columns itself and refuses values for them.
+pub async fn insertable_columns(db: &Database, table: &TableRef) -> Result<Option<Vec<String>>> {
+    let name = quote_literal(db.kind, Some(&table.name));
+    // (column, whether it is generated)
+    let columns: Vec<(String, bool)> = match db.kind {
+        DbKind::Sqlite => {
+            let rs = db
+                .run(&format!(
+                    "SELECT name, hidden FROM pragma_table_xinfo({name}) WHERE hidden <> 1 ORDER BY cid"
+                ))
+                .await?;
+            (0..rs.rows.len())
+                .filter_map(|r| Some((rs.cell(r, 0)?.to_string(), rs.cell(r, 1) != Some("0"))))
+                .collect()
+        }
+        DbKind::MySql => {
+            // MySQL 8 also says DEFAULT_GENERATED, of a default.
+            let rs = db
+                .run(&format!(
+                    "SELECT column_name, extra LIKE '%VIRTUAL%' OR extra LIKE '%STORED%' \
+                     OR extra LIKE '%PERSISTENT%' FROM information_schema.columns \
+                     WHERE table_schema = DATABASE() AND table_name = {name} ORDER BY ordinal_position"
+                ))
+                .await?;
+            (0..rs.rows.len())
+                .filter_map(|r| Some((rs.cell(r, 0)?.to_string(), rs.cell(r, 1) == Some("1"))))
+                .collect()
+        }
+        DbKind::Postgres => {
+            let extras = super::pg::table_extras(db, table).await?;
+            db.columns(table)
+                .await?
+                .into_iter()
+                .map(|c| {
+                    let generated = extras.columns.get(&c.name).is_some_and(|x| x.generated);
+                    (c.name, generated)
+                })
+                .collect()
+        }
+        DbKind::DuckDb => {
+            // The catalog does not tell, but planning an INSERT does.
+            let columns = db.columns(table).await?;
+            let ddl = db.ddl(table, &columns).await?.to_ascii_uppercase();
+            if !ddl.contains(" AS ") {
+                return Ok(None);
+            }
+            let t = table.qualified(db.kind);
+            let mut out = Vec::new();
+            for c in columns {
+                let plan = db
+                    .run(&format!(
+                        "EXPLAIN INSERT INTO {t} ({}) VALUES (NULL)",
+                        quote_ident(db.kind, &c.name)
+                    ))
+                    .await;
+                let generated = plan
+                    .err()
+                    .is_some_and(|e| format!("{e:#}").contains("generated column"));
+                out.push((c.name, generated));
+            }
+            out
+        }
+        _ => return Ok(None),
+    };
+    if !columns.iter().any(|(_, generated)| *generated) {
+        return Ok(None);
+    }
+    Ok(Some(
+        columns
+            .into_iter()
+            .filter(|(_, generated)| !generated)
+            .map(|(name, _)| name)
+            .collect(),
+    ))
 }
 
 /// Like [`insert_rows`], for only some columns (`None`: all of them).
@@ -411,6 +490,36 @@ async fn insert_columns(
     out: Out<'_>,
     stats: &mut DumpStats,
 ) -> Result<()> {
+    let source = Rows {
+        columns,
+        from: table.qualified(db.kind),
+        clause: "",
+    };
+    insert_selected(db, table, source, out, stats).await
+}
+
+/// Which rows go into a table, and how.
+pub(super) struct Rows<'a> {
+    /// `None`: every column.
+    pub columns: Option<&'a [String]>,
+    /// What follows FROM.
+    pub from: String,
+    /// Stands between the column names and VALUES.
+    pub clause: &'a str,
+}
+
+pub(super) async fn insert_selected(
+    db: &Database,
+    table: &TableRef,
+    source: Rows<'_>,
+    out: Out<'_>,
+    stats: &mut DumpStats,
+) -> Result<()> {
+    let Rows {
+        columns,
+        from,
+        clause,
+    } = source;
     let kind = db.kind;
     // Every ClickHouse INSERT makes a new part on disk: fewer, bigger
     // ones. SQL Server takes at most 1000 rows in one VALUES list.
@@ -443,14 +552,17 @@ async fn insert_columns(
         Ok(())
     };
     db.for_each_row_literal(
-        &format!("SELECT {select} FROM {qualified}"),
+        &format!("SELECT {select} FROM {from}"),
         |cols, values: &[String]| {
             if header.is_empty() {
                 let names: Vec<String> = cols.iter().map(|c| quote_ident(kind, c)).collect();
                 header = if snowflake {
                     format!("INSERT INTO {qualified} ({})\n", names.join(", "))
                 } else {
-                    format!("INSERT INTO {qualified} ({}) VALUES\n", names.join(", "))
+                    format!(
+                        "INSERT INTO {qualified} ({}){clause} VALUES\n",
+                        names.join(", ")
+                    )
                 };
             }
             batch.push(if snowflake {
@@ -963,191 +1075,6 @@ async fn clickhouse_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
                 ddl.cell(0, 0).unwrap_or_default(),
                 &database
             ))
-        )?;
-    }
-    Ok(stats)
-}
-
-const PG_SYSTEM: &str = "('pg_catalog', 'information_schema')";
-
-async fn pg_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
-    let k = DbKind::Postgres;
-    let mut stats = DumpStats::default();
-    let qi = |s: &str| quote_ident(k, s);
-    writeln!(
-        out,
-        "SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\n"
-    )?;
-    let not_system = |col: &str| {
-        format!(
-            "{col} NOT IN {PG_SYSTEM} AND {col} NOT LIKE 'pg_toast%' AND {col} NOT LIKE 'pg_temp%'"
-        )
-    };
-
-    let schemas = db
-        .run(&format!(
-            "SELECT nspname FROM pg_namespace WHERE {} AND nspname <> 'public' ORDER BY 1",
-            not_system("nspname")
-        ))
-        .await?;
-    for r in &schemas.rows {
-        writeln!(
-            out,
-            "CREATE SCHEMA IF NOT EXISTS {};",
-            qi(r[0].as_deref().unwrap_or(""))
-        )?;
-    }
-
-    let views = db
-        .run(&format!(
-            "SELECT schemaname, viewname, definition FROM pg_views WHERE {} ORDER BY 1, 2",
-            not_system("schemaname")
-        ))
-        .await?;
-    let tables: Vec<_> = db
-        .tables()
-        .await?
-        .into_iter()
-        .filter(|t| !t.is_view)
-        .collect();
-    let sequences = db
-        .run(&format!(
-            "SELECT schemaname, sequencename, format_type(data_type::oid, NULL), start_value, increment_by, \
-             last_value FROM pg_sequences WHERE {} ORDER BY 1, 2",
-            not_system("schemaname")
-        ))
-        .await?;
-
-    // Drop what exists first; CASCADE takes dependent objects along.
-    for r in &views.rows {
-        writeln!(
-            out,
-            "DROP VIEW IF EXISTS {}.{} CASCADE;",
-            qi(r[0].as_deref().unwrap_or("")),
-            qi(r[1].as_deref().unwrap_or(""))
-        )?;
-    }
-    for t in &tables {
-        writeln!(
-            out,
-            "DROP TABLE IF EXISTS {} CASCADE;",
-            t.table_ref().qualified(k)
-        )?;
-    }
-    for r in &sequences.rows {
-        writeln!(
-            out,
-            "DROP SEQUENCE IF EXISTS {}.{} CASCADE;",
-            qi(r[0].as_deref().unwrap_or("")),
-            qi(r[1].as_deref().unwrap_or(""))
-        )?;
-    }
-    writeln!(out)?;
-    for r in &sequences.rows {
-        writeln!(
-            out,
-            "CREATE SEQUENCE {}.{} AS {} START WITH {} INCREMENT BY {};",
-            qi(r[0].as_deref().unwrap_or("")),
-            qi(r[1].as_deref().unwrap_or("")),
-            r[2].as_deref().unwrap_or("bigint"),
-            r[3].as_deref().unwrap_or("1"),
-            r[4].as_deref().unwrap_or("1"),
-        )?;
-    }
-
-    for t in &tables {
-        let table = t.table_ref();
-        let columns = db.columns(&table).await?;
-        writeln!(out, "\n-- Table {}", table.qualified(k))?;
-        writeln!(out, "{}", db.ddl(&table, &columns).await?)?;
-        insert_rows(db, &table, out, &mut stats).await?;
-        stats.tables += 1;
-    }
-    writeln!(out)?;
-
-    for r in &sequences.rows {
-        if let Some(last) = r[5].as_deref() {
-            let name = format!(
-                "{}.{}",
-                qi(r[0].as_deref().unwrap_or("")),
-                qi(r[1].as_deref().unwrap_or(""))
-            );
-            writeln!(
-                out,
-                "SELECT setval({}, {last}, true);",
-                quote_literal(k, Some(&name))
-            )?;
-        }
-    }
-    // Sequences that belong to a column go when the table is dropped.
-    let owned = db
-        .run(&format!(
-            "SELECT sn.nspname, s.relname, tn.nspname, t.relname, a.attname \
-             FROM pg_depend d \
-             JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S' \
-             JOIN pg_namespace sn ON sn.oid = s.relnamespace \
-             JOIN pg_class t ON t.oid = d.refobjid \
-             JOIN pg_namespace tn ON tn.oid = t.relnamespace \
-             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid \
-             WHERE d.deptype = 'a' AND {}",
-            not_system("sn.nspname")
-        ))
-        .await?;
-    for r in &owned.rows {
-        let g = |i: usize| qi(r[i].as_deref().unwrap_or(""));
-        writeln!(
-            out,
-            "ALTER SEQUENCE {}.{} OWNED BY {}.{}.{};",
-            g(0),
-            g(1),
-            g(2),
-            g(3),
-            g(4)
-        )?;
-    }
-
-    let constraints = db
-        .run(&format!(
-            "SELECT n.nspname, c.relname, con.conname, pg_get_constraintdef(con.oid) \
-             FROM pg_constraint con \
-             JOIN pg_class c ON c.oid = con.conrelid \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE con.contype IN ('u', 'c', 'x', 'f') AND {} \
-             ORDER BY con.contype = 'f', n.nspname, c.relname, con.conname",
-            not_system("n.nspname")
-        ))
-        .await?;
-    for r in &constraints.rows {
-        let g = |i: usize| r[i].as_deref().unwrap_or("").to_string();
-        writeln!(
-            out,
-            "ALTER TABLE {}.{} ADD CONSTRAINT {} {};",
-            qi(&g(0)),
-            qi(&g(1)),
-            qi(&g(2)),
-            g(3)
-        )?;
-    }
-    let indexes = db
-        .run(&format!(
-            "SELECT i.indexdef FROM pg_indexes i \
-             JOIN pg_class ic ON ic.relname = i.indexname \
-             JOIN pg_namespace n ON n.oid = ic.relnamespace AND n.nspname = i.schemaname \
-             WHERE {} AND NOT EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = ic.oid) \
-             ORDER BY i.schemaname, i.tablename, i.indexname",
-            not_system("i.schemaname")
-        ))
-        .await?;
-    for r in &indexes.rows {
-        writeln!(out, "{};", r[0].as_deref().unwrap_or(""))?;
-    }
-    for r in &views.rows {
-        let def = r[2].as_deref().unwrap_or("").trim().trim_end_matches(';');
-        writeln!(
-            out,
-            "CREATE VIEW {}.{} AS\n{def};",
-            qi(r[0].as_deref().unwrap_or("")),
-            qi(r[1].as_deref().unwrap_or(""))
         )?;
     }
     Ok(stats)

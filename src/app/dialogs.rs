@@ -153,6 +153,8 @@ pub enum ExportSource {
     Rows {
         columns: Vec<String>,
         rows: Vec<Vec<Cell>>,
+        /// The columns that hold bytes.
+        binary: Vec<usize>,
     },
 }
 
@@ -796,9 +798,14 @@ impl Dialog {
                                 table: table.clone(),
                                 where_clause: where_clause.clone(),
                             },
-                            ExportSource::Rows { columns, rows } => ExportSource::Rows {
+                            ExportSource::Rows {
+                                columns,
+                                rows,
+                                binary,
+                            } => ExportSource::Rows {
                                 columns: columns.clone(),
                                 rows: rows.clone(),
+                                binary: binary.clone(),
                             },
                         };
                         let name = ex.name.clone();
@@ -830,7 +837,7 @@ impl Dialog {
                                         .await?;
                                     return Ok(format!("Exported {n} row(s) to {}.", path.display()));
                                 }
-                                let (table, columns, rows) = match source {
+                                let (table, columns, rows, binary) = match source {
                                     ExportSource::Table {
                                         table,
                                         where_clause,
@@ -843,11 +850,13 @@ impl Dialog {
                                         };
                                         let rs =
                                             db.run(&sql::select_sql(db.kind, &table, &b)).await?;
-                                        (table, rs.columns, rs.rows)
+                                        (table, rs.columns, rs.rows, rs.binary)
                                     }
-                                    ExportSource::Rows { columns, rows } => {
-                                        (TableRef::new(None, &name), columns, rows)
-                                    }
+                                    ExportSource::Rows {
+                                        columns,
+                                        rows,
+                                        binary,
+                                    } => (TableRef::new(None, &name), columns, rows, binary),
                                 };
                                 let text = match &plugin {
                                     Some((script, function)) => script.export(
@@ -862,7 +871,9 @@ impl Dialog {
                                         },
                                     )?,
                                     None => {
-                                        export::render(format, db.kind, &table, &columns, &rows)?
+                                        export::render(
+                                            format, db.kind, &table, &columns, &rows, &binary,
+                                        )?
                                     }
                                 };
                                 std::fs::write(&path, text)?;

@@ -126,6 +126,54 @@ enum Session {
     Mongo(mongo_ws::MongoWorkspace),
 }
 
+impl Session {
+    /// Whether leaving the connection would lose something.
+    fn unsaved(&self) -> bool {
+        match self {
+            Session::Sql(ws) => ws.unsaved(),
+            Session::Redis(ws) => ws.unsaved(),
+            Session::Mongo(ws) => ws.unsaved(),
+        }
+    }
+
+    /// Takes the wish to leave: another database to open, or a disconnect.
+    fn take_leave(&mut self) -> Option<Leave> {
+        let (switch, disconnected, cfg) = match self {
+            Session::Sql(ws) => (ws.switch_db.take(), &mut ws.disconnected, &ws.cfg),
+            Session::Redis(ws) => (ws.switch_db.take(), &mut ws.disconnected, &ws.cfg),
+            Session::Mongo(ws) => (None, &mut ws.disconnected, &ws.cfg),
+        };
+        let disconnect = std::mem::take(disconnected);
+        match switch {
+            Some(name) => {
+                let mut cfg = cfg.clone();
+                cfg.database = name;
+                Some(Leave::Switch(Box::new(cfg)))
+            }
+            None => disconnect.then_some(Leave::Disconnect),
+        }
+    }
+}
+
+/// Ways to leave the open connection, with what is not saved in it.
+enum Leave {
+    Quit,
+    Disconnect,
+    /// Opens this connection (another database of the server) instead.
+    Switch(Box<ConnectionConfig>),
+}
+
+impl Leave {
+    /// The button that goes through with it.
+    fn verb(&self) -> &'static str {
+        match self {
+            Leave::Quit => "Discard and Quit",
+            Leave::Disconnect => "Discard",
+            Leave::Switch(_) => "Discard and Switch",
+        }
+    }
+}
+
 pub struct TableLoad {
     /// Present when the columns were (re)loaded with the data.
     pub columns: Option<Vec<ColumnInfo>>,
@@ -196,6 +244,10 @@ pub struct TableRustinApp {
     about: about::About,
     shortcuts: shortcuts_ui::Shortcuts,
     workspace: Option<Session>,
+    /// Waiting for "discard unsaved changes?" confirmation.
+    leaving: Option<Leave>,
+    /// The user agreed to lose them: let the window close.
+    quit: bool,
     /// Held while this window runs scheduled backups, because no
     /// background service is running.
     scheduler: Option<tablerustin::backup::jobs::SchedulerLock>,
@@ -243,6 +295,8 @@ impl TableRustinApp {
             about: about::About::default(),
             shortcuts: shortcuts_ui::Shortcuts::default(),
             workspace: None,
+            leaving: None,
+            quit: false,
             scheduler: None,
             next_tick: std::time::Instant::now() + std::time::Duration::from_secs(5),
             yield_at: std::time::Instant::now(),
@@ -359,7 +413,7 @@ impl TableRustinApp {
     /// Keys that work everywhere: shortcuts list, quit, full screen.
     fn app_shortcuts(&mut self, ctx: &egui::Context) {
         use keymap::{pressed, Action as K};
-        keymap::block(self.about.open || self.shortcuts.open);
+        keymap::block(self.about.open || self.shortcuts.open || self.leaving.is_some());
         if ctx.input_mut(|i| pressed(i, K::Keymap)) {
             self.shortcuts.show();
         }
@@ -373,9 +427,62 @@ impl TableRustinApp {
     }
 }
 
+impl TableRustinApp {
+    /// Leaves the connection, unless something in it is not saved: then
+    /// asks first.
+    fn request_leave(&mut self, how: Leave) {
+        if self.workspace.as_ref().is_some_and(Session::unsaved) {
+            self.leaving = Some(how);
+        } else {
+            self.leave(how);
+        }
+    }
+
+    fn leave(&mut self, how: Leave) {
+        if let Leave::Quit = how {
+            self.quit = true;
+            let ctx = self.worker.context();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if let Some(Session::Sql(ws)) = &self.workspace {
+            let db = ws.db.clone();
+            self.worker.detach(async move { db.close().await });
+        }
+        // Redis and MongoDB connections close when dropped.
+        self.workspace = None;
+        if let Leave::Switch(cfg) = how {
+            self.connect(*cfg);
+        }
+    }
+
+    /// Keeps the window open while something in it is not saved.
+    fn check_close(&mut self, ctx: &egui::Context) {
+        if self.quit || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.workspace.as_ref().is_some_and(Session::unsaved) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.leaving = Some(Leave::Quit);
+        }
+    }
+
+    fn leaving_window(&mut self, ctx: &egui::Context) {
+        let Some(how) = &self.leaving else { return };
+        let text = "This connection has changes or SQL that were not saved. They will be lost.";
+        if let Some(yes) = theme::discard_window(ctx, text, how.verb()) {
+            let how = self.leaving.take();
+            if let Some(how) = how.filter(|_| yes) {
+                self.leave(how);
+            }
+        }
+    }
+}
+
 impl eframe::App for TableRustinApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
+        self.check_close(ui.ctx());
         self.schedule_tick(ui.ctx());
         self.app_shortcuts(ui.ctx());
         if std::mem::take(&mut self.welcome.show_about) {
@@ -387,41 +494,17 @@ impl eframe::App for TableRustinApp {
         self.about.ui(ui.ctx());
         self.shortcuts.ui(ui.ctx());
         // Keys go to the window in front, not to what is behind it.
-        keymap::block(self.about.open || self.shortcuts.open);
+        self.leaving_window(ui.ctx());
+        keymap::block(self.about.open || self.shortcuts.open || self.leaving.is_some());
 
         if let Some(session) = &mut self.workspace {
-            // (reconnect with another database, disconnected)
-            let (switch, disconnected) = match session {
-                Session::Sql(ws) => {
-                    ws.ui(ui, &self.worker);
-                    (
-                        ws.switch_db.take().map(|n| (ws.cfg.clone(), n)),
-                        ws.disconnected,
-                    )
-                }
-                Session::Redis(ws) => {
-                    ws.ui(ui, &self.worker);
-                    (
-                        ws.switch_db.take().map(|n| (ws.cfg.clone(), n)),
-                        ws.disconnected,
-                    )
-                }
-                Session::Mongo(ws) => {
-                    ws.ui(ui, &self.worker);
-                    (None, ws.disconnected)
-                }
-            };
-            if switch.is_some() || disconnected {
-                if let Some(Session::Sql(ws)) = &self.workspace {
-                    let db = ws.db.clone();
-                    self.worker.detach(async move { db.close().await });
-                }
-                // Redis and MongoDB connections close when dropped.
-                self.workspace = None;
+            match session {
+                Session::Sql(ws) => ws.ui(ui, &self.worker),
+                Session::Redis(ws) => ws.ui(ui, &self.worker),
+                Session::Mongo(ws) => ws.ui(ui, &self.worker),
             }
-            if let Some((mut cfg, name)) = switch {
-                cfg.database = name;
-                self.connect(cfg);
+            if let Some(how) = session.take_leave() {
+                self.request_leave(how);
             }
             return;
         }

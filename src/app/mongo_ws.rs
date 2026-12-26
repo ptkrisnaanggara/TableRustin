@@ -748,6 +748,14 @@ impl MongoWorkspace {
         self.load_collections(worker);
     }
 
+    /// Whether a document was edited and not saved.
+    pub fn unsaved(&self) -> bool {
+        self.tabs.iter().any(|t| match t {
+            Tab::Coll(t) => t.editor.as_ref().is_some_and(|e| e.text != e.original),
+            Tab::Shell(_) => false,
+        })
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, worker: &Worker) {
         self.shortcuts(ui, worker);
         self.top_bar(ui, worker);

@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::DbKind;
 use crate::db::Database;
-use crate::sql::{self, Cell, RowEdit, TableRef};
+use crate::sql::{self, Cell, TableRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -43,6 +43,8 @@ pub struct Writer<'a, W: Write> {
     kind: DbKind,
     /// SQL output needs the table the rows go into.
     table: &'a TableRef,
+    /// The columns that hold bytes, which SQL output writes in hex.
+    binary: Vec<usize>,
     rows: usize,
 }
 
@@ -53,8 +55,14 @@ impl<'a, W: Write> Writer<'a, W> {
             format,
             kind,
             table,
+            binary: Vec::new(),
             rows: 0,
         }
+    }
+
+    pub fn binary(mut self, columns: &[usize]) -> Self {
+        self.binary = columns.to_vec();
+        self
     }
 
     pub fn row(&mut self, columns: &[String], row: &[Cell]) -> Result<()> {
@@ -84,13 +92,34 @@ impl<'a, W: Write> Writer<'a, W> {
                 self.out.write_all(lines.join("\n").as_bytes())?;
             }
             Format::SqlInsert => {
-                writeln!(
-                    self.out,
-                    "{}",
-                    insert_for(self.kind, self.table, columns, row)
-                )?;
+                let values: Vec<String> = row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| match self.binary.contains(&i) {
+                        true => sql::binary_literal(self.kind, v.as_deref()),
+                        false => sql::quote_literal(self.kind, v.as_deref()),
+                    })
+                    .collect();
+                return self.insert(columns, &values);
             }
         }
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// Writes one INSERT, of values that are SQL literals.
+    fn insert(&mut self, columns: &[String], values: &[String]) -> Result<()> {
+        let names: Vec<String> = columns
+            .iter()
+            .map(|c| sql::quote_ident(self.kind, c))
+            .collect();
+        writeln!(
+            self.out,
+            "INSERT INTO {} ({}) VALUES ({});",
+            self.table.qualified(self.kind),
+            names.join(", "),
+            values.join(", ")
+        )?;
         self.rows += 1;
         Ok(())
     }
@@ -128,9 +157,10 @@ pub fn render(
     table: &TableRef,
     columns: &[String],
     rows: &[Vec<Cell>],
+    binary: &[usize],
 ) -> Result<String> {
     let mut out = Vec::new();
-    let mut w = Writer::new(&mut out, format, kind, table);
+    let mut w = Writer::new(&mut out, format, kind, table).binary(binary);
     for row in rows {
         w.row(columns, row)?;
     }
@@ -153,7 +183,23 @@ pub async fn export_query(
         let file = std::fs::File::create(&part)
             .with_context(|| format!("could not write {}", part.display()))?;
         let mut w = Writer::new(std::io::BufWriter::new(file), format, db.kind, table);
-        let mut columns = db.for_each_row(query, |cols, row| w.row(cols, row)).await?;
+        // Snowflake's exact literals do not fit in a VALUES list.
+        let mut columns = if format == Format::SqlInsert && db.kind != DbKind::Snowflake {
+            let kept = crate::backup::dump::insertable_columns(db, table).await?;
+            let keep = |c: &String| kept.as_ref().is_none_or(|k| k.contains(c));
+            db.for_each_row_literal(query, |cols, row| {
+                let (names, values): (Vec<String>, Vec<String>) = cols
+                    .iter()
+                    .cloned()
+                    .zip(row.iter().cloned())
+                    .filter(|(c, _)| keep(c))
+                    .unzip();
+                w.insert(&names, &values)
+            })
+            .await?
+        } else {
+            db.for_each_row(query, |cols, row| w.row(cols, row)).await?
+        };
         if columns.is_empty() {
             // Some servers name the columns only along with a row.
             columns = db
@@ -173,11 +219,6 @@ pub async fn export_query(
         let _ = std::fs::remove_file(&part);
     }
     result
-}
-
-fn insert_for(kind: DbKind, table: &TableRef, columns: &[String], row: &[Cell]) -> String {
-    let values = columns.iter().cloned().zip(row.iter().cloned()).collect();
-    sql::edit_sql(kind, table, &RowEdit::Insert { values })
 }
 
 /// A parsed CSV file: its header and rows.
@@ -305,11 +346,11 @@ mod tests {
     fn json_and_sql() {
         let (cols, rows) = sample();
         let t = TableRef::new(None, "t");
-        let json = render(Format::Json, DbKind::Sqlite, &t, &cols, &rows).unwrap();
+        let json = render(Format::Json, DbKind::Sqlite, &t, &cols, &rows, &[]).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v[0]["name"], "a, \"b\"");
         assert!(v[1]["name"].is_null());
-        let sql = render(Format::SqlInsert, DbKind::Sqlite, &t, &cols, &rows).unwrap();
+        let sql = render(Format::SqlInsert, DbKind::Sqlite, &t, &cols, &rows, &[]).unwrap();
         assert_eq!(
             sql,
             "INSERT INTO \"t\" (\"id\", \"name\") VALUES ('1', 'a, \"b\"');\n\
@@ -321,7 +362,7 @@ mod tests {
     fn csv_round_trip_and_import() {
         let (cols, rows) = sample();
         let t = TableRef::new(None, "t");
-        let text = render(Format::Csv, DbKind::Sqlite, &t, &cols, &rows).unwrap();
+        let text = render(Format::Csv, DbKind::Sqlite, &t, &cols, &rows, &[]).unwrap();
         let data = parse_csv(&text, b',', true).unwrap();
         assert_eq!(data.columns, cols);
         assert_eq!(data.rows, rows);
@@ -343,12 +384,12 @@ mod tests {
     fn json_layout_is_unchanged() {
         let (cols, rows) = sample();
         let t = TableRef::new(None, "t");
-        let json = render(Format::Json, DbKind::Sqlite, &t, &cols, &rows).unwrap();
+        let json = render(Format::Json, DbKind::Sqlite, &t, &cols, &rows, &[]).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(json, serde_json::to_string_pretty(&v).unwrap() + "\n");
-        let empty = render(Format::Json, DbKind::Sqlite, &t, &cols, &[]).unwrap();
+        let empty = render(Format::Json, DbKind::Sqlite, &t, &cols, &[], &[]).unwrap();
         assert_eq!(empty, "[]\n");
-        let empty = render(Format::Csv, DbKind::Sqlite, &t, &cols, &[]).unwrap();
+        let empty = render(Format::Csv, DbKind::Sqlite, &t, &cols, &[], &[]).unwrap();
         assert_eq!(empty, "id,name\n");
     }
 
@@ -396,7 +437,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(n, 1201);
-            let all = render(f, DbKind::Sqlite, &t, &cols, &data.rows).unwrap();
+            let all = render(f, DbKind::Sqlite, &t, &cols, &data.rows, &[]).unwrap();
             assert_eq!(std::fs::read_to_string(&path).unwrap(), all);
         }
         // A failed export leaves the old file, and no half-written one.

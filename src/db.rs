@@ -34,6 +34,8 @@ pub struct ResultSet {
     pub returned_rows: bool,
     /// There were more rows than are kept here.
     pub truncated: bool,
+    /// The columns whose type holds bytes, where the driver tells.
+    pub binary: Vec<usize>,
     pub elapsed: Duration,
 }
 
@@ -150,6 +152,7 @@ macro_rules! fetch_into {
                     if !out.returned_rows {
                         out.returned_rows = true;
                         out.columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                        out.binary = $crate::db::binary_columns(row.columns());
                     }
                     if out.rows.len() >= $max {
                         out.truncated = true;
@@ -209,12 +212,13 @@ macro_rules! run_script_on {
 /// on any error. Uses explicit BEGIN/COMMIT so the same text-protocol path
 /// as everything else runs the statements.
 macro_rules! transaction_on {
-    ($pool:expr, $stmts:expr, $decode:path) => {{
+    ($pool:expr, $stmts:expr, $decode:path, $must_match:expr) => {{
         let mut conn = $pool.acquire().await?;
         fetch_raw!(&mut *conn, "BEGIN", $decode)?;
         let mut affected = 0;
         for sql in $stmts {
             let result = fetch_raw!(&mut *conn, sql.as_str(), $decode);
+            let result = result.and_then(|r| check_match($must_match, &sql, r));
             match result {
                 Ok(r) => affected += r.rows_affected,
                 Err(e) => {
@@ -251,6 +255,29 @@ pub fn error_text(e: &anyhow::Error) -> String {
         }
     }
     out
+}
+
+/// The columns of a row whose type holds bytes.
+pub(crate) fn binary_columns<C: Column>(columns: &[C]) -> Vec<usize> {
+    columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| crate::sql::is_binary_type(c.type_info().name()))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// With `must_match`, turns an UPDATE or DELETE that found no row into an
+/// error. (A trigger may well store an inserted row elsewhere.)
+pub(crate) fn check_match(must_match: bool, sql: &str, r: ResultSet) -> Result<ResultSet> {
+    let edits = matches!(crate::sql::first_keyword(sql).as_str(), "UPDATE" | "DELETE");
+    if must_match && edits && r.rows_affected == 0 {
+        bail!(
+            "No row matches this change. The row may have been changed or deleted in the \
+             meantime, or it has a value that cannot be compared: reload the table and try again."
+        );
+    }
+    Ok(r)
 }
 
 fn text_or_hex(bytes: &[u8]) -> String {
@@ -793,15 +820,26 @@ impl Database {
 
     /// Runs statements atomically and returns the rows affected in total.
     pub async fn run_transaction(&self, statements: Vec<String>) -> Result<u64> {
+        self.transaction(statements, false).await
+    }
+
+    /// Like [`Database::run_transaction`], for changes made in the grid:
+    /// each must find its row, or nothing is changed. LibSQL, D1, Snowflake
+    /// and ClickHouse only say afterwards how many rows were changed.
+    pub async fn run_edits(&self, statements: Vec<String>) -> Result<u64> {
+        self.transaction(statements, true).await
+    }
+
+    async fn transaction(&self, statements: Vec<String>, must_match: bool) -> Result<u64> {
         match &self.pool {
-            Pool::Postgres(p) => transaction_on!(p, statements, decode_pg),
-            Pool::MySql(p) => transaction_on!(p, statements, decode_mysql),
-            Pool::Sqlite(p) => transaction_on!(p, statements, decode_sqlite),
-            Pool::DuckDb(d) => d.run_transaction(statements).await,
+            Pool::Postgres(p) => transaction_on!(p, statements, decode_pg, must_match),
+            Pool::MySql(p) => transaction_on!(p, statements, decode_mysql, must_match),
+            Pool::Sqlite(p) => transaction_on!(p, statements, decode_sqlite, must_match),
+            Pool::DuckDb(d) => d.run_transaction(statements, must_match).await,
             Pool::LibSql(l) => l.run_transaction(statements).await,
             Pool::D1(d) => d.run_transaction(statements).await,
             Pool::Snowflake(sf) => sf.run_transaction(statements).await,
-            Pool::MsSql(m) => m.run_transaction(statements).await,
+            Pool::MsSql(m) => m.run_transaction(statements, must_match).await,
             Pool::ClickHouse(c) => c.run_transaction(statements).await,
         }
     }
@@ -1154,13 +1192,23 @@ impl Database {
             DbKind::MsSql => crate::backup::dump::mssql_create_table(self, table).await,
             DbKind::Postgres => {
                 // PostgreSQL has no SHOW CREATE TABLE; rebuild the column list.
+                let extras = crate::backup::pg::table_extras(self, table).await?;
+                if let Some(of) = &extras.partition_of {
+                    return Ok(format!(
+                        "CREATE TABLE {} PARTITION OF {of}{};",
+                        table.qualified(k),
+                        extras.partition_by
+                    ));
+                }
                 let mut lines: Vec<String> = columns
                     .iter()
                     .map(|c| {
                         let mut l =
                             format!("  {} {}", crate::sql::quote_ident(k, &c.name), c.data_type);
-                        if let Some(d) = &c.default {
-                            l.push_str(&format!(" DEFAULT {d}"));
+                        match (extras.columns.get(&c.name), &c.default) {
+                            (Some(computed), _) => l.push_str(&format!(" {}", computed.clause)),
+                            (None, Some(d)) => l.push_str(&format!(" DEFAULT {d}")),
+                            (None, None) => {}
                         }
                         if !c.nullable {
                             l.push_str(" NOT NULL");
@@ -1177,9 +1225,10 @@ impl Database {
                     lines.push(format!("  PRIMARY KEY ({})", pk.join(", ")));
                 }
                 Ok(format!(
-                    "CREATE TABLE {} (\n{}\n);",
+                    "CREATE TABLE {} (\n{}\n){};",
                     table.qualified(k),
-                    lines.join(",\n")
+                    lines.join(",\n"),
+                    extras.partition_by
                 ))
             }
         }

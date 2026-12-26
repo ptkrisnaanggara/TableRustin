@@ -287,6 +287,7 @@ fn result_set(r: &Value) -> ResultSet {
         .map(|row| row.as_array().into_iter().flatten().map(cell).collect())
         .collect();
     ResultSet {
+        binary: Vec::new(),
         returned_rows: !columns.is_empty(),
         columns,
         rows,

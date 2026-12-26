@@ -659,6 +659,28 @@ pub fn group_row(ui: &mut egui::Ui, label: &str, open: bool) -> Response {
     resp
 }
 
+/// Asks whether to lose unsaved changes: `Some(true)` for yes,
+/// `Some(false)` for no, `None` while open.
+pub fn discard_window(ctx: &egui::Context, text: &str, yes: &str) -> Option<bool> {
+    let mut answer = None;
+    let modal = modal(ctx, egui::Id::unique("discard-changes")).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.label(title("Discard unsaved changes?", 15.0));
+        ui.add_space(4.0);
+        ui.label(RichText::new(text).color(secondary(ui)));
+        ui.add_space(14.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if destructive_button(ui, yes, true).clicked() {
+                answer = Some(true);
+            }
+            if button(ui, "Cancel", true).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer.or(modal.should_close().then_some(false))
+}
+
 /// Lays out a dialog's button row macOS-style: right-aligned, the
 /// default action rightmost. `add` adds buttons from right to left.
 pub fn dialog_buttons<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {

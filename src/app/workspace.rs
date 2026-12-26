@@ -51,13 +51,11 @@ impl Tab {
             Tab::Diagram(_) => 0,
         }
     }
-}
 
-/// Something waiting for "discard unsaved changes?" confirmation.
-#[derive(Clone, Copy)]
-enum Closing {
-    Tab(u64),
-    Disconnect,
+    /// Whether closing the tab would lose something.
+    fn unsaved(&self) -> bool {
+        self.pending() > 0 || matches!(self, Tab::Query(q) if q.unsaved_text())
+    }
 }
 
 pub struct Workspace {
@@ -72,7 +70,8 @@ pub struct Workspace {
     active: Option<u64>,
     next_id: u64,
     queries_opened: usize,
-    closing: Option<Closing>,
+    /// The tab waiting for "discard unsaved changes?" confirmation.
+    closing: Option<u64>,
     pub disconnected: bool,
     status: Option<String>,
     dialog: Option<Dialog>,
@@ -530,14 +529,8 @@ impl Workspace {
     }
 
     fn request_close(&mut self, id: u64) {
-        let pending = self
-            .tabs
-            .iter()
-            .find(|t| t.id() == id)
-            .map(Tab::pending)
-            .unwrap_or(0);
-        if pending > 0 {
-            self.closing = Some(Closing::Tab(id));
+        if self.tabs.iter().any(|t| t.id() == id && t.unsaved()) {
+            self.closing = Some(id);
         } else {
             self.close_tab(id);
         }
@@ -566,12 +559,10 @@ impl Workspace {
         }
     }
 
-    fn request_disconnect(&mut self) {
-        if self.tabs.iter().any(|t| t.pending() > 0) {
-            self.closing = Some(Closing::Disconnect);
-        } else {
-            self.disconnected = true;
-        }
+    /// Whether leaving this connection would lose something. The app asks
+    /// before it lets go of the workspace.
+    pub fn unsaved(&self) -> bool {
+        self.tabs.iter().any(Tab::unsaved)
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, worker: &Worker) {
@@ -760,16 +751,14 @@ impl Workspace {
             }
         }
         if key(K::Reconnect) {
-            if self.tabs.iter().any(|t| t.pending() > 0) {
-                self.status = Some("Commit or discard your changes before reconnecting.".into());
-            } else if self.databases.len() > 1 && !self.current_db.is_empty() {
+            if self.databases.len() > 1 && !self.current_db.is_empty() {
                 self.switch_db = Some(self.current_db.clone());
             } else {
                 self.switch_db = Some(self.cfg.database.clone());
             }
         }
         if key(K::Disconnect) || key(K::ConnectionList) {
-            self.request_disconnect();
+            self.disconnected = true;
         }
         if key(K::ProcessList) {
             match process_list_sql(&self.cfg) {
@@ -998,15 +987,7 @@ impl Workspace {
                         }
                     }
                     Pick::Database(d) if d == self.current_db => {}
-                    Pick::Database(d) => {
-                        if self.tabs.iter().any(|t| t.pending() > 0) {
-                            self.status = Some(
-                                "Commit or discard your changes before switching databases.".into(),
-                            );
-                        } else {
-                            self.switch_db = Some(d);
-                        }
-                    }
+                    Pick::Database(d) => self.switch_db = Some(d),
                 }
             }
         }
@@ -1088,14 +1069,7 @@ impl Workspace {
                                 super::keymap::Action::OpenDatabase,
                             ));
                         if let Some(d) = picked.filter(|d| *d != self.current_db) {
-                            if self.tabs.iter().any(|t| t.pending() > 0) {
-                                self.status = Some(
-                                    "Commit or discard your changes before switching databases."
-                                        .into(),
-                                );
-                            } else {
-                                self.switch_db = Some(d);
-                            }
+                            self.switch_db = Some(d);
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1107,7 +1081,7 @@ impl Workspace {
                             ))
                             .clicked()
                         {
-                            self.request_disconnect();
+                            self.disconnected = true;
                         }
                         if theme::toolbar_button(ui, Some(Icon::Query), "New Query", true)
                             .on_hover_text(super::keymap::tip(
@@ -1605,39 +1579,23 @@ impl Workspace {
     }
 
     fn closing_window(&mut self, ctx: &egui::Context) {
-        let Some(closing) = self.closing else { return };
-        let mut done = false;
-        let modal = theme::modal(ctx, egui::Id::unique("discard-changes")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.label(theme::title("Discard unsaved changes?", 15.0));
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(match closing {
-                    Closing::Tab(_) => {
-                        "This tab has edits that were not committed. They will be lost."
-                    }
-                    Closing::Disconnect => {
-                        "Some tabs have edits that were not committed. They will be lost."
-                    }
-                })
-                .color(theme::secondary(ui)),
-            );
-            ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::destructive_button(ui, "Discard", true).clicked() {
-                    match closing {
-                        Closing::Tab(id) => self.close_tab(id),
-                        Closing::Disconnect => self.disconnected = true,
-                    }
-                    done = true;
-                }
-                if theme::button(ui, "Cancel", true).clicked() {
-                    done = true;
-                }
-            });
-        });
-        if done || modal.should_close() {
+        let Some(id) = self.closing else { return };
+        let Some(tab) = self.tabs.iter().find(|t| t.id() == id) else {
             self.closing = None;
+            return;
+        };
+        let text = if tab.pending() > 0 {
+            "This tab has edits that were not committed. They will be lost."
+        } else {
+            "The SQL in this tab was neither saved nor run. It will be lost."
+        };
+        match theme::discard_window(ctx, text, "Discard") {
+            Some(true) => {
+                self.close_tab(id);
+                self.closing = None;
+            }
+            Some(false) => self.closing = None,
+            None => {}
         }
     }
 }

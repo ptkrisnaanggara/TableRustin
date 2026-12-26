@@ -42,6 +42,9 @@ pub struct QueryTab {
     pub id: u64,
     pub title: String,
     pub sql: String,
+    /// The text as it was opened, saved or last run (which the history
+    /// keeps): nothing is lost with it.
+    kept: String,
     kind: DbKind,
     outcomes: Vec<StatementOutcome>,
     active_result: usize,
@@ -161,6 +164,7 @@ impl QueryTab {
         Self {
             id,
             title: format!("Query {number}"),
+            kept: sql.clone(),
             sql,
             kind,
             outcomes: Vec::new(),
@@ -321,6 +325,12 @@ impl QueryTab {
     }
 
     /// Rows with changes that are not committed.
+    /// Whether the editor has text that is neither saved nor in the history.
+    pub fn unsaved_text(&self) -> bool {
+        let text = self.sql.trim();
+        !text.is_empty() && text != self.kept.trim()
+    }
+
     pub fn pending(&self) -> usize {
         self.edits.values().map(ResultEdit::pending).sum()
     }
@@ -479,10 +489,7 @@ impl QueryTab {
         worker.spawn(async move {
             Event::Committed {
                 tab,
-                result: db
-                    .run_transaction(statements)
-                    .await
-                    .map_err(super::err_text),
+                result: db.run_edits(statements).await.map_err(super::err_text),
             }
         });
     }
@@ -737,6 +744,7 @@ impl QueryTab {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| self.title.clone());
                     self.status = Some(format!("Saved to {path}"));
+                    self.kept = self.sql.clone();
                     self.file = Some(path);
                 }
                 Err(e) => self.status = Some(format!("Could not save {path}: {e}")),
@@ -750,6 +758,7 @@ impl QueryTab {
                         ExportSource::Rows {
                             columns: rs.columns.clone(),
                             rows: rs.rows.clone(),
+                            binary: rs.binary.clone(),
                         },
                     )));
                 }
@@ -1176,6 +1185,7 @@ impl QueryTab {
         if !self.running && !self.outcomes.is_empty() {
             if let Some(text) = self.last_run.take() {
                 log.record(&text, connection);
+                self.kept = text;
                 let _ = log.save();
             }
         }
@@ -1340,6 +1350,7 @@ impl QueryTab {
         theme::hairline(ui);
 
         if let Some(sql) = self.side_panel(ui, log) {
+            self.kept = sql.clone();
             self.sql = sql;
             self.completion = None;
         }
@@ -1641,6 +1652,7 @@ impl QueryTab {
                             ExportSource::Rows {
                                 columns: rs.columns.clone(),
                                 rows: rs.rows.clone(),
+                                binary: rs.binary.clone(),
                             },
                         )));
                     }
@@ -1887,7 +1899,10 @@ impl QueryTab {
             let name = name.trim().to_string();
             log.save_query(&name, &self.sql);
             self.status = Some(match log.save() {
-                Ok(()) => format!("Saved as \"{name}\"."),
+                Ok(()) => {
+                    self.kept = self.sql.clone();
+                    format!("Saved as \"{name}\".")
+                }
                 Err(e) => format!("Could not save: {e}"),
             });
             self.title = name;
@@ -2169,5 +2184,19 @@ mod tests {
         assert!(tab.carets.len() < 2);
         let id = tab.editor_id.unwrap();
         assert!(worker.context().memory(|m| m.has_focus(id)));
+    }
+
+    #[test]
+    fn unsaved_text_is_what_is_kept_nowhere() {
+        let mut q = QueryTab::new(1, 1, DbKind::Sqlite, String::new());
+        assert!(!q.unsaved_text());
+        q.sql = "SELECT 1".into();
+        assert!(q.unsaved_text());
+        // Run: the history has it.
+        q.kept = "SELECT 1".into();
+        q.sql.push('\n');
+        assert!(!q.unsaved_text());
+        // Text the app opened is not the user's to lose.
+        assert!(!QueryTab::new(2, 2, DbKind::Sqlite, "SELECT 2".into()).unsaved_text());
     }
 }

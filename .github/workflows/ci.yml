@@ -13,6 +13,34 @@ jobs:
   test:
     name: Lint and test
     runs-on: ubuntu-22.04
+    # The database tests run against these.
+    services:
+      postgres:
+        # The version whose pg_dump the runner has.
+        image: postgres:14
+        env:
+          POSTGRES_PASSWORD: secret
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -psecret"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.8
+        env:
+          CLICKHOUSE_PASSWORD: secret
+        ports: ["8123:8123"]
+        options: >-
+          --health-cmd "clickhouse-client --password secret --query 'SELECT 1'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -28,3 +56,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked
       - run: cargo test --locked
+        env:
+          TABLERUSTIN_TEST_PG: 127.0.0.1:5432:postgres:secret:postgres
+          TABLERUSTIN_TEST_MYSQL: 127.0.0.1:3306:root:secret:test
+          TABLERUSTIN_TEST_CLICKHOUSE: 127.0.0.1:8123:default:secret:default

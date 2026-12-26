@@ -459,6 +459,11 @@ impl RedisWorkspace {
         }
     }
 
+    /// Whether a value was edited and not saved.
+    pub fn unsaved(&self) -> bool {
+        self.string_dirty
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, worker: &Worker) {
         self.shortcuts(ui, worker);
         self.top_bar(ui, worker);

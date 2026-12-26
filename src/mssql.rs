@@ -211,12 +211,13 @@ impl MsSql {
         Ok(true)
     }
 
-    pub async fn run_transaction(&self, statements: Vec<String>) -> Result<u64> {
+    pub async fn run_transaction(&self, statements: Vec<String>, must_match: bool) -> Result<u64> {
         let mut c = self.conn.lock().await;
         run_on(&mut c, "BEGIN TRANSACTION").await?;
         let mut affected = 0;
         for sql in statements {
-            match run_on(&mut c, &sql).await {
+            let result = run_on(&mut c, &sql).await;
+            match result.and_then(|r| crate::db::check_match(must_match, &sql, r)) {
                 Ok(r) => affected += r.rows_affected,
                 Err(e) => {
                     // Some errors end the transaction themselves.
@@ -322,6 +323,13 @@ async fn run_on_max(c: &mut Conn, sql: &str, max: usize) -> Result<ResultSet> {
             QueryItem::Metadata(m) if m.result_index() == 0 => {
                 out.returned_rows = true;
                 out.columns = m.columns().iter().map(|c| c.name().to_string()).collect();
+                let bytes = |c: &tiberius::Column| {
+                    use tiberius::ColumnType as T;
+                    matches!(c.column_type(), T::BigVarBin | T::BigBinary | T::Image)
+                };
+                out.binary = (0..m.columns().len())
+                    .filter(|&i| bytes(&m.columns()[i]))
+                    .collect();
             }
             QueryItem::Row(row) if row.result_index() == 0 => {
                 if out.rows.len() >= max {

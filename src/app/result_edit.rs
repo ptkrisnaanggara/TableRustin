@@ -199,7 +199,7 @@ impl ResultEdit {
                         .collect(),
                     changes: changes.into_iter().collect(),
                 };
-                sql::edit_sql(kind, &self.source.table, &edit)
+                sql::typed_edit_sql(kind, &self.source.table, &edit, &self.source.columns)
             })
             .collect()
     }

@@ -6,6 +6,7 @@
 //! shown in the review window are exactly the ones that run.
 
 use crate::config::DbKind;
+use crate::db::ColumnInfo;
 
 /// A cell value: `None` is SQL `NULL`.
 pub type Cell = Option<String>;
@@ -151,11 +152,12 @@ impl Filter {
         } else {
             "LIKE"
         };
-        // SQL Server has no default escape character for LIKE.
-        let escape = if kind == DbKind::MsSql {
-            " ESCAPE '\\'"
-        } else {
-            ""
+        // Only PostgreSQL, MySQL and ClickHouse take a backslash as the
+        // escape character without being told.
+        let escape = match kind {
+            DbKind::MsSql | DbKind::Sqlite | DbKind::DuckDb => " ESCAPE '\\'",
+            DbKind::Snowflake => " ESCAPE '\\\\'",
+            _ => "",
         };
         let lit = |v: &str| quote_literal(kind, Some(v));
         let list = || {
@@ -191,9 +193,7 @@ impl Filter {
     }
 }
 
-/// Escapes `%` and `_` for a `contains` search. The backslash is the default
-/// LIKE escape character in PostgreSQL and MySQL; SQLite has no default, so
-/// there `%` and `_` stay wildcards, which only widens the match.
+/// Escapes `%` and `_` for a `contains` search, with a backslash.
 fn escape_like(v: &str) -> String {
     v.replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -286,33 +286,150 @@ pub enum RowEdit {
     },
 }
 
-fn key_condition(kind: DbKind, key: &[(String, Cell)]) -> String {
+/// Whether a column of this type holds bytes rather than text. The grid
+/// shows such a value as `0x...` when it is not readable text.
+pub fn is_binary_type(data_type: &str) -> bool {
+    let t = data_type.to_ascii_lowercase();
+    ["blob", "binary", "bytea", "image", "rowversion"]
+        .iter()
+        .any(|b| t.contains(b))
+}
+
+/// The bytes a binary value is shown for: `0x...` in hex, or its own text.
+fn shown_bytes(v: &str) -> Vec<u8> {
+    let hex = v
+        .strip_prefix("0x")
+        .filter(|h| h.len() % 2 == 0 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    match hex {
+        Some(h) => (0..h.len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok())
+            .collect(),
+        None => v.as_bytes().to_vec(),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// The literal of a value in a binary column, from the text it is shown as.
+/// PostgreSQL and DuckDB read their own text form of bytes back.
+pub fn binary_literal(kind: DbKind, value: Option<&str>) -> String {
+    match (kind, value) {
+        (DbKind::MySql | DbKind::Sqlite, Some(v)) => format!("X'{}'", hex(&shown_bytes(v))),
+        (DbKind::MsSql, Some(v)) => format!("0x{}", hex(&shown_bytes(v))),
+        _ => quote_literal(kind, value),
+    }
+}
+
+/// The type of a column, lower-cased; empty when it is not known.
+fn type_of(columns: &[ColumnInfo], name: &str) -> Option<String> {
+    columns
+        .iter()
+        .find(|c| c.name == name)
+        .map(|c| c.data_type.to_ascii_lowercase())
+}
+
+/// `column = value`, for a value as the grid shows it. A plain comparison
+/// with quoted text finds nothing for some types, or is refused.
+fn equals(kind: DbKind, col: &str, v: &str, ty: Option<&str>) -> String {
+    let c = quote_ident(kind, col);
+    let text = quote_literal(kind, Some(v));
+    let Some(ty) = ty else {
+        return format!("{c} = {text}");
+    };
+    let base = ty.split(['(', '[', ' ']).next().unwrap_or("");
+    match kind {
+        DbKind::Sqlite => {
+            // SQLite converts the text to a number only for columns whose
+            // type says so. Without one, a value may be stored in any form.
+            let converts = ["int", "char", "clob", "text"]
+                .iter()
+                .any(|t| ty.contains(t));
+            if converts || !(ty.is_empty() || ty.contains("blob")) {
+                return format!("{c} = {text}");
+            }
+            let mut forms = vec![format!("{c} = {}", binary_literal(kind, Some(v)))];
+            if !v.contains('\0') {
+                forms.push(format!("{c} = {text}"));
+            }
+            let number = v
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
+            if number && v.parse::<f64>().is_ok() {
+                forms.push(format!("{c} = {v}"));
+            }
+            format!("({})", forms.join(" OR "))
+        }
+        DbKind::MySql if is_binary_type(ty) => {
+            format!("{c} = {}", binary_literal(kind, Some(v)))
+        }
+        // A FLOAT is not equal to the decimal it is shown as, and JSON is
+        // not equal to its text.
+        DbKind::MySql if matches!(base, "float" | "json") => {
+            format!("CAST({c} AS CHAR) = {text}")
+        }
+        // Types without an `=`, or with one that means something else.
+        DbKind::Postgres
+            if matches!(
+                base,
+                "json" | "xml" | "point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle"
+            ) =>
+        {
+            format!("CAST({c} AS text) = {text}")
+        }
+        DbKind::MsSql if base == "image" => format!(
+            "CAST({c} AS varbinary(max)) = {}",
+            binary_literal(kind, Some(v))
+        ),
+        DbKind::MsSql if is_binary_type(ty) || base == "timestamp" => {
+            format!("{c} = {}", binary_literal(kind, Some(v)))
+        }
+        DbKind::MsSql if matches!(base, "text" | "ntext" | "xml") => {
+            format!("CAST({c} AS nvarchar(max)) = {text}")
+        }
+        _ => format!("{c} = {text}"),
+    }
+}
+
+fn key_condition(kind: DbKind, key: &[(String, Cell)], columns: &[ColumnInfo]) -> String {
     key.iter()
         .map(|(col, v)| match v {
             None => format!("{} IS NULL", quote_ident(kind, col)),
-            Some(v) => format!(
-                "{} = {}",
-                quote_ident(kind, col),
-                quote_literal(kind, Some(v))
-            ),
+            Some(v) => equals(kind, col, v, type_of(columns, col).as_deref()),
         })
         .collect::<Vec<_>>()
         .join(" AND ")
 }
 
+/// The statement that makes `edit`, with every value written as quoted text.
 pub fn edit_sql(kind: DbKind, table: &TableRef, edit: &RowEdit) -> String {
+    typed_edit_sql(kind, table, edit, &[])
+}
+
+/// Like [`edit_sql`], given the table's columns: values of types that need
+/// more than quoted text (bytes, JSON, ...) are written and compared as such.
+pub fn typed_edit_sql(
+    kind: DbKind,
+    table: &TableRef,
+    edit: &RowEdit,
+    columns: &[ColumnInfo],
+) -> String {
     let t = table.qualified(kind);
+    let key_condition = |kind, key: &[(String, Cell)]| key_condition(kind, key, columns);
+    let literal = |c: &str, v: &Cell| {
+        if type_of(columns, c).is_some_and(|t| is_binary_type(&t)) {
+            binary_literal(kind, v.as_deref())
+        } else {
+            quote_literal(kind, v.as_deref())
+        }
+    };
     match edit {
         RowEdit::Update { key, changes } => {
             let set = changes
                 .iter()
-                .map(|(c, v)| {
-                    format!(
-                        "{} = {}",
-                        quote_ident(kind, c),
-                        quote_literal(kind, v.as_deref())
-                    )
-                })
+                .map(|(c, v)| format!("{} = {}", quote_ident(kind, c), literal(c, v)))
                 .collect::<Vec<_>>()
                 .join(", ");
             match kind {
@@ -338,7 +455,7 @@ pub fn edit_sql(kind: DbKind, table: &TableRef, edit: &RowEdit) -> String {
                 .join(", ");
             let vals = values
                 .iter()
-                .map(|(_, v)| quote_literal(kind, v.as_deref()))
+                .map(|(c, v)| literal(c, v))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("INSERT INTO {t} ({cols}) VALUES ({vals});")
@@ -349,7 +466,8 @@ pub fn edit_sql(kind: DbKind, table: &TableRef, edit: &RowEdit) -> String {
 
 /// Splits a script into statements on `;`, ignoring semicolons inside
 /// quotes, comments and PostgreSQL dollar-quoted bodies. `#` starts a
-/// comment only in MySQL; PostgreSQL uses it as an operator.
+/// comment only in MySQL; PostgreSQL uses it as an operator. MySQL scripts
+/// may choose another end mark with the client's `DELIMITER` command.
 pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
     let chars: Vec<char> = script.chars().collect();
     let mut out = Vec::new();
@@ -357,10 +475,20 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
     // BEGIN ... END nesting inside a trigger or routine body, whose
     // statements end in `;` without ending the outer statement.
     let mut depth = 0usize;
+    // The end mark set with DELIMITER, if not `;`.
+    let mut mark: Option<Vec<char>> = None;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
+        if let Some(m) = &mark {
+            if chars[i..].starts_with(m) {
+                push_statement(&mut out, &cur);
+                cur.clear();
+                i += m.len();
+                continue;
+            }
+        }
         match c {
             c if c.is_alphabetic() || c == '_' => {
                 let start = i;
@@ -371,7 +499,23 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                     .iter()
                     .collect::<String>()
                     .to_ascii_uppercase();
-                let block = || has_body(&cur);
+                if kind == DbKind::MySql
+                    && word == "DELIMITER"
+                    && strip_comments(&cur).trim().is_empty()
+                    && chars.get(i).is_some_and(|c| *c == ' ' || *c == '\t')
+                {
+                    let end = (i..chars.len())
+                        .find(|&j| chars[j] == '\n')
+                        .unwrap_or(chars.len());
+                    let line: String = chars[i..end].iter().collect();
+                    let new = line.split_whitespace().next().unwrap_or(";");
+                    mark = (new != ";").then(|| new.chars().collect());
+                    cur.clear();
+                    depth = 0;
+                    i = end;
+                    continue;
+                }
+                let block = || mark.is_none() && has_body(&cur);
                 // SQL Server's batch separator: GO alone on its line.
                 if kind == DbKind::MsSql && word == "GO" && alone_on_line(&chars, start, i) {
                     push_statement(&mut out, &cur);
@@ -402,14 +546,14 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                 }
                 cur.extend(&chars[start..i]);
             }
-            '[' if kind == DbKind::MsSql => {
-                // [quoted identifier], with ]] for a literal bracket.
+            '[' if matches!(kind, DbKind::MsSql | DbKind::Sqlite) => {
+                // [quoted identifier]; ]] is a literal bracket in SQL Server.
                 cur.push(c);
                 i += 1;
                 while i < chars.len() {
                     cur.push(chars[i]);
                     if chars[i] == ']' {
-                        if chars.get(i + 1) == Some(&']') {
+                        if kind == DbKind::MsSql && chars.get(i + 1) == Some(&']') {
                             cur.push(']');
                             i += 2;
                             continue;
@@ -421,8 +565,7 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                 i += 1;
             }
             '\'' | '"' | '`' => {
-                let escapes =
-                    c == '\'' && (backslash_escapes(kind) || is_escape_string(kind, &chars, i));
+                let escapes = quote_escapes(kind, &chars, i);
                 cur.push(c);
                 i += 1;
                 while i < chars.len() {
@@ -459,18 +602,11 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                 }
             }
             '/' if next == Some('*') => {
-                cur.push_str("/*");
-                i += 2;
-                while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
-                    cur.push(chars[i]);
-                    i += 1;
-                }
-                if i < chars.len() {
-                    cur.push_str("*/");
-                    i += 2;
-                }
+                let end = comment_end(kind, &chars, i);
+                cur.extend(&chars[i..end]);
+                i = end;
             }
-            '$' => {
+            '$' if dollar_quotes(kind) => {
                 // Dollar quote: $$ or $tag$ ... $tag$
                 let mut j = i + 1;
                 while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
@@ -497,7 +633,7 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                     i += 1;
                 }
             }
-            ';' if depth > 0 => {
+            ';' if depth > 0 || mark.is_some() => {
                 cur.push(c);
                 i += 1;
             }
@@ -595,6 +731,46 @@ fn backslash_escapes(kind: DbKind) -> bool {
     matches!(kind, DbKind::MySql | DbKind::ClickHouse | DbKind::Snowflake)
 }
 
+/// Whether a backslash escapes the next character in the string or quoted
+/// name that opens at `at`.
+fn quote_escapes(kind: DbKind, c: &[char], at: usize) -> bool {
+    match c[at] {
+        '\'' => backslash_escapes(kind) || is_escape_string(kind, c, at),
+        '"' => backslash_escapes(kind) && kind != DbKind::Snowflake,
+        _ => false,
+    }
+}
+
+/// Whether `$$ ... $$` is a string.
+fn dollar_quotes(kind: DbKind) -> bool {
+    matches!(kind, DbKind::Postgres | DbKind::DuckDb | DbKind::Snowflake)
+}
+
+/// The index just past the comment whose `/*` is at `at`. PostgreSQL and
+/// SQL Server allow a comment inside a comment; elsewhere the first `*/`
+/// ends it, and reading on would hide a statement that does run.
+fn comment_end(kind: DbKind, c: &[char], at: usize) -> usize {
+    let nests = matches!(kind, DbKind::Postgres | DbKind::MsSql);
+    let mut open = 1;
+    let mut i = at + 2;
+    while i < c.len() {
+        let next = c.get(i + 1);
+        if c[i] == '*' && next == Some(&'/') {
+            open -= 1;
+            i += 2;
+            if open == 0 {
+                return i;
+            }
+        } else if nests && c[i] == '/' && next == Some(&'*') {
+            open += 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    c.len()
+}
+
 fn words(kind: DbKind, stmt: &str) -> Words {
     let c: Vec<char> = stmt.chars().collect();
     let is_word = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '@';
@@ -637,10 +813,7 @@ fn words(kind: DbKind, stmt: &str) -> Words {
                 }
                 continue;
             }
-            while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
-                i += 1;
-            }
-            i += 2;
+            i = comment_end(kind, &c, i - 2);
             continue;
         }
         if ch == ';' {
@@ -650,7 +823,7 @@ fn words(kind: DbKind, stmt: &str) -> Words {
         }
         out.several |= ended;
         // PostgreSQL's $$ ... $$ and $tag$ ... $tag$ strings.
-        if ch == '$' && matches!(kind, DbKind::Postgres | DbKind::DuckDb | DbKind::Snowflake) {
+        if ch == '$' && dollar_quotes(kind) {
             if let Some(end) = dollar_quote_end(&c, i) {
                 i = end;
                 continue;
@@ -663,10 +836,7 @@ fn words(kind: DbKind, stmt: &str) -> Words {
             _ => None,
         };
         if let Some(close) = close {
-            let escapes = ch != '`'
-                && ch != '['
-                && (backslash_escapes(kind) && (ch == '\'' || kind != DbKind::Snowflake)
-                    || (ch == '\'' && is_escape_string(kind, &c, i)));
+            let escapes = quote_escapes(kind, &c, i);
             i += 1;
             while i < c.len() {
                 if c[i] == '\\' && escapes {
@@ -1207,5 +1377,129 @@ mod tests {
         // A PostgreSQL BEGIN is a transaction, not a block.
         let pg = split_statements(DbKind::Postgres, "BEGIN; SELECT 1; COMMIT;");
         assert_eq!(pg.len(), 3);
+    }
+
+    fn column(name: &str, data_type: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: true,
+            default: None,
+            primary_key: false,
+        }
+    }
+
+    #[test]
+    fn contains_names_the_escape_character_where_there_is_no_default() {
+        let f = Filter {
+            enabled: true,
+            column: "c".into(),
+            op: FilterOp::Contains,
+            value: "a_b".into(),
+        };
+        assert_eq!(f.to_sql(DbKind::Sqlite), r#""c" LIKE '%a\_b%' ESCAPE '\'"#);
+        assert_eq!(
+            f.to_sql(DbKind::DuckDb),
+            r#"CAST("c" AS TEXT) ILIKE '%a\_b%' ESCAPE '\'"#
+        );
+        assert_eq!(
+            f.to_sql(DbKind::Snowflake),
+            r#"CAST("c" AS TEXT) ILIKE '%a\\_b%' ESCAPE '\\'"#
+        );
+    }
+
+    #[test]
+    fn binary_values_are_written_as_bytes() {
+        let t = TableRef::new(None, "t");
+        let cols = [column("id", "int"), column("b", "varbinary(9)")];
+        let ins = RowEdit::Insert {
+            values: vec![
+                ("id".into(), Some("1".into())),
+                ("b".into(), Some("0xFF00AB".into())),
+            ],
+        };
+        assert_eq!(
+            typed_edit_sql(DbKind::MySql, &t, &ins, &cols),
+            "INSERT INTO `t` (`id`, `b`) VALUES ('1', X'FF00AB');"
+        );
+        assert_eq!(
+            typed_edit_sql(DbKind::MsSql, &t, &ins, &cols),
+            "INSERT INTO [t] ([id], [b]) VALUES (N'1', 0xFF00AB);"
+        );
+        assert_eq!(binary_literal(DbKind::Sqlite, Some("hi")), "X'6869'");
+        assert_eq!(binary_literal(DbKind::Sqlite, None), "NULL");
+        assert_eq!(binary_literal(DbKind::Postgres, Some(r"\xff")), r"'\xff'");
+    }
+
+    #[test]
+    fn keys_compare_by_column_type() {
+        let eq = |k, ty: &str, v: &str| {
+            key_condition(k, &[("c".into(), Some(v.into()))], &[column("c", ty)])
+        };
+        assert_eq!(
+            eq(DbKind::Postgres, "json", "{}"),
+            r#"CAST("c" AS text) = '{}'"#
+        );
+        assert_eq!(eq(DbKind::Postgres, "jsonb", "{}"), r#""c" = '{}'"#);
+        assert_eq!(
+            eq(DbKind::MySql, "float", "0.1"),
+            "CAST(`c` AS CHAR) = '0.1'"
+        );
+        assert_eq!(eq(DbKind::Sqlite, "INTEGER", "5"), r#""c" = '5'"#);
+        assert_eq!(
+            eq(DbKind::Sqlite, "", "5"),
+            r#"("c" = X'35' OR "c" = '5' OR "c" = 5)"#
+        );
+        // Nothing but a number goes in without quotes.
+        assert_eq!(
+            eq(DbKind::Sqlite, "", "1 OR 1"),
+            r#"("c" = X'31204F522031' OR "c" = '1 OR 1')"#
+        );
+    }
+
+    #[test]
+    fn splits_mysql_scripts_with_their_own_delimiter() {
+        let my = |s| split_statements(DbKind::MySql, s);
+        assert_eq!(
+            my(r#"SELECT "a\";b"; SELECT 2"#),
+            [r#"SELECT "a\";b""#, "SELECT 2"]
+        );
+        assert_eq!(
+            my(
+                "SELECT 0;\nDELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END //\n\
+                CREATE PROCEDURE q() SELECT '//';//\ndelimiter ;\nSELECT 2; SELECT 3"
+            ),
+            [
+                "SELECT 0",
+                "CREATE PROCEDURE p() BEGIN SELECT 1; END",
+                "CREATE PROCEDURE q() SELECT '//';",
+                "SELECT 2",
+                "SELECT 3"
+            ]
+        );
+        assert_eq!(
+            my("DELIMITER $$\nSELECT 1$$\nSELECT 2$$"),
+            ["SELECT 1", "SELECT 2"]
+        );
+        // Not a command inside a statement.
+        assert_eq!(my("SELECT delimiter FROM t; SELECT 2").len(), 2);
+    }
+
+    #[test]
+    fn splits_nested_comments_and_bracketed_names() {
+        let s = "SELECT 1 /* a /* b */ ; c */; SELECT 2";
+        assert_eq!(split_statements(DbKind::Postgres, s).len(), 2);
+        assert_eq!(split_statements(DbKind::MsSql, s).len(), 2);
+        assert!(!is_write(
+            DbKind::Postgres,
+            "SELECT 1 /* /* */ ; DROP TABLE t */"
+        ));
+        // The first end mark closes it here, so what follows would run.
+        assert!(is_write(DbKind::MySql, "SELECT 1 /* /* */ ; DROP TABLE t"));
+        assert!(is_write(DbKind::Sqlite, "SELECT 1 /* /* */ ; DROP TABLE t"));
+        assert_eq!(
+            split_statements(DbKind::Sqlite, "SELECT [a;b] FROM t; SELECT 2"),
+            ["SELECT [a;b] FROM t", "SELECT 2"]
+        );
     }
 }

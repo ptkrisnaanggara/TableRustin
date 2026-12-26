@@ -2,7 +2,7 @@
 //! the scheduler that runs due jobs, both from the app and from the
 //! background service (`tablerustin --backup-service`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -186,10 +186,49 @@ impl BackupJob {
         self.destination.validate()
     }
 
-    /// File names start with this, so retention only ever touches this
-    /// job's own files.
+    /// File names start with this. Another job's may too: "Shop" and
+    /// "Shop prod".
     pub fn file_prefix(&self) -> String {
         format!("{}-", slug(&self.name))
+    }
+
+    /// What marks a file as this job's own.
+    fn mark(&self) -> String {
+        let id: String = self
+            .id
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        id[id.len().saturating_sub(8)..].to_ascii_lowercase()
+    }
+
+    /// The name of a backup of `database` made at `at`.
+    fn file_name(&self, database: &str, at: DateTime<Local>, extension: &str) -> String {
+        format!(
+            "{}{}-{}-{}.{extension}",
+            self.file_prefix(),
+            slug(database),
+            at.format("%Y%m%d-%H%M%S"),
+            self.mark()
+        )
+    }
+
+    /// The time in the name of a file, if this job made it. Names from
+    /// before 0.3.2 carry no mark: those count only when they are among
+    /// `logged`, the files this job is known to have made.
+    fn made(&self, name: &str, logged: &HashSet<String>) -> Option<String> {
+        let stem = name.split('.').next()?.strip_prefix(&self.file_prefix())?;
+        let (rest, last) = stem.rsplit_once('-')?;
+        let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+        let (date, time) = if digits(last, 6) && logged.contains(name) {
+            (rest.rsplit('-').next()?, last)
+        } else if last == self.mark() {
+            let (rest, time) = rest.rsplit_once('-')?;
+            (rest.rsplit('-').next()?, time)
+        } else {
+            return None;
+        };
+        (digits(date, 8) && digits(time, 6)).then(|| format!("{date}{time}"))
     }
 }
 
@@ -480,7 +519,7 @@ pub async fn run_job(
         bytes: 0,
         scheduled,
     };
-    match run_job_inner(job, connections, progress, &mut run).await {
+    match run_job_inner(job, connections, log, progress, &mut run).await {
         Ok(()) => run.ok = true,
         Err(e) => run.message = crate::db::error_text(&e),
     }
@@ -492,6 +531,7 @@ pub async fn run_job(
 async fn run_job_inner(
     job: &BackupJob,
     connections: &ConnectionStore,
+    log: &RunLog,
     progress: Progress<'_>,
     run: &mut RunRecord,
 ) -> Result<()> {
@@ -514,13 +554,7 @@ async fn run_job_inner(
         } else {
             current_database(&db).await?
         };
-        let name = format!(
-            "{}{}-{}.{}",
-            job.file_prefix(),
-            slug(&database),
-            Local::now().format("%Y%m%d-%H%M%S"),
-            job.format.extension(db.kind)
-        );
+        let name = job.file_name(&database, Local::now(), job.format.extension(db.kind));
         let tmp = super::restore::tempfile_in_cache(&name)?;
         progress("Backing up…");
         let stats = backup_to_file(&db, &cfg, job.format, &tmp).await;
@@ -541,7 +575,13 @@ async fn run_job_inner(
         run.location = Some(location);
         if job.keep > 0 {
             progress("Removing old backups…");
-            prune(job, job.keep as usize).await?;
+            let logged = log
+                .runs()
+                .into_iter()
+                .filter(|r| r.job_id == job.id)
+                .filter_map(|r| r.file)
+                .collect();
+            prune(job, job.keep as usize, &logged).await?;
         }
         Ok::<(), anyhow::Error>(())
     }
@@ -550,12 +590,18 @@ async fn run_job_inner(
     result
 }
 
-/// Deletes this job's oldest backups beyond `keep`. Names carry a
-/// timestamp, so sorting by name sorts by age.
-async fn prune(job: &BackupJob, keep: usize) -> Result<()> {
-    let files = job.destination.list(&job.file_prefix()).await?;
+/// Deletes this job's oldest backups beyond `keep`, and no other files.
+async fn prune(job: &BackupJob, keep: usize, logged: &HashSet<String>) -> Result<()> {
+    let mut files: Vec<_> = job
+        .destination
+        .list(&job.file_prefix())
+        .await?
+        .into_iter()
+        .filter_map(|f| Some((job.made(&f.name, logged)?, f)))
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     let extra = files.len().saturating_sub(keep);
-    for f in files.iter().take(extra) {
+    for (_, f) in files.iter().take(extra) {
         job.destination
             .delete(&f.name)
             .await
@@ -912,6 +958,33 @@ mod tests {
             host_port("http://127.0.0.1:9000"),
             ("127.0.0.1".into(), 9000)
         );
+    }
+
+    #[test]
+    fn only_a_jobs_own_files_are_its_own() {
+        let mut shop = job(Schedule::Manual, local(2026, 3, 9, 8, 0));
+        shop.name = "Shop".into();
+        shop.id = "aaaaaaaa-0000-0000-0000-000011112222".into();
+        let mut prod = shop.clone();
+        prod.name = "Shop prod".into();
+        prod.id = "aaaaaaaa-0000-0000-0000-000033334444".into();
+        let at = local(2026, 3, 9, 8, 5).with_timezone(&Local);
+        let none = HashSet::new();
+        let mine = shop.file_name("db", at, "sql.gz");
+        let theirs = prod.file_name("db", at, "sql.gz");
+        assert!(mine.ends_with("-11112222.sql.gz"), "{mine}");
+        assert!(theirs.starts_with(&shop.file_prefix()));
+        assert!(shop.made(&mine, &none).is_some());
+        assert_eq!(shop.made(&theirs, &none), None);
+        // Two jobs of the same name are told apart as well.
+        prod.name = "Shop".into();
+        assert_eq!(shop.made(&prod.file_name("db", at, "sql.gz"), &none), None);
+        // Older names: only what the log says this job made.
+        let old = "shop-db-20250102-030405.sql.gz";
+        assert_eq!(shop.made(old, &none), None);
+        let logged = HashSet::from([old.to_string()]);
+        assert_eq!(shop.made(old, &logged).as_deref(), Some("20250102030405"));
+        assert_eq!(shop.made("shop-notes.txt", &none), None);
     }
 
     #[test]

@@ -103,12 +103,8 @@ impl Source {
 
     /// Binary values are shown as hex, which would be written back as text.
     pub fn is_binary(&self, result_column: usize) -> bool {
-        self.column(result_column).is_some_and(|c| {
-            let t = c.data_type.to_ascii_lowercase();
-            ["blob", "binary", "bytea", "image", "rowversion"]
-                .iter()
-                .any(|b| t.contains(b))
-        })
+        self.column(result_column)
+            .is_some_and(|c| crate::sql::is_binary_type(&c.data_type))
     }
 }
 

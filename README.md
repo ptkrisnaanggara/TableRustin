@@ -210,7 +210,12 @@ Known limits:
   *Commit* (⌘S / Ctrl+S) runs them in one transaction: if one fails, nothing
   changes. ⌘Z / Ctrl+Z undoes a change in the grid, ⌘⇧Z / Ctrl+Shift+Z redoes it.
 - Rows are matched by primary key; for tables without one, by all their
-  values (the review window warns about this).
+  values (the review window warns about this). If a changed row is no longer
+  there, the commit fails and nothing changes; LibSQL, Cloudflare D1,
+  Snowflake and ClickHouse can only say so afterwards.
+- Changes are not lost by accident: reloading, filtering, closing a tab and
+  quitting first ask you to commit or discard them. The same goes for SQL
+  that was neither run nor saved.
 
 
 | Pending changes in the grid | Review Changes before committing |
@@ -221,7 +226,7 @@ Known limits:
 - Syntax highlighting. ⌘↩ / Ctrl+Enter runs the statement under the cursor
   (or the selection); ⌘⇧↩ / Ctrl+Shift+Enter runs them all.
 - Scripts are split into statements correctly (quotes, comments,
-  PostgreSQL `$$` bodies); each statement gets its own result tab.
+  PostgreSQL `$$` bodies, MySQL's `DELIMITER`); each statement gets its own result tab.
 - Edit cells right in a query's result: double-click, then *Review and
   Commit…* shows the SQL first. This works when the rows are those of one
   table and its primary key is among the columns, so not for joins, groups or
@@ -306,7 +311,9 @@ the commands before they run.
 **Backup and restore**
 - *Back Up* in the workspace saves the open database to a file:
   - *SQL script* (`.sql.gz`), written by TableRustin: tables, data,
-    indexes, constraints, sequences and views; triggers too on SQLite.
+    indexes, constraints, sequences and views; triggers too on SQLite. On
+    PostgreSQL also types, functions, triggers, partitions and materialized
+    views, but no users, permissions, policies, comments or aggregates.
   - *Native*: `pg_dump` custom format, `mysqldump`, or a copy of the SQLite
     or DuckDB file. pg_dump and mysqldump must be installed on the computer.
 - *Restore* reads TableRustin backups, plain `.sql` / `.sql.gz` scripts,
@@ -316,7 +323,8 @@ the commands before they run.
   so a failed restore changes nothing.
 - Backup jobs (welcome screen → *Backups*) keep backups in a local folder,
   on S3 or any S3-compatible service (MinIO, R2, B2, Spaces…), over SFTP,
-  or on an FTP / FTPS server, and delete all but the latest *N*.
+  or on an FTP / FTPS server, and delete all but the latest *N*. A job only
+  deletes files it made itself, so jobs can share a folder.
 - Schedules: by hand, every few hours, daily or weekly. A run that was
   missed while the computer was off or offline runs as soon as the
   database and the destination can be reached; a failed run is retried

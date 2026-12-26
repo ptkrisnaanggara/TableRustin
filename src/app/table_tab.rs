@@ -63,6 +63,9 @@ pub struct TableTab {
     show_details: bool,
     show_review: bool,
     committing: bool,
+    /// The pending changes are in the database; the reload that shows them
+    /// has not ended yet.
+    committed: bool,
     pub status: Option<String>,
     /// SQL a plugin asked to open in a new query tab.
     pub open_query: Option<String>,
@@ -128,6 +131,7 @@ impl TableTab {
             show_details: false,
             show_review: false,
             committing: false,
+            committed: false,
             status: None,
             open_query: None,
             shown: Default::default(),
@@ -153,9 +157,11 @@ impl TableTab {
     }
 
     /// Reloads columns, data and (if it was shown) the structure, after the
-    /// table was changed elsewhere.
+    /// table was changed elsewhere. Pending changes are kept.
     pub fn reload_all(&mut self, worker: &Worker, db: &Arc<Database>) {
-        self.load(worker, db, true);
+        if self.may_reload("loading the new rows") {
+            self.load(worker, db, true);
+        }
         if self.structure.is_some() || self.view == View::Structure {
             self.load_structure(worker, db);
         }
@@ -195,6 +201,24 @@ impl TableTab {
 
     fn total_rows(&self) -> usize {
         self.data.rows.len() + self.inserted.len()
+    }
+
+    /// Loading rows drops the pending changes, so whatever loads them asks
+    /// this first. If there are any, says so and returns false.
+    fn may_reload(&mut self, before: &str) -> bool {
+        // What is being typed counts too.
+        self.commit_editing();
+        if self.pending_count() == 0 {
+            return true;
+        }
+        self.status = Some(format!("Commit or discard your changes before {before}."));
+        false
+    }
+
+    /// Whether rows cannot be changed right now: changes made while others
+    /// are on their way would be lost, or land on the wrong row.
+    fn locked(&self) -> bool {
+        self.read_only || self.loading || self.committing
     }
 
     // ---- loading -------------------------------------------------------
@@ -269,6 +293,7 @@ impl TableTab {
             return; // An older request finished after a newer one started.
         }
         self.loading = false;
+        let committed = std::mem::take(&mut self.committed);
         match result {
             Ok(load) => {
                 if let Some(cols) = load.columns {
@@ -287,7 +312,15 @@ impl TableTab {
                     }
                 }
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => {
+                self.error = Some(e);
+                if committed {
+                    // Already saved: a second commit would add rows twice.
+                    self.discard_changes();
+                    self.undo.clear();
+                    self.redo.clear();
+                }
+            }
         }
     }
 
@@ -309,9 +342,16 @@ impl TableTab {
         match result {
             Ok(n) => {
                 self.show_review = false;
+                self.committed = true;
+                let changes = self.pending_count() as u64;
                 // ClickHouse does not count the rows its mutations change.
                 self.status = Some(if self.kind == DbKind::ClickHouse && n == 0 {
                     "Committed.".to_string()
+                } else if n < changes {
+                    format!(
+                        "Committed, but only {n} of {changes} rows changed: \
+                         the others were not found."
+                    )
                 } else {
                     format!("Committed. {n} row(s) affected.")
                 });
@@ -326,12 +366,19 @@ impl TableTab {
 
     pub fn refresh(&mut self, worker: &Worker, db: &Arc<Database>) {
         match self.view {
-            View::Data => self.load(worker, db, true),
+            View::Data => {
+                if self.may_reload("reloading") {
+                    self.load(worker, db, true)
+                }
+            }
             View::Structure => self.load_structure(worker, db),
         }
     }
 
     fn apply_filters(&mut self, worker: &Worker, db: &Arc<Database>) {
+        if !self.may_reload("filtering") {
+            return;
+        }
         self.applied_where = sql::where_clause(self.kind, &self.filters, &self.raw_where);
         self.page = 0;
         self.load(worker, db, false);
@@ -393,6 +440,9 @@ impl TableTab {
     }
 
     fn undo(&mut self) -> bool {
+        if self.locked() {
+            return false;
+        }
         let Some(s) = self.undo.pop() else {
             return false;
         };
@@ -402,6 +452,9 @@ impl TableTab {
     }
 
     fn redo(&mut self) -> bool {
+        if self.locked() {
+            return false;
+        }
         let Some(s) = self.redo.pop() else {
             return false;
         };
@@ -411,7 +464,7 @@ impl TableTab {
     }
 
     fn set_value(&mut self, row: usize, col: usize, value: Cell) {
-        if self.read_only {
+        if self.locked() {
             return;
         }
         self.remember(Some((row, col)));
@@ -430,7 +483,7 @@ impl TableTab {
     }
 
     fn set_default(&mut self, row: usize, col: usize) {
-        if row >= self.loaded_rows() {
+        if row >= self.loaded_rows() && !self.locked() {
             self.remember(None);
             let i = row - self.loaded_rows();
             if let Some(r) = self.inserted.get_mut(i) {
@@ -444,7 +497,7 @@ impl TableTab {
     }
 
     fn add_row(&mut self, copy_from: Option<usize>) {
-        if self.read_only {
+        if self.locked() {
             return;
         }
         let names = self.column_names();
@@ -475,7 +528,7 @@ impl TableTab {
     }
 
     fn toggle_delete(&mut self, row: usize) {
-        if self.read_only {
+        if self.locked() {
             return;
         }
         self.remember(None);
@@ -557,7 +610,7 @@ impl TableTab {
     pub fn pending_sql(&self) -> Vec<String> {
         self.pending_edits()
             .iter()
-            .map(|e| sql::edit_sql(self.kind, &self.table, e))
+            .map(|e| sql::typed_edit_sql(self.kind, &self.table, e, &self.columns))
             .collect()
     }
 
@@ -574,13 +627,13 @@ impl TableTab {
         self.error = None;
         let (db, tab) = (db.clone(), self.id);
         worker.spawn(async move {
-            let result = db.run_transaction(statements).await.map_err(err_text);
+            let result = db.run_edits(statements).await.map_err(err_text);
             Event::Committed { tab, result }
         });
     }
 
     fn start_editing(&mut self, row: usize, col: usize) {
-        if self.read_only || self.deleted.contains(&row) {
+        if self.locked() || self.deleted.contains(&row) {
             return;
         }
         let text = self.value(row, col).flatten().unwrap_or_default();
@@ -674,7 +727,7 @@ impl TableTab {
             return;
         }
         let (rows, cols) = (self.total_rows(), self.column_names().len());
-        let can_edit = !self.read_only;
+        let can_edit = !self.locked();
         if key(K::AddRow) && can_edit {
             self.add_row(None);
         }
@@ -1257,13 +1310,11 @@ impl TableTab {
                 go = Some(0);
             }
             if let Some(p) = go {
-                if self.pending_count() > 0 {
-                    self.status =
-                        Some("Commit or discard your changes before changing page.".into());
-                    self.page_size = before;
-                } else {
+                if self.may_reload("changing page") {
                     self.page = p;
                     self.load(worker, db, false);
+                } else {
+                    self.page_size = before;
                 }
             }
 
@@ -1580,9 +1631,7 @@ impl TableTab {
             });
 
         if let Some(col) = sort_click {
-            if self.pending_count() > 0 {
-                self.status = Some("Commit or discard your changes before sorting.".into());
-            } else {
+            if self.may_reload("sorting") {
                 self.sort = match &self.sort {
                     Some((c, true)) if *c == col => Some((col, false)),
                     Some((c, false)) if *c == col => None,
@@ -1626,10 +1675,12 @@ impl TableTab {
                     self.shown.clear();
                 }
                 CellAction::FilterBy(col, value) => {
-                    self.filters.retain(|f| f.column != col);
-                    self.add_filter(Some(col), Some(value));
-                    self.show_filters = true;
-                    self.apply_filters(worker, db);
+                    if self.may_reload("filtering") {
+                        self.filters.retain(|f| f.column != col);
+                        self.add_filter(Some(col), Some(value));
+                        self.show_filters = true;
+                        self.apply_filters(worker, db);
+                    }
                 }
             }
         }
@@ -1876,7 +1927,13 @@ impl TableTab {
             self.open_query = Some(sql);
         }
         let staged = out.edits.len() + out.new_rows.len();
-        if staged > 0 && self.read_only {
+        if staged > 0 && self.loading {
+            self.status = Some(
+                "The rows are still loading, so the plugin's changes were not applied.".into(),
+            );
+            return;
+        }
+        if staged > 0 && self.locked() {
             self.status =
                 Some("This table is read-only, so the plugin's changes were not applied.".into());
             return;
@@ -2443,5 +2500,48 @@ mod tests {
         t.editing.as_mut().unwrap().text = "hi".into();
         t.commit_editing();
         assert_eq!(t.value(0, 1), Some(Some("hi".into())));
+    }
+
+    #[test]
+    fn reloading_keeps_pending_changes() {
+        let w = Worker::new(egui::Context::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = tablerustin::config::ConnectionConfig::new(DbKind::Sqlite);
+        cfg.database = dir.path().join("t.sqlite").display().to_string();
+        std::fs::write(&cfg.database, b"").unwrap();
+        let db = w.rt.block_on(Database::connect(&cfg)).unwrap();
+        let mut t = tab_with(vec![vec![Some("1".into()), Some("a".into())]], true);
+        // A cell still being typed in counts as a change.
+        t.start_editing(0, 1);
+        t.editing.as_mut().unwrap().text = "typed".into();
+        t.refresh(&w, &db);
+        t.apply_filters(&w, &db);
+        t.reload_all(&w, &db);
+        assert!(!t.loading);
+        assert_eq!(t.value(0, 1), Some(Some("typed".into())));
+        assert!(t
+            .status
+            .as_deref()
+            .unwrap()
+            .starts_with("Commit or discard"));
+        assert!(t.undo());
+        assert_eq!(t.pending_count(), 0);
+        // Nothing pending: it loads, and no change can slip in meanwhile.
+        t.refresh(&w, &db);
+        assert!(t.loading);
+        t.set_value(0, 1, Some("lost".into()));
+        t.add_row(None);
+        t.toggle_delete(0);
+        assert_eq!(t.pending_count(), 0);
+    }
+
+    #[test]
+    fn a_failed_reload_after_a_commit_does_not_offer_it_again() {
+        let mut t = tab_with(vec![vec![Some("1".into()), Some("a".into())]], true);
+        t.add_row(None);
+        t.committed = true;
+        t.on_loaded(t.req, Err("gone".into()));
+        assert_eq!(t.pending_count(), 0);
+        assert!(!t.undo());
     }
 }
