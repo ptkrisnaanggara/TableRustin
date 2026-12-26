@@ -55,7 +55,7 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev pkg-config
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
         env:
           TABLERUSTIN_TEST_PG: 127.0.0.1:5432:postgres:secret:postgres
           TABLERUSTIN_TEST_MYSQL: 127.0.0.1:3306:root:secret:test
