@@ -154,7 +154,9 @@ Known limits:
 - *Choose…* buttons open the system's file and folder dialogs.
 
 
-![Choose a Database: a grid of the supported databases, each with its logo](docs/screenshots/engine-picker.png)
+| Sixteen databases to choose from | Import from DBeaver or TablePlus |
+|---|---|
+| ![Choose a Database: a grid of the supported databases, each with its logo](docs/screenshots/engine-picker.png) | ![Import Connections: five connections found in a DBeaver file, four of them ticked; the one already in the list is left out](docs/screenshots/import-connections.png) |
 
 **Browsing data**
 - Table list with search; PostgreSQL, DuckDB and SQL Server schemas are grouped.
@@ -179,8 +181,10 @@ Known limits:
 
 ![The orders table filtered to status = pending and total > 500, sorted by total](docs/screenshots/filter.png)
 
+![The Diagram tab: customers, orders, order_items and products as boxes with their columns, joined by lines for the foreign keys](docs/screenshots/diagram.png)
+
 **Structure and tables**
-- Structure view: columns (type, nullable, default, primary key), indexes and DDL.
+- Structure view: columns (type, nullable, default, primary key), indexes, foreign keys and DDL.
 - Add, edit (rename, type, NULL, default) and drop columns; add and drop
   indexes. SQLite can only rename a column, which the editor says.
 - Create a table (columns, types, defaults, primary key), rename, truncate
@@ -189,7 +193,7 @@ Known limits:
   Read-only connections hide these actions.
 
 
-![Structure view of the orders table: columns, indexes and the CREATE TABLE statement](docs/screenshots/structure.png)
+![Structure view of the orders table: columns, indexes, foreign keys and the CREATE TABLE statement](docs/screenshots/structure.png)
 
 **Import and export**
 - Export a whole table, the rows matching the current filter, or a query
@@ -259,6 +263,10 @@ Known limits:
 | Formatted query with results | Autocomplete through a table alias |
 |---|---|
 | ![A formatted SELECT with a join, and its results below](docs/screenshots/sql-editor.png) | ![Typing p. after FROM products p lists the columns of products](docs/screenshots/autocomplete.png) |
+
+| Editing a query's result | Explain → Run and Measure |
+|---|---|
+| ![A query's result with two changed cells, and the Review and Commit button above the grid](docs/screenshots/edit-results.png) | ![The query plan as a tree: each step with its rows, its time and its share of the total, the slowest ones in orange](docs/screenshots/explain.png) |
 
 **Redis**
 - Key browser: search by pattern (a plain word matches anywhere in the key),
