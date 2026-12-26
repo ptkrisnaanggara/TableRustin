@@ -902,7 +902,7 @@ impl TableTab {
             .fill(p.content)
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let before = self.view;
                     theme::segmented(
@@ -947,6 +947,10 @@ impl TableTab {
                         ui.add_space(8.0);
                         let editable = !self.read_only && !self.column_names().is_empty();
                         let sel_row = self.selected.map(|(r, _)| r);
+                        // Groups do not wrap by themselves.
+                        if ui.available_size_before_wrap().x < 54.0 {
+                            ui.end_row();
+                        }
                         ui.add_enabled_ui(editable, |ui| {
                             if theme::icon_button(ui, Icon::Plus, "Add row").clicked() {
                                 self.add_row(None);
@@ -996,7 +1000,7 @@ impl TableTab {
                             }
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::toolbar_end(ui, ("table", self.id), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if self.view == View::Data {
                             if !self.read_only

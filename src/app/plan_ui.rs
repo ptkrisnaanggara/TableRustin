@@ -73,7 +73,7 @@ impl PlanView {
                 return out;
             }
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(theme::title("Query Plan", 13.5));
             let note = if plan.analyzed {
                 "The query was run: times and rows are real."
@@ -81,7 +81,7 @@ impl PlanView {
                 "The query was not run: these are the planner's estimates."
             };
             ui.label(RichText::new(note).color(p.secondary));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::toolbar_end(ui, ui.scope_id().with("plan"), |ui| {
                 if back && theme::toolbar_button(ui, None, "Back to Results", true).clicked() {
                     out = Outcome::Close;
                 }

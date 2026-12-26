@@ -1224,7 +1224,7 @@ impl QueryTab {
             .fill(p.content)
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let label = if self
                         .selection
@@ -1297,7 +1297,7 @@ impl QueryTab {
                             self.cancel.cancel();
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::toolbar_end(ui, ("query", self.id), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let saved_on = self.side == SidePanel::Saved;
                         if theme::icon_toggle(ui, Icon::Bookmark, saved_on, "Saved queries")
@@ -1330,7 +1330,9 @@ impl QueryTab {
                         }
                         if let Some(s) = &self.status {
                             ui.add_space(6.0);
-                            ui.label(RichText::new(s).color(p.secondary));
+                            ui.add(
+                                egui::Label::new(RichText::new(s).color(p.secondary)).truncate(),
+                            );
                         }
                     });
                 });
@@ -1478,6 +1480,20 @@ impl QueryTab {
             if output.response.response.lost_focus() {
                 self.completion = None;
             }
+            // Escape closes the list, or goes back to one caret, and typing
+            // goes on: without this egui also takes the focus away.
+            let escape = self.completion.is_some() || self.carets.len() > 1;
+            ui.ctx().memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape,
+                    },
+                )
+            });
             if let Some(c) = &self.completion {
                 let rect = output.galley.pos_from_cursor(CCursor::new(c.cursor));
                 let at = output.galley_pos + rect.left_bottom().to_vec2();
@@ -1593,7 +1609,7 @@ impl QueryTab {
                 theme::code_block(ui, &o.sql, 200.0);
             }
             Ok(rs) if rs.returned_rows => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.label(
                         RichText::new(format!(
@@ -2056,5 +2072,102 @@ mod tests {
         assert_eq!(job.text, text);
         // SELECT, the string, the number, the comments and FROM/WHERE are split out.
         assert!(job.sections.len() > 8);
+    }
+
+    /// Draws `tab` in a window `width` points wide, after `events`.
+    fn frame(
+        tab: &mut QueryTab,
+        worker: &Worker,
+        db: &Arc<Database>,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) {
+        let catalog = Catalog {
+            tables: vec![(None, "customers".into())],
+            ..Default::default()
+        };
+        let mut log = QueryLog::load(std::path::PathBuf::from("/nonexistent/queries.json"));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = worker.context().run_ui(input, |ui| {
+            tab.ui(
+                ui,
+                worker,
+                db,
+                SafeMode::Off,
+                &catalog,
+                &mut log,
+                "test",
+                &[],
+            )
+        });
+        out.textures_delta.clear();
+    }
+
+    fn escape() -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            })
+            .into()
+    }
+
+    fn tab_with_focus(sql: &str) -> (QueryTab, Worker, Arc<Database>) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let worker = Worker::new(ctx);
+        let mut cfg = tablerustin::config::ConnectionConfig::new(DbKind::Sqlite);
+        cfg.database = ":memory:".into();
+        let db = worker.rt.block_on(Database::connect(&cfg)).unwrap();
+        let mut tab = QueryTab::new(1, 1, DbKind::Sqlite, sql.into());
+        for _ in 0..2 {
+            frame(&mut tab, &worker, &db, 900.0, Vec::new());
+        }
+        let id = tab.editor_id.unwrap();
+        worker.context().memory_mut(|m| m.request_focus(id));
+        for _ in 0..2 {
+            frame(&mut tab, &worker, &db, 900.0, Vec::new());
+        }
+        (tab, worker, db)
+    }
+
+    #[test]
+    fn escape_closes_the_suggestions_and_keeps_typing() {
+        let (mut tab, worker, db) = tab_with_focus("");
+        let text = |t: &str| vec![egui::Event::Text(t.into())];
+        frame(&mut tab, &worker, &db, 900.0, text("cus"));
+        assert!(tab.completion.is_some());
+        frame(&mut tab, &worker, &db, 900.0, escape());
+        assert!(tab.completion.is_none());
+        frame(&mut tab, &worker, &db, 900.0, text("t"));
+        assert_eq!(tab.sql, "cust");
+        // With nothing to close, Escape leaves the editor as before.
+        tab.completion = None;
+        frame(&mut tab, &worker, &db, 900.0, Vec::new());
+        frame(&mut tab, &worker, &db, 900.0, escape());
+        frame(&mut tab, &worker, &db, 900.0, text("x"));
+        assert_eq!(tab.sql, "cust");
+    }
+
+    #[test]
+    fn escape_goes_back_to_one_caret() {
+        let (mut tab, worker, db) = tab_with_focus("a\nb");
+        tab.set_carets(vec![Caret::at(1), Caret::at(3)]);
+        frame(&mut tab, &worker, &db, 900.0, Vec::new());
+        assert_eq!(tab.carets.len(), 2);
+        frame(&mut tab, &worker, &db, 900.0, escape());
+        assert!(tab.carets.len() < 2);
+        let id = tab.editor_id.unwrap();
+        assert!(worker.context().memory(|m| m.has_focus(id)));
     }
 }

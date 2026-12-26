@@ -214,7 +214,7 @@ impl ErdTab {
     fn toolbar(&mut self, ui: &mut egui::Ui, worker: &Worker, db: &Arc<Database>) {
         let p = theme::pal(ui);
         let mut again = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.scope(|ui| {
                 ui.set_max_width(200.0);
                 again |= theme::search_field(ui, &mut self.search, "Find a table").changed();
@@ -260,7 +260,7 @@ impl ErdTab {
                     .color(p.secondary),
                 );
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::toolbar_end(ui, ("diagram", self.id), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if theme::icon_button(ui, Icon::Reload, "Read the tables again").clicked() {
                     self.load(worker, db);

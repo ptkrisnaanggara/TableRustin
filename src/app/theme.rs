@@ -670,6 +670,40 @@ pub fn dialog_buttons<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R
         .inner
 }
 
+/// The right-aligned end of a toolbar, last in a `horizontal_wrapped` row.
+/// `add` adds widgets from right to left. They move to a row of their own
+/// when the pane is too narrow, rather than being drawn over the others.
+pub fn toolbar_end<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    // How wide the widgets are is known from the last frame.
+    let id = egui::Id::unique(("toolbar-end", id));
+    let last: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    if ui.available_size_before_wrap().x < last {
+        ui.end_row();
+    }
+    let size = egui::vec2(
+        ui.available_size_before_wrap().x,
+        ui.spacing().interact_size.y,
+    );
+    let r = ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let r = add(ui);
+            (r, ui.min_rect().width())
+        },
+    );
+    let (inner, width) = r.inner;
+    if width != last {
+        ui.data_mut(|d| d.insert_temp(id, width));
+        ui.ctx().request_repaint();
+    }
+    inner
+}
+
 /// A rounded, bordered container, like a grouped table in macOS settings.
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let p = pal(ui);
@@ -1040,4 +1074,49 @@ pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
             .inner_margin(Margin::same(20))
             .corner_radius(CornerRadius::same(12)),
     )
+}
+
+#[cfg(test)]
+mod toolbar_tests {
+    use super::*;
+
+    /// Where a 200 point wide start and a 100 point wide end of a toolbar
+    /// land in a window `width` points wide.
+    fn rects(width: f32) -> (egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        let mut found = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 300.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let size = egui::vec2(200.0, 22.0);
+                    found.0 = ui.allocate_exact_size(size, Sense::hover()).0;
+                    toolbar_end(ui, "test", |ui| {
+                        let size = egui::vec2(100.0, 22.0);
+                        found.1 = ui.allocate_exact_size(size, Sense::hover()).0;
+                    });
+                });
+            });
+            out.textures_delta.clear();
+        }
+        found
+    }
+
+    #[test]
+    fn the_end_of_a_toolbar_never_covers_its_start() {
+        let (a, b) = rects(500.0);
+        assert!(b.top() < a.bottom(), "one row when there is room");
+        assert!(b.left() > a.right());
+        for width in [300.0, 250.0, 210.0] {
+            let (a, b) = rects(width);
+            assert!(b.top() >= a.bottom(), "{width}: {a} and {b}");
+            assert!(b.right() <= width);
+        }
+    }
 }
