@@ -438,7 +438,15 @@ mod tests {
                 .unwrap();
             assert_eq!(n, 1201);
             let all = render(f, DbKind::Sqlite, &t, &cols, &data.rows, &[]).unwrap();
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), all);
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            if f == Format::SqlInsert {
+                // Read from the table, numbers are numbers.
+                assert!(text.contains("VALUES (7, 'it''s 7')"));
+                for i in 0..1201 {
+                    text = text.replace(&format!("VALUES ({i}, "), &format!("VALUES ('{i}', "));
+                }
+            }
+            assert_eq!(text, all);
         }
         // A failed export leaves the old file, and no half-written one.
         let bad = export_query(&db, "SELECT * FROM nope", &t, Format::Csv, &path).await;

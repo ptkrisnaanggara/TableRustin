@@ -106,7 +106,7 @@ pub struct Database {
     /// Opened for a read-only connection: sessions refuse writes.
     read_only: bool,
     /// Whether the server is reached over TLS, when that was left open.
-    encrypted: Option<bool>,
+    pub(crate) encrypted: Option<bool>,
     /// Kept alive for as long as the pool uses it.
     tunnel: Option<crate::ssh::Tunnel>,
     /// Host and port the pool connects to (the local end of a tunnel).

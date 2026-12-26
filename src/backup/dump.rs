@@ -449,7 +449,7 @@ pub async fn insertable_columns(db: &Database, table: &TableRef) -> Result<Optio
             // The catalog does not tell, but planning an INSERT does.
             let columns = db.columns(table).await?;
             let ddl = db.ddl(table, &columns).await?.to_ascii_uppercase();
-            if !ddl.contains(" AS ") {
+            if !ddl.contains(" AS") {
                 return Ok(None);
             }
             let t = table.qualified(db.kind);

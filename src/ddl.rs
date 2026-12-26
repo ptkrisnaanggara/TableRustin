@@ -24,12 +24,16 @@ impl ColumnDef {
             quote_ident(kind, &self.name),
             self.data_type.trim()
         );
-        if !self.nullable {
+        if kind == DbKind::ClickHouse {
+            // Its ALTER TABLE takes neither NULL nor NOT NULL: the type says.
+            s = format!(
+                "{} {}",
+                quote_ident(kind, self.name.trim()),
+                clickhouse_type(self)
+            );
+        } else if !self.nullable {
             s.push_str(" NOT NULL");
-        } else if kind == DbKind::MsSql
-            || (kind == DbKind::ClickHouse && !is_nullable_type(&self.data_type))
-        {
-            // ClickHouse columns are NOT NULL unless declared otherwise;
+        } else if kind == DbKind::MsSql {
             // SQL Server's default depends on session settings.
             s.push_str(" NULL");
         }
@@ -549,7 +553,7 @@ mod tests {
         id.nullable = false;
         assert_eq!(
             create_table_sql(DbKind::ClickHouse, &ch, &[id, col("s", "String")]).unwrap(),
-            "CREATE TABLE `t` (\n  `id` UInt64 NOT NULL,\n  `s` String NULL\n)\nENGINE = MergeTree\nORDER BY `id`;"
+            "CREATE TABLE `t` (\n  `id` UInt64,\n  `s` Nullable(String)\n)\nENGINE = MergeTree\nORDER BY `id`;"
         );
         let out = change_sql(
             DbKind::ClickHouse,

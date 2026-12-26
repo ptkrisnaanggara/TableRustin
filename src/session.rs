@@ -1065,11 +1065,12 @@ mod tests {
             c.ssl_mode = SslMode::Disable;
             assert!(Database::connect(&c).await.is_ok());
             let Ok(ca) = std::env::var("TABLERUSTIN_TEST_TLS_CA") else {
-                // Without TLS on the server, Prefer connects and Require fails.
+                // Prefer connects either way, Require only with TLS.
                 c.ssl_mode = SslMode::Prefer;
-                assert!(Database::connect(&c).await.is_ok());
+                let db = Database::connect(&c).await.unwrap();
+                let tls = db.encrypted.expect("Prefer knows what it became");
                 c.ssl_mode = SslMode::Require;
-                assert!(Database::connect(&c).await.is_err());
+                assert_eq!(Database::connect(&c).await.is_ok(), tls);
                 continue;
             };
             let mut check = |mode, ca: &str, host: &str| {
