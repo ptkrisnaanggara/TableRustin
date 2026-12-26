@@ -1,6 +1,6 @@
 [package]
 name = "tablerustin"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "A fast, native database client for SQL and NoSQL databases"
 authors = ["ptkrisnaanggara"]
