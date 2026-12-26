@@ -128,11 +128,27 @@
 
       <div class="feature">
         <div class="text">
+          <h3>See how your tables connect</h3>
+          <p>Follow a foreign key from cell to row, or open the diagram to see the whole schema at once.</p>
+          <ul>
+            <li>Click the arrow in a cell to open the row it points at.</li>
+            <li><em>Referenced By</em> lists the rows of other tables that point at this one.</li>
+            <li>Drag and zoom the diagram, or search it to see one table with its neighbours.</li>
+          </ul>
+        </div>
+        <div class="pics">
+          <img loading="lazy" src="screenshots/diagram.png" width="2560" height="1600" alt="A diagram of four tables, joined by lines for their foreign keys">
+        </div>
+      </div>
+
+      <div class="feature flip">
+        <div class="text">
           <h3>A SQL editor that keeps up</h3>
           <p>Syntax highlighting, one-click formatting, and autocomplete that knows your tables, columns and aliases.</p>
           <ul>
             <li>Run the whole script or only the selection.</li>
             <li>Each statement gets its own result tab.</li>
+            <li>Edit the rows of a query's result, and review the changes before you commit.</li>
             <li>Multiple cursors: select every match and edit them at once, or drag a block.</li>
             <li>History of your last 500 queries, and saved queries by name.</li>
           </ul>
@@ -140,6 +156,21 @@
         <div class="pics">
           <img loading="lazy" src="screenshots/sql-editor.png" width="2560" height="1600" alt="A formatted query with results">
           <img loading="lazy" src="screenshots/autocomplete.png" width="2560" height="760" alt="Autocomplete listing the columns of a table through its alias">
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="text">
+          <h3>Find out why a query is slow</h3>
+          <p><em>Explain</em> draws the query plan as a tree, so you can see where the time goes without reading raw plan output.</p>
+          <ul>
+            <li><em>Show Plan</em> shows what the database intends to do, without running the query.</li>
+            <li><em>Run and Measure</em> marks the slowest steps in orange, on PostgreSQL, Greenplum, MySQL, MariaDB and DuckDB.</li>
+            <li>SQLite, LibSQL, Cloudflare D1 and ClickHouse show the plan only.</li>
+          </ul>
+        </div>
+        <div class="pics">
+          <img loading="lazy" src="screenshots/explain.png" width="2560" height="1600" alt="A query plan as a tree, with rows, time and share of the total for each step">
         </div>
       </div>
 
@@ -203,6 +234,21 @@
         <div class="pics">
           <img loading="lazy" src="screenshots/plugin-actions.png" width="2560" height="1600" alt="Plugin actions in the grid's right-click menu">
           <img loading="lazy" src="screenshots/plugins.png" width="2560" height="1600" alt="The Plugins page with the four built-in plugins">
+        </div>
+      </div>
+
+      <div class="feature flip">
+        <div class="text">
+          <h3>Bring your connections along</h3>
+          <p>Coming from DBeaver or TablePlus? <em>Import Connections</em> reads their files, so you do not have to type everything again.</p>
+          <ul>
+            <li>Files in the usual places are found by themselves.</li>
+            <li>Choose which connections to take; those already in your list are left out.</li>
+            <li>DBeaver's saved passwords come along, stored encrypted. TablePlus keeps its passwords in the Mac's keychain, so type those again.</li>
+          </ul>
+        </div>
+        <div class="pics">
+          <img loading="lazy" src="screenshots/import-connections.png" width="2560" height="1600" alt="Importing five connections from a DBeaver file">
         </div>
       </div>
     </div>
@@ -275,7 +321,7 @@
             <tr><th scope="row">Safe mode / read-only connections</th><td class="y"><span>Yes</span></td><td class="y"><span>Yes</span></td><td class="y"><span>Yes</span></td></tr>
             <tr><th scope="row">Backup and restore</th><td class="y"><span>Yes</span></td><td class="p"><span>Manual dump and restore</span></td><td class="y"><span>Yes</span></td></tr>
             <tr><th scope="row">Scheduled backups to S3, SFTP or FTP</th><td class="y"><span>Yes</span></td><td class="n"><span>No</span></td><td class="p"><span>Scheduler and cloud storage in PRO</span></td></tr>
-            <tr><th scope="row">ER diagrams</th><td class="n"><span>No</span></td><td class="n"><span>No</span></td><td class="y"><span>Yes</span></td></tr>
+            <tr><th scope="row">ER diagrams</th><td class="y"><span>Yes</span></td><td class="n"><span>No</span></td><td class="y"><span>Yes</span></td></tr>
             <tr><th scope="row">Plugins and extensions</th><td class="y"><span>Yes</span></td><td class="y"><span>Yes</span></td><td class="y"><span>Yes</span></td></tr>
             <tr><th scope="row">Memory and start-up</th><td>Light: a single native binary</td><td>Light</td><td>Heavier: runs on the Java VM</td></tr>
           </tbody>
@@ -284,7 +330,7 @@
       <div class="choose">
         <div><h4>Choose TableRustin</h4><p>if you want a free, open-source, native client for everyday SQL, Redis and MongoDB work, with backups that run on a schedule.</p></div>
         <div><h4>Choose TablePlus</h4><p>if you want a polished commercial app with an iPhone and iPad version, and a paid licence suits you.</p></div>
-        <div><h4>Choose DBeaver</h4><p>if you need the widest range of databases, ER diagrams and deep database administration tools.</p></div>
+        <div><h4>Choose DBeaver</h4><p>if you need the widest range of databases and deep database administration tools.</p></div>
       </div>
       <p class="disclaimer">Based on each product's public information as of December 2026; features and prices change, so check
         <a href="https://tableplus.com">tableplus.com</a> and <a href="https://dbeaver.io">dbeaver.io</a> for the latest.
