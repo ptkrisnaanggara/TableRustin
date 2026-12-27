@@ -245,6 +245,12 @@ Known limits:
   `BEGIN` … `COMMIT`, `SET` and temporary tables carry over from one run to
   the next. *Transaction open* is shown until you commit or roll back;
   closing the tab rolls back.
+- Parameters: write `:name` in a query (`WHERE status = :status LIMIT :n`)
+  and running it asks for the values, as text, a number, `NULL` or SQL (such
+  as `1, 2, 3` for an `IN`), and shows the statement that will run. The tab
+  remembers the values while it is open; *History* and *Saved* keep the names.
+  A `:name` inside quotes or a comment is left alone, and *Run as Written*
+  sends the query unchanged.
 - Autocomplete for keywords, tables and columns, including `alias.column`
   and `schema.table`. It opens as you type (⌃Space / Ctrl+Space to open it by hand);
   arrows choose, Tab or Enter accepts, Escape closes.
@@ -667,6 +673,7 @@ cargo test
 | `src/backup/storage.rs` | Destinations: local folder, S3, SFTP, FTP |
 | `src/backup/jobs.rs` | Backup jobs, schedules, the run log and the scheduler |
 | `src/backup/service.rs` | Installing the background service on Linux, macOS and Windows |
+| `src/params.rs` | Query parameters: finds `:name` in a statement and writes the values in |
 | `src/plugins.rs` | Plugins: manifests, the Rhai sandbox and its helper functions, calling actions, formatters and exporters |
 | `plugins/` | The built-in plugins, compiled into the app |
 | `examples/plugins/starter/` | An example plugin with one of each kind |

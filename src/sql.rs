@@ -733,7 +733,7 @@ fn backslash_escapes(kind: DbKind) -> bool {
 
 /// Whether a backslash escapes the next character in the string or quoted
 /// name that opens at `at`.
-fn quote_escapes(kind: DbKind, c: &[char], at: usize) -> bool {
+pub(crate) fn quote_escapes(kind: DbKind, c: &[char], at: usize) -> bool {
     match c[at] {
         '\'' => backslash_escapes(kind) || is_escape_string(kind, c, at),
         '"' => backslash_escapes(kind) && kind != DbKind::Snowflake,
@@ -742,14 +742,14 @@ fn quote_escapes(kind: DbKind, c: &[char], at: usize) -> bool {
 }
 
 /// Whether `$$ ... $$` is a string.
-fn dollar_quotes(kind: DbKind) -> bool {
+pub(crate) fn dollar_quotes(kind: DbKind) -> bool {
     matches!(kind, DbKind::Postgres | DbKind::DuckDb | DbKind::Snowflake)
 }
 
 /// The index just past the comment whose `/*` is at `at`. PostgreSQL and
 /// SQL Server allow a comment inside a comment; elsewhere the first `*/`
 /// ends it, and reading on would hide a statement that does run.
-fn comment_end(kind: DbKind, c: &[char], at: usize) -> usize {
+pub(crate) fn comment_end(kind: DbKind, c: &[char], at: usize) -> usize {
     let nests = matches!(kind, DbKind::Postgres | DbKind::MsSql);
     let mut open = 1;
     let mut i = at + 2;
@@ -887,7 +887,7 @@ fn is_escape_string(kind: DbKind, c: &[char], at: usize) -> bool {
 
 /// The index just past the dollar-quoted string starting at `at`, if one
 /// does.
-fn dollar_quote_end(c: &[char], at: usize) -> Option<usize> {
+pub(crate) fn dollar_quote_end(c: &[char], at: usize) -> Option<usize> {
     let mut j = at + 1;
     while j < c.len() && (c[j].is_alphanumeric() || c[j] == '_') {
         j += 1;

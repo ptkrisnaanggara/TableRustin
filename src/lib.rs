@@ -22,6 +22,7 @@ pub mod libsql;
 pub mod mongo;
 pub mod mssql;
 pub mod multicursor;
+pub mod params;
 pub mod plugins;
 pub mod redisdb;
 pub mod relations;

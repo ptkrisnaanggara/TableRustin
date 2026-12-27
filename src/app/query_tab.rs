@@ -11,6 +11,7 @@ use tablerustin::db::{Database, StatementOutcome};
 use tablerustin::explain;
 use tablerustin::history::QueryLog;
 use tablerustin::multicursor::{self, Caret};
+use tablerustin::params;
 use tablerustin::relations::{ForeignKey, Link};
 use tablerustin::session::{Cancel, QuerySession, RunOptions};
 use tablerustin::source::Source;
@@ -29,6 +30,23 @@ struct Completion {
     /// Char range of the word being replaced.
     start: usize,
     cursor: usize,
+}
+
+/// Statements waiting for the values of their parameters.
+struct Ask {
+    /// The text as written, for the history.
+    text: String,
+    statements: Vec<String>,
+    names: Vec<String>,
+    then: Then,
+    /// Put the cursor in this field, or the next one that takes text.
+    focus: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Then {
+    Run,
+    Explain { analyze: bool },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -55,6 +73,9 @@ pub struct QueryTab {
     cancel: Arc<Cancel>,
     /// Statements waiting for the user to confirm writes (safe mode).
     confirm: Option<Vec<String>>,
+    ask: Option<Ask>,
+    /// The values last given to parameters, by name.
+    params: BTreeMap<String, params::Value>,
     /// Selected text in the editor, if any: runs instead of the whole script.
     selection: Option<String>,
     selected_cell: Option<(usize, usize)>,
@@ -173,6 +194,8 @@ impl QueryTab {
             session: None,
             cancel: Arc::default(),
             confirm: None,
+            ask: None,
+            params: BTreeMap::new(),
             selection: None,
             selected_cell: None,
             status: None,
@@ -419,6 +442,19 @@ impl QueryTab {
             self.plan = Some(PlanView::new(self.current(), Err(e.into())));
             return;
         }
+        let then = Then::Explain { analyze };
+        if !self.ask_for_values(&stmt, std::slice::from_ref(&stmt), then) {
+            self.explain_statement(worker, db, stmt, analyze);
+        }
+    }
+
+    fn explain_statement(
+        &mut self,
+        worker: &Worker,
+        db: &Arc<Database>,
+        stmt: String,
+        analyze: bool,
+    ) {
         self.running = true;
         self.cancel = Arc::default();
         let (session, cancel, tab) = (self.session(db), self.cancel.clone(), self.id);
@@ -611,9 +647,50 @@ impl QueryTab {
             self.current()
         };
         let statements = sql::split_statements(self.kind, &text);
-        if statements.is_empty() {
+        if statements.is_empty() || self.ask_for_values(&text, &statements, Then::Run) {
             return;
         }
+        self.start(worker, db, safe_mode, &text, statements);
+    }
+
+    /// Opens the window for the parameters of `statements`, if they have any.
+    fn ask_for_values(&mut self, text: &str, statements: &[String], then: Then) -> bool {
+        // Already asking: keep what was typed.
+        if self.ask.is_some() {
+            return true;
+        }
+        let found = params::find(self.kind, statements);
+        if found.is_empty() {
+            return false;
+        }
+        for (name, kind) in &found {
+            self.params
+                .entry(name.clone())
+                .or_insert_with(|| params::Value {
+                    kind: *kind,
+                    text: String::new(),
+                });
+        }
+        self.ask = Some(Ask {
+            text: text.to_string(),
+            statements: statements.to_vec(),
+            names: found.into_iter().map(|(name, _)| name).collect(),
+            then,
+            focus: Some(0),
+        });
+        true
+    }
+
+    /// Runs statements whose parameters are filled in. `text` is what the
+    /// history keeps.
+    fn start(
+        &mut self,
+        worker: &Worker,
+        db: &Arc<Database>,
+        safe_mode: SafeMode,
+        text: &str,
+        statements: Vec<String>,
+    ) {
         self.last_run = Some(text.trim().to_string());
         let writes: Vec<&String> = statements
             .iter()
@@ -1001,7 +1078,7 @@ impl QueryTab {
     }
 
     /// Applies `f` to the selection, or to all the SQL without one.
-    fn transform(&mut self, f: fn(&str) -> String) {
+    fn transform(&mut self, f: impl Fn(&str) -> String) {
         match self.sel_range.filter(|(a, b)| a < b) {
             Some((a, b)) => {
                 let part: String = self.sql.chars().skip(a).take(b - a).collect();
@@ -1264,7 +1341,8 @@ impl QueryTab {
                         .clicked()
                         || format_key
                     {
-                        self.transform(tablerustin::format_sql);
+                        let kind = self.kind;
+                        self.transform(|s| params::format(kind, s));
                     }
                     if theme::toolbar_button(ui, Some(Icon::Bookmark), "Save…", true)
                         .on_hover_text("Save this query by name")
@@ -1459,7 +1537,9 @@ impl QueryTab {
                     Some(cur) if changed || force_complete => {
                         let mut items = complete::suggest(catalog, &self.sql, cur, force_complete);
                         let (start, prefix, qualifier) = complete::word_at(&self.sql, cur);
-                        if qualifier.is_none() && (!prefix.is_empty() || force_complete) {
+                        if params::is_name(&self.sql, start) {
+                            items.clear();
+                        } else if qualifier.is_none() && (!prefix.is_empty() || force_complete) {
                             let lower = prefix.to_lowercase();
                             let reg = super::plugins_ui::read();
                             let snippets: Vec<Item> = reg
@@ -1572,6 +1652,7 @@ impl QueryTab {
             )
             .show(ui, |ui| self.results(ui, keys));
         self.review_window(ui.ctx(), worker, db);
+        self.ask_window(ui.ctx(), worker, db, safe_mode);
         self.confirm_window(ui.ctx(), worker, db);
     }
 
@@ -1724,6 +1805,132 @@ impl QueryTab {
                 ui.add_space(6.0);
                 theme::code_block(ui, &o.sql, 200.0);
             }
+        }
+    }
+
+    fn ask_window(
+        &mut self,
+        ctx: &egui::Context,
+        worker: &Worker,
+        db: &Arc<Database>,
+        safe_mode: SafeMode,
+    ) {
+        let Some(mut ask) = self.ask.take() else {
+            return;
+        };
+        let (mut run, mut as_written, mut close) = (false, false, false);
+        let mut filled = Err(String::new());
+        let id = egui::Id::unique(("query-parameters", self.id));
+        let modal = theme::modal(ctx, id).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label(theme::title("Query Parameters", 15.0));
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical()
+                .id_salt("fields")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("parameters")
+                        .num_columns(3)
+                        .spacing([10.0, 8.0])
+                        .show(ui, |ui| {
+                            let takes_text =
+                                |params: &BTreeMap<String, params::Value>, name: &String| {
+                                    params
+                                        .get(name)
+                                        .is_none_or(|v| v.kind != params::Kind::Null)
+                                };
+                            for (i, name) in ask.names.iter().enumerate() {
+                                let last = !ask.names[i + 1..]
+                                    .iter()
+                                    .any(|n| takes_text(&self.params, n));
+                                let value = self.params.entry(name.clone()).or_default();
+                                ui.label(RichText::new(format!(":{name}")).monospace());
+                                let null = value.kind == params::Kind::Null;
+                                let hint = match value.kind {
+                                    params::Kind::Null => "NULL",
+                                    params::Kind::Sql => "1, 2, 3 or now()",
+                                    _ => "",
+                                };
+                                let field = ui.add_enabled(
+                                    !null,
+                                    egui::TextEdit::singleline(&mut value.text)
+                                        .hint_text(hint)
+                                        .desired_width(220.0),
+                                );
+                                if !null && ask.focus.is_some_and(|f| i >= f) {
+                                    ask.focus = None;
+                                    field.request_focus();
+                                }
+                                if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    if last {
+                                        run = true;
+                                    } else {
+                                        ask.focus = Some(i + 1);
+                                    }
+                                }
+                                ui.push_id(name, |ui| {
+                                    theme::segmented(
+                                        ui,
+                                        &mut value.kind,
+                                        &[
+                                            (params::Kind::Text, "Text"),
+                                            (params::Kind::Number, "Number"),
+                                            (params::Kind::Sql, "SQL"),
+                                            (params::Kind::Null, "NULL"),
+                                        ],
+                                    );
+                                });
+                                ui.end_row();
+                            }
+                        });
+                });
+            filled = ask
+                .statements
+                .iter()
+                .map(|s| params::fill(self.kind, s, &self.params))
+                .collect::<Result<Vec<_>, _>>();
+            ui.add_space(10.0);
+            match &filled {
+                Ok(statements) => theme::code_block(ui, &statements.join(";\n"), 180.0),
+                Err(e) => {
+                    ui.label(RichText::new(e).color(theme::secondary(ui)));
+                }
+            }
+            theme::dialog_buttons(ui, |ui| {
+                run |= theme::primary_button(ui, "Run", filled.is_ok()).clicked();
+                close = theme::button(ui, "Cancel", true).clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    as_written = theme::toolbar_button(ui, None, "Run as Written", true)
+                        .on_hover_text("Changes nothing, for SQL where :name is not a parameter")
+                        .clicked();
+                });
+            });
+        });
+        if close || modal.should_close() {
+            return;
+        }
+        let statements = match filled {
+            _ if as_written => ask.statements,
+            // Split again: a value given as SQL may hold more statements,
+            // which safe mode has to see one by one.
+            Ok(s) if run => s
+                .iter()
+                .flat_map(|s| sql::split_statements(self.kind, s))
+                .collect(),
+            _ => {
+                self.ask = Some(ask);
+                return;
+            }
+        };
+        match ask.then {
+            Then::Run => self.start(worker, db, safe_mode, &ask.text, statements),
+            Then::Explain { analyze } => match <[String; 1]>::try_from(statements) {
+                Ok([stmt]) => self.explain_statement(worker, db, stmt, analyze),
+                Err(all) => {
+                    let e = "The values make this more than one statement.";
+                    self.plan = Some(PlanView::new(all.join(";\n"), Err(e.into())));
+                }
+            },
         }
     }
 
@@ -2097,6 +2304,17 @@ mod tests {
         width: f32,
         events: Vec<egui::Event>,
     ) {
+        frame_in(tab, worker, db, SafeMode::Off, width, events);
+    }
+
+    fn frame_in(
+        tab: &mut QueryTab,
+        worker: &Worker,
+        db: &Arc<Database>,
+        safe_mode: SafeMode,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) {
         let catalog = Catalog {
             tables: vec![(None, "customers".into())],
             ..Default::default()
@@ -2111,16 +2329,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = worker.context().run_ui(input, |ui| {
-            tab.ui(
-                ui,
-                worker,
-                db,
-                SafeMode::Off,
-                &catalog,
-                &mut log,
-                "test",
-                &[],
-            )
+            tab.ui(ui, worker, db, safe_mode, &catalog, &mut log, "test", &[])
         });
         out.textures_delta.clear();
     }
@@ -2198,5 +2407,97 @@ mod tests {
         assert!(!q.unsaved_text());
         // Text the app opened is not the user's to lose.
         assert!(!QueryTab::new(2, 2, DbKind::Sqlite, "SELECT 2".into()).unsaved_text());
+    }
+
+    fn enter() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]
+    }
+
+    /// The statements the worker answers a run of.
+    fn answer(tab: &mut QueryTab, worker: &Worker) -> Vec<String> {
+        let wait = std::time::Duration::from_secs(20);
+        let Ok(Event::QueryFinished { outcomes, .. }) = worker.rx.recv_timeout(wait) else {
+            panic!("the query did not finish");
+        };
+        assert!(outcomes.iter().all(|o| o.result.is_ok()));
+        let sent = outcomes.iter().map(|o| o.sql.clone()).collect();
+        tab.on_finished(outcomes, worker);
+        sent
+    }
+
+    #[test]
+    fn parameters_are_asked_for_and_filled_in() {
+        let sql = "SELECT :a, :b";
+        let (mut tab, worker, db) = tab_with_focus(sql);
+        tab.run(&worker, &db, SafeMode::Off, true);
+        assert!(tab.ask.is_some() && !tab.running);
+        for _ in 0..2 {
+            frame(&mut tab, &worker, &db, 900.0, Vec::new());
+        }
+        let text = |t: &str| vec![egui::Event::Text(t.into())];
+        frame(&mut tab, &worker, &db, 900.0, text("it's"));
+        // Enter goes on to the next field, and runs from the last.
+        frame(&mut tab, &worker, &db, 900.0, enter());
+        assert!(tab.ask.is_some() && !tab.running);
+        frame(&mut tab, &worker, &db, 900.0, text(":a"));
+        frame(&mut tab, &worker, &db, 900.0, enter());
+        assert!(tab.ask.is_none() && tab.running);
+        assert_eq!(answer(&mut tab, &worker), ["SELECT 'it''s', ':a'"]);
+        // The history keeps the query as written, and the tab the values.
+        assert_eq!(tab.last_run.as_deref(), Some(sql));
+        assert_eq!(tab.params["a"].text, "it's");
+        assert_eq!(tab.sql, sql);
+    }
+
+    #[test]
+    fn escape_cancels_the_parameters() {
+        let (mut tab, worker, db) = tab_with_focus("SELECT :a");
+        tab.run(&worker, &db, SafeMode::Off, true);
+        for _ in 0..2 {
+            frame(&mut tab, &worker, &db, 900.0, Vec::new());
+        }
+        for _ in 0..3 {
+            frame(&mut tab, &worker, &db, 900.0, escape());
+        }
+        assert!(tab.ask.is_none() && !tab.running);
+        assert_eq!(tab.last_run, None);
+    }
+
+    /// Runs with `:a` given as SQL text, by Enter in its field.
+    fn run_with(sql: &str, value: &str, safe_mode: SafeMode, explain: bool) -> QueryTab {
+        let (mut tab, worker, db) = tab_with_focus(sql);
+        let kind = params::Kind::Sql;
+        let text = value.to_string();
+        tab.params.insert("a".into(), params::Value { kind, text });
+        if explain {
+            tab.explain(&worker, &db, false);
+        } else {
+            tab.run(&worker, &db, safe_mode, true);
+        }
+        for events in [Vec::new(), Vec::new(), enter()] {
+            frame_in(&mut tab, &worker, &db, safe_mode, 900.0, events);
+        }
+        assert!(tab.ask.is_none());
+        tab
+    }
+
+    #[test]
+    fn safe_mode_sees_the_values() {
+        let value = "1; DELETE FROM t";
+        let tab = run_with("SELECT :a", value, SafeMode::ReadOnly, false);
+        assert!(!tab.running);
+        assert!(tab.outcomes[0].result.is_err());
+        let tab = run_with("SELECT :a", value, SafeMode::ConfirmWrites, false);
+        assert!(!tab.running);
+        assert_eq!(tab.confirm.as_ref().unwrap().len(), 2);
+        // Explaining runs nothing that was slipped in either.
+        let tab = run_with("SELECT :a", value, SafeMode::Off, true);
+        assert!(!tab.running && tab.plan.is_some());
     }
 }
