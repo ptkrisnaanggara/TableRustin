@@ -183,9 +183,9 @@ macro_rules! fetch_raw {
 }
 
 /// Runs statements one by one on a single connection, stopping at the
-/// first error.
+/// first error. Without `$keep` the connection is closed afterwards.
 macro_rules! run_script_on {
-    ($pool:expr, $stmts:expr, $decode:path) => {{
+    ($pool:expr, $stmts:expr, $decode:path, $keep:expr) => {{
         let mut out: Vec<StatementOutcome> = Vec::new();
         match $pool.acquire().await {
             Err(e) => out.push(StatementOutcome {
@@ -201,6 +201,9 @@ macro_rules! run_script_on {
                     if failed {
                         break;
                     }
+                }
+                if !$keep {
+                    drop(conn.detach());
                 }
             }
         }
@@ -235,7 +238,12 @@ macro_rules! transaction_on {
                 }
             }
         }
-        fetch_raw!(&mut *conn, "COMMIT", $decode)?;
+        if let Err(e) = fetch_raw!(&mut *conn, "COMMIT", $decode) {
+            // SQLite keeps the transaction open when a deferred foreign key
+            // makes the COMMIT fail.
+            let _ = fetch_raw!(&mut *conn, "ROLLBACK", $decode);
+            bail!("{}\n\nNothing was changed.", error_text(&e));
+        }
         Ok(affected)
     }};
 }
@@ -806,9 +814,10 @@ impl Database {
     /// Runs statements in order on one connection and reports each.
     pub async fn run_script(&self, statements: Vec<String>) -> Vec<StatementOutcome> {
         match &self.pool {
-            Pool::Postgres(p) => run_script_on!(p, statements, decode_pg),
-            Pool::MySql(p) => run_script_on!(p, statements, decode_mysql),
-            Pool::Sqlite(p) => run_script_on!(p, statements, decode_sqlite),
+            Pool::Postgres(p) => run_script_on!(p, statements, decode_pg, true),
+            // What a script SETs, such as FOREIGN_KEY_CHECKS, ends with it.
+            Pool::MySql(p) => run_script_on!(p, statements, decode_mysql, false),
+            Pool::Sqlite(p) => run_script_on!(p, statements, decode_sqlite, true),
             Pool::DuckDb(d) => d.run_script(statements).await,
             Pool::LibSql(l) => l.run_script(statements).await,
             Pool::D1(d) => d.run_script(statements).await,
@@ -821,6 +830,23 @@ impl Database {
     /// Runs statements atomically and returns the rows affected in total.
     pub async fn run_transaction(&self, statements: Vec<String>) -> Result<u64> {
         self.transaction(statements, false).await
+    }
+
+    /// Like [`Database::run_transaction`], for a script that puts whole
+    /// tables back: SQLite does not enforce foreign keys meanwhile, as the
+    /// script may drop or fill a table before the one it refers to.
+    pub async fn run_restore(&self, statements: Vec<String>) -> Result<u64> {
+        if !matches!(self.pool, Pool::Sqlite(_)) {
+            return self.run_transaction(statements).await;
+        }
+        // The setting cannot be changed inside a transaction.
+        let before = self.run("PRAGMA foreign_keys").await?;
+        self.run("PRAGMA foreign_keys = OFF").await?;
+        let result = self.run_transaction(statements).await;
+        if before.cell(0, 0) == Some("1") {
+            self.run("PRAGMA foreign_keys = ON").await?;
+        }
+        result
     }
 
     /// Like [`Database::run_transaction`], for changes made in the grid:
@@ -891,12 +917,12 @@ impl Database {
             // not let anyone read.
             DbKind::Sqlite if self.engine == Engine::CloudflareD1 => {
                 "SELECT NULL, name, type FROM sqlite_master \
-                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+                 WHERE type IN ('table', 'view') AND substr(name, 1, 7) <> 'sqlite_' \
                  AND substr(name, 1, 4) <> '_cf_' ORDER BY name"
             }
             DbKind::Sqlite => {
                 "SELECT NULL, name, type FROM sqlite_master \
-                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                 WHERE type IN ('table', 'view') AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name"
             }
             DbKind::MsSql => {
                 // Without the objects SQL Server ships (spt_values and co.).
@@ -1259,7 +1285,7 @@ impl Database {
             }
             DbKind::Sqlite => {
                 "SELECT NULL, m.name, p.name FROM sqlite_master m, pragma_table_info(m.name) p \
-                 WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' \
+                 WHERE m.type IN ('table', 'view') AND substr(m.name, 1, 7) <> 'sqlite_' \
                  ORDER BY m.name, p.cid"
             }
             DbKind::MsSql => {

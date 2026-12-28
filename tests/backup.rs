@@ -1023,3 +1023,133 @@ async fn contains_finds_wildcard_characters() {
         db.close().await;
     }
 }
+
+/// Backs up a database made by `ddl`, restores it over itself and into
+/// `other`, and expects `queries` to answer the same.
+async fn comes_back(cfg: &ConnectionConfig, other: &ConnectionConfig, ddl: &str, queries: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("b.sql.gz");
+    let db = Database::connect(cfg).await.unwrap();
+    run_all(&db, ddl).await;
+    let mut before = Vec::new();
+    for q in queries {
+        before.push(all_rows(&db, q).await);
+    }
+    backup_to_file(&db, cfg, BackupFormat::Sql, &file)
+        .await
+        .unwrap();
+    for to in [cfg, other] {
+        let db = Database::connect(to).await.unwrap();
+        restore_file(&db, to, &file).await.unwrap();
+        for (q, rows) in queries.iter().zip(&before) {
+            assert_eq!(&all_rows(&db, q).await, rows, "{q}");
+        }
+        db.close().await;
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_tables_in_any_order_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let ddl = "PRAGMA foreign_keys = OFF;
+        CREATE TABLE child (id INTEGER PRIMARY KEY, p INT REFERENCES Parent(id) ON DELETE CASCADE);
+        CREATE TABLE parent (id INTEGER PRIMARY KEY, up INT REFERENCES child(id));
+        INSERT INTO parent VALUES (1, 10), (2, NULL);
+        INSERT INTO child VALUES (10, 1), (11, 2), (12, 99);
+        CREATE TABLE sqlite3_notes (x);
+        INSERT INTO sqlite3_notes VALUES (1);
+        CREATE VIEW v AS SELECT id FROM parent -- all of them
+        ;
+        CREATE VIEW w AS SELECT * FROM v;
+        CREATE VIRTUAL TABLE words USING fts5(body);
+        INSERT INTO words VALUES ('hello world');
+        PRAGMA foreign_keys = ON;";
+    let queries = [
+        "SELECT * FROM child",
+        "SELECT * FROM parent",
+        "SELECT * FROM sqlite3_notes",
+        "SELECT * FROM w",
+        "SELECT * FROM words WHERE words MATCH 'hello'",
+        "PRAGMA foreign_keys",
+    ];
+    let (a, b) = (dir.path().join("a.sqlite"), dir.path().join("b.sqlite"));
+    std::fs::write(&a, b"").unwrap();
+    comes_back(&sqlite(&a), &sqlite(&b), ddl, &queries).await;
+    let db = Database::connect(&sqlite(&a)).await.unwrap();
+    let tables = db.tables().await.unwrap();
+    assert!(tables.iter().any(|t| t.name == "sqlite3_notes"));
+}
+
+#[tokio::test]
+async fn sqlite_shell_dumps_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = sqlite(&dir.path().join("a.sqlite"));
+    let file = dir.path().join("dump.sql");
+    let dump = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n\
+                CREATE TABLE c(p INT REFERENCES p(id));\nINSERT INTO c VALUES(1);\n\
+                CREATE TABLE p(id INTEGER PRIMARY KEY);\nINSERT INTO p VALUES(1);\nCOMMIT;\n";
+    std::fs::write(&file, dump).unwrap();
+    let db = Database::connect(&cfg).await.unwrap();
+    restore_file(&db, &cfg, &file).await.unwrap();
+    assert_eq!(all_rows(&db, "SELECT * FROM c, p").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_commit_leaves_no_transaction_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::connect(&sqlite(&dir.path().join("a.sqlite")))
+        .await
+        .unwrap();
+    run_all(
+        &db,
+        "CREATE TABLE p (id INTEGER PRIMARY KEY);
+         CREATE TABLE c (p INT REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .await;
+    let insert = |n: i32| vec![format!("INSERT INTO c VALUES ({n})")];
+    let e = db.run_edits(insert(9)).await.unwrap_err().to_string();
+    assert!(e.contains("Nothing was changed"), "{e}");
+    assert!(all_rows(&db, "SELECT * FROM c").await.is_empty());
+    run_all(&db, "INSERT INTO p VALUES (1)").await;
+    db.run_edits(insert(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn mysql_views_and_zeros_survive() {
+    let Some(cfg) = server("TABLERUSTIN_TEST_MYSQL", DbKind::MySql) else {
+        return;
+    };
+    let a = scratch(&cfg, "tr_zeros").await;
+    let b = scratch(&cfg, "tr_zeros_copy").await;
+    let ddl = "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, d DATE);
+        SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO';
+        INSERT INTO t VALUES (1, NULL), (0, '0000-00-00');
+        CREATE VIEW z AS SELECT id FROM t;
+        CREATE VIEW m AS SELECT t.id FROM (t JOIN z b ON b.id = t.id);
+        CREATE VIEW a AS SELECT z.id, 'm' AS m FROM z JOIN m ON m.id = z.id;";
+    let queries = ["SELECT * FROM t ORDER BY id", "SELECT * FROM a ORDER BY id"];
+    comes_back(&a, &b, ddl, &queries).await;
+
+    // What a script sets does not outlive it, even if it fails.
+    let db = Database::connect(&a).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.sql");
+    std::fs::write(&bad, "SET FOREIGN_KEY_CHECKS = 0; SELECT * FROM nope;").unwrap();
+    assert!(restore_file(&db, &a, &bad).await.is_err());
+    let rows = all_rows(&db, "SELECT @@foreign_key_checks").await;
+    assert_eq!(rows[0][0].as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn postgres_sequences_keep_their_limits() {
+    let Some(cfg) = server("TABLERUSTIN_TEST_PG", DbKind::Postgres) else {
+        return;
+    };
+    let a = scratch(&cfg, "tr_sequences").await;
+    let b = scratch(&cfg, "tr_sequences_copy").await;
+    let ddl = "CREATE SEQUENCE s MINVALUE 5 MAXVALUE 7 CYCLE; SELECT nextval('s');
+        CREATE SEQUENCE down INCREMENT -1; CREATE SEQUENCE small AS smallint;";
+    let queries = ["SELECT * FROM pg_sequences ORDER BY sequencename"];
+    comes_back(&a, &b, ddl, &queries).await;
+}

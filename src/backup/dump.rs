@@ -10,6 +10,7 @@
 //!   the database file (`VACUUM INTO`) for SQLite. These keep everything
 //!   the engine knows about (types, functions, permissions...).
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,6 +20,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
+use super::pg::in_order;
 use crate::config::{ConnectionConfig, DbKind, SslMode};
 use crate::db::Database;
 use crate::sql::{quote_ident, quote_literal, TableRef};
@@ -271,12 +273,15 @@ pub async fn current_database(db: &Database) -> Result<String> {
 
 pub(super) type Out<'a> = &'a mut (dyn Write + Send);
 
+/// The first line of every SQL backup.
+pub(super) const HEADER: &str = "-- TableRustin backup";
+
 /// Writes a SQL script that recreates the database `db` is connected to.
 pub async fn write_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
     let name = current_database(db).await.unwrap_or_default();
     writeln!(
         out,
-        "-- TableRustin backup\n-- Engine: {}\n-- Database: {name}\n-- Created: {}\n",
+        "{HEADER}\n-- Engine: {}\n-- Database: {name}\n-- Created: {}\n",
         db.engine.label(),
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
     )?;
@@ -297,7 +302,10 @@ fn statement(sql: &str) -> String {
     while let Some(rest) = s.strip_suffix(';') {
         s = rest.trim_end();
     }
-    format!("{s};")
+    // A comment at the end would swallow the semicolon.
+    let last = s.lines().last().unwrap_or_default();
+    let end = if last.contains("--") { "\n;" } else { ";" };
+    format!("{s}{end}")
 }
 
 async fn duck_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
@@ -662,19 +670,40 @@ async fn sqlite_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
     let objects = db
         .run(&format!(
             "SELECT type, name, sql FROM sqlite_master \
-             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'{d1} ORDER BY rowid"
+             WHERE sql IS NOT NULL AND substr(name, 1, 7) <> 'sqlite_'{d1} ORDER BY rowid"
         ))
         .await?;
-    for r in objects
+    // Each table after those it refers to: LibSQL and D1 enforce foreign keys
+    // while the script runs.
+    let mut needs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for r in db
+        .run(
+            "SELECT m.name, p.name FROM sqlite_master m, pragma_foreign_key_list(m.name) f \
+             JOIN sqlite_master p ON p.type = 'table' AND lower(p.name) = lower(f.\"table\") \
+             WHERE m.type = 'table' AND substr(m.name, 1, 4) <> '_cf_'",
+        )
+        .await?
+        .rows
+    {
+        if let [Some(table), Some(parent)] = r.as_slice() {
+            needs.entry(table.clone()).or_default().push(parent.clone());
+        }
+    }
+    let tables: Vec<_> = objects
         .rows
         .iter()
         .filter(|r| r[0].as_deref() == Some("table"))
-    {
+        .collect();
+    let names: Vec<&str> = tables
+        .iter()
+        .map(|r| r[1].as_deref().unwrap_or_default())
+        .collect();
+    for r in in_order(&names, &needs).into_iter().map(|i| tables[i]) {
         let name = r[1].clone().unwrap_or_default();
         let table = TableRef::new(None, &name);
         writeln!(out, "-- Table {name}")?;
         writeln!(out, "DROP TABLE IF EXISTS {};", quote_ident(k, &name))?;
-        writeln!(out, "{};", r[2].clone().unwrap_or_default())?;
+        writeln!(out, "{}", statement(r[2].as_deref().unwrap_or_default()))?;
         insert_rows(db, &table, out, &mut stats).await?;
         writeln!(out)?;
         stats.tables += 1;
@@ -694,7 +723,7 @@ async fn sqlite_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
             _ => "INDEX",
         };
         writeln!(out, "DROP {what} IF EXISTS {};", quote_ident(k, &name))?;
-        writeln!(out, "{};", r[2].clone().unwrap_or_default())?;
+        writeln!(out, "{}", statement(r[2].as_deref().unwrap_or_default()))?;
     }
     Ok(stats)
 }
@@ -702,7 +731,18 @@ async fn sqlite_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
 async fn mysql_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
     let k = DbKind::MySql;
     let mut stats = DumpStats::default();
-    writeln!(out, "SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;\n")?;
+    writeln!(out, "SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;")?;
+    if db.engine != crate::config::Engine::SingleStore {
+        // Rows may hold what a new row may not: zero dates, and a 0 in an
+        // AUTO_INCREMENT column, which would become the next number.
+        // TIMESTAMPs are read in UTC.
+        writeln!(
+            out,
+            "SET time_zone = '+00:00';\nSET sql_mode = CONCAT(REPLACE(REPLACE(@@sql_mode, \
+             'NO_ZERO_IN_DATE', ''), 'NO_ZERO_DATE', ''), ',NO_AUTO_VALUE_ON_ZERO');"
+        )?;
+    }
+    writeln!(out)?;
     let tables = db.tables().await?;
     for t in tables.iter().filter(|t| !t.is_view) {
         let table = t.table_ref();
@@ -717,17 +757,40 @@ async fn mysql_sql(db: &Database, out: Out<'_>) -> Result<DumpStats> {
         writeln!(out)?;
         stats.tables += 1;
     }
+    let mut views = Vec::new();
     for t in tables.iter().filter(|t| t.is_view) {
-        let table = t.table_ref();
         let rs = db
-            .run(&format!("SHOW CREATE VIEW {}", table.qualified(k)))
+            .run(&format!("SHOW CREATE VIEW {}", t.table_ref().qualified(k)))
             .await?;
         let ddl = strip_definer(rs.cell(0, 1).unwrap_or_default());
-        writeln!(out, "DROP VIEW IF EXISTS {};", table.qualified(k))?;
+        views.push((t.name.as_str(), ddl));
+    }
+    // Each view after the ones it reads.
+    let names: Vec<&str> = views.iter().map(|(name, _)| *name).collect();
+    let needs = views
+        .iter()
+        .map(|(name, ddl)| {
+            let read = names.iter().filter(|n| reads(ddl, n));
+            (name.to_string(), read.map(|n| n.to_string()).collect())
+        })
+        .collect();
+    for i in in_order(&names, &needs) {
+        let (name, ddl) = &views[i];
+        writeln!(out, "DROP VIEW IF EXISTS {};", quote_ident(k, name))?;
         writeln!(out, "{ddl};")?;
     }
     writeln!(out, "\nSET FOREIGN_KEY_CHECKS = 1;")?;
     Ok(stats)
+}
+
+/// Whether a view, as SHOW CREATE VIEW writes it, reads `name`. MySQL has a
+/// catalog of this only since version 8, and MariaDB has none.
+fn reads(ddl: &str, name: &str) -> bool {
+    let quoted = quote_ident(DbKind::MySql, name);
+    ddl.match_indices(&quoted).any(|(at, _)| {
+        let before = ddl[..at].trim_end_matches('(');
+        before.ends_with("from ") || before.ends_with("join ")
+    })
 }
 
 /// Removes `DEFINER=`user`@`host`` so a view restores under any account.

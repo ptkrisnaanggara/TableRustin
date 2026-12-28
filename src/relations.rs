@@ -138,7 +138,7 @@ impl Database {
                  COALESCE(f.\"to\", (SELECT p.name FROM pragma_table_info(f.\"table\") p \
                    WHERE p.pk = f.seq + 1)) \
                  FROM sqlite_master m, pragma_foreign_key_list(m.name) f \
-                 WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' \
+                 WHERE m.type = 'table' AND substr(m.name, 1, 7) <> 'sqlite_' \
                  AND substr(m.name, 1, 4) <> '_cf_' \
                  ORDER BY m.name, f.id, f.seq"
             }
@@ -233,7 +233,7 @@ impl Database {
             DbKind::Sqlite => {
                 "SELECT NULL, m.name, p.name, p.type, p.pk > 0 \
                  FROM sqlite_master m, pragma_table_info(m.name) p \
-                 WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' \
+                 WHERE m.type = 'table' AND substr(m.name, 1, 7) <> 'sqlite_' \
                  AND substr(m.name, 1, 4) <> '_cf_' ORDER BY m.name, p.cid"
             }
             DbKind::DuckDb => {

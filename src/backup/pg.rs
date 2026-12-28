@@ -318,7 +318,7 @@ async fn views(db: &Database) -> Result<Vec<Object>> {
 }
 
 /// The positions of `ids`, each after those it `needs`.
-fn in_order(ids: &[&str], needs: &BTreeMap<String, Vec<String>>) -> Vec<usize> {
+pub(super) fn in_order(ids: &[&str], needs: &BTreeMap<String, Vec<String>>) -> Vec<usize> {
     let mut out = Vec::new();
     let mut done: BTreeSet<usize> = BTreeSet::new();
     while out.len() < ids.len() {
@@ -464,7 +464,8 @@ pub async fn write(db: &Database, out: Out<'_>) -> Result<DumpStats> {
         db,
         &format!(
             "SELECT schemaname, sequencename, format_type(data_type::oid, NULL), start_value, \
-             increment_by, last_value FROM pg_sequences WHERE {} AND {own_sequence} ORDER BY 1, 2",
+             increment_by, last_value, min_value, max_value, cycle::text FROM pg_sequences \
+             WHERE {} AND {own_sequence} ORDER BY 1, 2",
             not_system("schemaname")
         ),
     )
@@ -524,13 +525,16 @@ pub async fn write(db: &Database, out: Out<'_>) -> Result<DumpStats> {
     }
     write_functions(&mut *out, 0)?;
     for r in &sequences {
+        let cycle = if r[8] == "true" { " CYCLE" } else { "" };
         writeln!(
             out,
-            "CREATE SEQUENCE {} AS {} START WITH {} INCREMENT BY {};",
+            "CREATE SEQUENCE {} AS {} START WITH {} INCREMENT BY {} MINVALUE {} MAXVALUE {}{cycle};",
             qualified(&r[0], &r[1]),
             r[2],
             r[3],
             r[4],
+            r[6],
+            r[7],
         )?;
     }
 

@@ -96,10 +96,12 @@ fn read_bytes(path: &Path, gzip: bool) -> Result<Vec<u8>> {
 
 /// psql meta-commands and COPY ... FROM stdin need psql itself.
 fn needs_psql(script: &str) -> bool {
-    script.lines().any(|l| {
-        let t = l.trim_start();
-        t.starts_with('\\') || (t.starts_with("COPY ") && t.trim_end().ends_with("FROM stdin;"))
-    })
+    // In our own backups such a line is part of a value.
+    !script.starts_with(dump::HEADER)
+        && script.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with('\\') || (t.starts_with("COPY ") && t.trim_end().ends_with("FROM stdin;"))
+        })
 }
 
 fn is_mysqldump(script: &str) -> bool {
@@ -186,6 +188,7 @@ pub async fn run_builtin(db: &Database, script: &str) -> Result<RestoreReport> {
     let statements: Vec<String> = crate::sql::split_statements(db.kind, script)
         .into_iter()
         .filter(|s| !crate::sql::strip_comments(s).trim().is_empty())
+        .filter(|s| !ends_our_transaction(db.kind, s))
         .collect();
     let n = statements.len();
     if n == 0 {
@@ -193,6 +196,12 @@ pub async fn run_builtin(db: &Database, script: &str) -> Result<RestoreReport> {
     }
     match db.kind {
         DbKind::Redis | DbKind::MongoDb => bail!("Restore is not available for this database."),
+        // The sqlite3 shell's .dump turns foreign keys off as well.
+        DbKind::Sqlite
+            if script.starts_with(dump::HEADER) || statements.iter().any(|s| is_keys_off(s)) =>
+        {
+            db.run_restore(statements).await?;
+        }
         DbKind::Postgres | DbKind::Sqlite | DbKind::DuckDb | DbKind::MsSql => {
             db.run_transaction(statements).await?;
         }
@@ -216,6 +225,24 @@ pub async fn run_builtin(db: &Database, script: &str) -> Result<RestoreReport> {
         statements: n,
         tool: None,
     })
+}
+
+/// Whether a statement is the BEGIN or COMMIT of a script such as sqlite3's
+/// `.dump`: these engines refuse a transaction inside the restore's own.
+fn ends_our_transaction(kind: DbKind, stmt: &str) -> bool {
+    matches!(kind, DbKind::Sqlite | DbKind::DuckDb)
+        && matches!(
+            crate::sql::first_keyword(stmt).as_str(),
+            "BEGIN" | "COMMIT" | "END"
+        )
+}
+
+/// Whether a statement is `PRAGMA foreign_keys=OFF`.
+fn is_keys_off(stmt: &str) -> bool {
+    let text: String = crate::sql::strip_comments(stmt)
+        .split_whitespace()
+        .collect();
+    text.eq_ignore_ascii_case("PRAGMAforeign_keys=OFF")
 }
 
 fn short(sql: &str) -> String {
@@ -364,6 +391,14 @@ pub fn tempfile_in_cache(name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_of_a_backup_do_not_need_psql() {
+        assert!(needs_psql("\\connect shop\nSELECT 1;"));
+        assert!(needs_psql("COPY t (a) FROM stdin;\n1\n\\.\n"));
+        let ours = format!("{}\nINSERT INTO t VALUES ('a\n\\b');", dump::HEADER);
+        assert!(!needs_psql(&ours));
+    }
 
     #[test]
     fn spots_psql_only_scripts() {

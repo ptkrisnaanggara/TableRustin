@@ -271,6 +271,30 @@ async fn d1_through_database() {
         .collect();
     // D1's own _cf_KV table is left out.
     assert_eq!(tables, ["a", "v"]);
+    // D1 enforces foreign keys during a restore, so a table must come after
+    // the one it refers to, whichever was made first.
+    db.run("CREATE TABLE child (p INTEGER REFERENCES parent(id) ON DELETE CASCADE)")
+        .await
+        .unwrap();
+    db.run("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        .await
+        .unwrap();
+    db.run_transaction(vec![
+        "INSERT INTO parent VALUES (1)".into(),
+        "INSERT INTO child VALUES (1)".into(),
+    ])
+    .await
+    .unwrap();
+    let mut script = Vec::new();
+    tablerustin::backup::dump::write_sql(&db, &mut script)
+        .await
+        .unwrap();
+    let script = String::from_utf8(script).unwrap();
+    tablerustin::backup::restore::run_builtin(&db, &script)
+        .await
+        .unwrap();
+    let rs = db.run("SELECT p FROM child").await.unwrap();
+    assert_eq!(rs.cell(0, 0), Some("1"));
     let (names, current) = db.databases().await.unwrap();
     assert_eq!(
         (names, current.as_str()),
