@@ -81,7 +81,7 @@ fn places(db: DbKind, c: &[char]) -> Vec<Place> {
         let next = c.get(i + 1).copied();
         if ch.is_whitespace() {
             i += 1;
-        } else if (ch == '-' && next == Some('-')) || (ch == '#' && db == DbKind::MySql) {
+        } else if sql::line_comment(db, c, i) {
             while i < c.len() && c[i] != '\n' {
                 i += 1;
             }
@@ -92,9 +92,7 @@ fn places(db: DbKind, c: &[char]) -> Vec<Place> {
             .flatten()
         {
             i = end;
-        } else if matches!(ch, '\'' | '"' | '`')
-            || (ch == '[' && matches!(db, DbKind::MsSql | DbKind::Sqlite))
-        {
+        } else if opens_quote(db, ch) {
             i = quote_end(db, c, i);
             last_word.clear();
         } else if is_word(ch) {
@@ -127,8 +125,13 @@ fn places(db: DbKind, c: &[char]) -> Vec<Place> {
     out
 }
 
+/// Whether a string or quoted name starts with `ch`.
+pub(crate) fn opens_quote(db: DbKind, ch: char) -> bool {
+    matches!(ch, '\'' | '"' | '`') || (ch == '[' && matches!(db, DbKind::MsSql | DbKind::Sqlite))
+}
+
 /// The index just past the string or quoted name that opens at `at`.
-fn quote_end(db: DbKind, c: &[char], at: usize) -> usize {
+pub(crate) fn quote_end(db: DbKind, c: &[char], at: usize) -> usize {
     let close = if c[at] == '[' { ']' } else { c[at] };
     // SQLite has no way to write a `]` inside `[...]`.
     let doubles = close != ']' || db == DbKind::MsSql;
@@ -206,7 +209,76 @@ pub fn format(db: DbKind, text: &str) -> String {
         from = p.start;
     }
     spaced.extend(&chars[from..]);
-    crate::format_sql(&spaced)
+    let (masked, texts) = mask(db, &spaced);
+    unmask(&crate::format_sql(&masked), &texts).unwrap_or_else(|| text.to_string())
+}
+
+/// Starts and ends the number in a stand-in of [`mask`].
+const MARK: char = '\u{E000}';
+
+/// Puts a quoted name in place of every string and quoted name: the
+/// formatter does not know what each database quotes, and would rewrite the
+/// text inside `[Order Details]`, `$$ ... $$` or after `'C:\'`.
+fn mask(db: DbKind, text: &str) -> (String, Vec<String>) {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut texts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        let start = i;
+        if sql::line_comment(db, &c, i) {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+            i = sql::comment_end(db, &c, i);
+        } else {
+            // The letter of N'...', E'...', X'...' and the like belongs to it.
+            let letter = c[i].is_ascii_alphabetic() && c.get(i + 1) == Some(&'\'');
+            let at = i + usize::from(letter);
+            let end = if c[at] == '$' && sql::dollar_quotes(db) {
+                sql::dollar_quote_end(&c, at)
+            } else {
+                opens_quote(db, c[at]).then(|| quote_end(db, &c, at))
+            };
+            if let Some(end) = end {
+                // As long as the text, which decides where lines break.
+                let head = format!("{MARK}{}{MARK}", texts.len());
+                let width = (end - i).saturating_sub(2);
+                out.push_str(&format!("\"{head:x<width$}\""));
+                texts.push(c[i..end].iter().collect());
+                i = end;
+                continue;
+            }
+            // A word as a whole, so that its last letter is not taken for one.
+            i += 1;
+            while is_word(c[start]) && i < c.len() && is_word(c[i]) {
+                i += 1;
+            }
+        }
+        out.extend(&c[start..i]);
+    }
+    (out, texts)
+}
+
+/// Puts the texts back. `None` if the formatter did not leave each stand-in
+/// in its place, as may happen with something that is no SQL.
+fn unmask(text: &str, texts: &[String]) -> Option<String> {
+    let open = format!("\"{MARK}");
+    let mut parts = text.split(open.as_str());
+    let mut out = parts.next()?.to_string();
+    let mut left = texts.iter().enumerate();
+    for part in parts {
+        let (number, rest) = part.split_once(MARK)?;
+        let (_, rest) = rest.split_once('"')?;
+        let (i, original) = left.next()?;
+        if number != i.to_string() {
+            return None;
+        }
+        out.push_str(original);
+        out.push_str(rest);
+    }
+    left.next().is_none().then_some(out)
 }
 
 /// Whether the word that starts at char `start` is a parameter's name, for
@@ -313,6 +385,31 @@ mod tests {
         assert!(!is_name("a::te", 3));
         assert!(!is_name("cu", 0));
         assert!(!is_name("src:cu", 4));
+    }
+
+    #[test]
+    fn formatting_keeps_quoted_text() {
+        for (db, parts) in [
+            (
+                DbKind::MsSql,
+                &["[Order  Details]", "[from]", "N'a  b'", "[a]]  b]"][..],
+            ),
+            (DbKind::Sqlite, &["[a  b]", "x'00ff'", "`c  d`"]),
+            (
+                DbKind::Postgres,
+                &[r"'C:\'", "'c  d'", "$$a  select$$", r"E'\'  x'", "\"A  b\""],
+            ),
+            (DbKind::MySql, &[r"'it\'s  a'", r#""b\"  c""#]),
+        ] {
+            let text = format!("select {} from t", parts.join(", "));
+            let s = format(db, &text);
+            assert!(s.starts_with("SELECT\n"), "{s}");
+            for part in parts {
+                assert!(s.contains(part), "{part}: {s}");
+            }
+        }
+        let s = format(DbKind::MySql, "select a # it's\nfrom t where b='x  y'");
+        assert!(s.contains("# it's\n") && s.contains("'x  y'"), "{s}");
     }
 
     #[test]

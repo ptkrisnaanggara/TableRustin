@@ -469,6 +469,30 @@ pub fn typed_edit_sql(
 /// comment only in MySQL; PostgreSQL uses it as an operator. MySQL scripts
 /// may choose another end mark with the client's `DELIMITER` command.
 pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
+    split_pieces(kind, script)
+        .into_iter()
+        .filter(|p| p.is_statement())
+        .map(|p| p.text.trim().to_string())
+        .collect()
+}
+
+/// The text between two end marks of a script.
+pub(crate) struct Piece {
+    pub text: String,
+    /// Where it starts and ends in the script, as char indices.
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Piece {
+    /// Whether it holds more than blanks and comments.
+    pub fn is_statement(&self) -> bool {
+        !strip_comments(&self.text).trim().is_empty()
+    }
+}
+
+/// [`split_statements`], with the places in the script.
+pub(crate) fn split_pieces(kind: DbKind, script: &str) -> Vec<Piece> {
     let chars: Vec<char> = script.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -483,8 +507,7 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
         let next = chars.get(i + 1).copied();
         if let Some(m) = &mark {
             if chars[i..].starts_with(m) {
-                push_statement(&mut out, &cur);
-                cur.clear();
+                push_piece(&mut out, &mut cur, i);
                 i += m.len();
                 continue;
             }
@@ -518,8 +541,7 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                 let block = || mark.is_none() && has_body(&cur);
                 // SQL Server's batch separator: GO alone on its line.
                 if kind == DbKind::MsSql && word == "GO" && alone_on_line(&chars, start, i) {
-                    push_statement(&mut out, &cur);
-                    cur.clear();
+                    push_piece(&mut out, &mut cur, start);
                     depth = 0;
                     continue;
                 }
@@ -540,6 +562,10 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                             chars[j..k].iter().collect::<String>().to_ascii_uppercase();
                         if !matches!(after.as_str(), "IF" | "LOOP" | "WHILE" | "REPEAT") {
                             depth -= 1;
+                        }
+                        if after == "CASE" {
+                            // END CASE: this CASE opens nothing.
+                            i = k;
                         }
                     }
                     _ => {}
@@ -589,13 +615,7 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                 }
                 i += 1;
             }
-            '-' if next == Some('-') => {
-                while i < chars.len() && chars[i] != '\n' {
-                    cur.push(chars[i]);
-                    i += 1;
-                }
-            }
-            '#' if kind == DbKind::MySql => {
+            '-' | '#' if line_comment(kind, &chars, i) => {
                 while i < chars.len() && chars[i] != '\n' {
                     cur.push(chars[i]);
                     i += 1;
@@ -638,8 +658,7 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
                 i += 1;
             }
             ';' => {
-                push_statement(&mut out, &cur);
-                cur.clear();
+                push_piece(&mut out, &mut cur, i);
                 i += 1;
             }
             _ => {
@@ -648,7 +667,7 @@ pub fn split_statements(kind: DbKind, script: &str) -> Vec<String> {
             }
         }
     }
-    push_statement(&mut out, &cur);
+    push_piece(&mut out, &mut cur, chars.len());
     out
 }
 
@@ -687,10 +706,23 @@ fn has_body(stmt_so_far: &str) -> bool {
     false
 }
 
-fn push_statement(out: &mut Vec<String>, stmt: &str) {
-    let trimmed = stmt.trim();
-    if !strip_comments(trimmed).trim().is_empty() {
-        out.push(trimmed.to_string());
+/// Ends the piece `cur`, of which `end` is the end.
+fn push_piece(out: &mut Vec<Piece>, cur: &mut String, end: usize) {
+    let text = std::mem::take(cur);
+    let start = end - text.chars().count();
+    out.push(Piece { text, start, end });
+}
+
+/// Whether a comment up to the end of the line starts at `at`. MySQL needs a
+/// blank after `--`, so that `5--1` is arithmetic, and also knows `#`.
+pub(crate) fn line_comment(kind: DbKind, c: &[char], at: usize) -> bool {
+    match c[at] {
+        '-' => {
+            c.get(at + 1) == Some(&'-')
+                && (kind != DbKind::MySql || c.get(at + 2).is_none_or(|n| n.is_whitespace()))
+        }
+        '#' => kind == DbKind::MySql,
+        _ => false,
     }
 }
 
@@ -792,11 +824,8 @@ fn words(kind: DbKind, stmt: &str) -> Words {
             i += 1;
             continue;
         }
-        // Comments. MySQL needs a blank after `--`, and runs `/*! ... */`.
-        let dashes = ch == '-'
-            && next == Some('-')
-            && (kind != DbKind::MySql || c.get(i + 2).is_none_or(|n| n.is_whitespace()));
-        if dashes || (ch == '#' && kind == DbKind::MySql) {
+        // Comments. MySQL runs `/*! ... */`.
+        if line_comment(kind, &c, i) {
             while i < c.len() && c[i] != '\n' {
                 i += 1;
             }
@@ -1128,6 +1157,22 @@ pub fn to_csv(columns: &[String], rows: &[Vec<Cell>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_case_closes_one_block() {
+        let body = "CREATE PROCEDURE p(x INT) BEGIN CASE x WHEN 1 THEN SELECT 1; \
+                    ELSE SELECT CASE WHEN x THEN 2 END; END CASE; SELECT 3; END";
+        let s = split_statements(DbKind::MySql, &format!("{body};\nCALL p(1);\nSELECT 4"));
+        assert_eq!(s, [body, "CALL p(1)", "SELECT 4"]);
+    }
+
+    #[test]
+    fn mysql_dashes_need_a_blank() {
+        let two = |k| split_statements(k, "SELECT 5--1; SELECT 2").len();
+        assert_eq!(two(DbKind::MySql), 2);
+        assert_eq!(two(DbKind::Postgres), 1);
+        assert_eq!(split_statements(DbKind::MySql, "SELECT 5 -- 1; 2").len(), 1);
+    }
 
     #[test]
     fn quoting() {

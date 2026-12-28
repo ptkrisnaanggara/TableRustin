@@ -4,7 +4,8 @@
 //! Positions are char indices, as the editor's cursor uses them.
 
 use crate::config::DbKind;
-use crate::sql::split_statements;
+use crate::params;
+use crate::sql::{self, split_pieces, Piece};
 
 fn chars(s: &str) -> Vec<char> {
     s.chars().collect()
@@ -13,31 +14,24 @@ fn chars(s: &str) -> Vec<char> {
 /// The statement around char index `cursor`. With the cursor after the
 /// last `;` of a statement (or in the blank space after it), that statement.
 pub fn statement_at(kind: DbKind, text: &str, cursor: usize) -> Option<String> {
-    const MARK: char = '\u{E000}';
     let cs = chars(text);
-    // Put the mark at the start of the word under the cursor, so that it
-    // does not split a keyword such as BEGIN.
-    let mut at = cursor.min(cs.len());
-    while at > 0 && (cs[at - 1].is_alphanumeric() || cs[at - 1] == '_') {
-        at -= 1;
-    }
-    let mut marked: String = cs[..at].iter().collect();
-    marked.push(MARK);
-    marked.extend(&cs[at..]);
-    let statements = split_statements(kind, &marked);
-    let pos = statements.iter().position(|s| s.contains(MARK))?;
-    let clean = |s: &str| s.replace(MARK, "").trim().to_string();
-    let piece = &statements[pos];
-    let (before, after) = piece.split_once(MARK).unwrap_or((piece, ""));
-    let after_on_line = after.trim_start_matches([' ', '\t']);
+    let at = cursor.min(cs.len());
+    let pieces = split_pieces(kind, text);
+    let clean = |p: &Piece| p.text.trim().to_string();
+    let after = || pieces.iter().find(|p| p.start > at && p.is_statement());
+    let before = || pieces.iter().rev().find(|p| p.end < at && p.is_statement());
+    // On a line that only separates statements (GO, DELIMITER): the one
+    // before it, or else the next.
+    let Some(piece) = pieces.iter().find(|p| p.start <= at && at <= p.end) else {
+        return before().or_else(after).map(clean);
+    };
     // On a blank line, or at the end of a line after a statement: the
     // statement before the cursor.
+    let rest = cs[at..piece.end].iter().find(|c| !matches!(c, ' ' | '\t'));
     let past_end =
-        before.trim().is_empty() && (after_on_line.is_empty() || after_on_line.starts_with('\n'));
-    if past_end && pos > 0 {
-        return Some(clean(&statements[pos - 1])).filter(|s| !s.is_empty());
-    }
-    Some(clean(piece)).filter(|s| !s.is_empty())
+        cs[piece.start..at].iter().all(|c| c.is_whitespace()) && rest.is_none_or(|c| *c == '\n');
+    let previous = if past_end { before() } else { None };
+    Some(clean(previous.unwrap_or(piece))).filter(|s| !s.is_empty())
 }
 
 /// Char index of the start of the line holding `i`.
@@ -152,75 +146,41 @@ pub fn toggle_block_comment(text: &str, start: usize, end: usize) -> (String, us
 /// The SQL on one line: comments dropped (but not optimizer hints such as
 /// `/*+ … */` and MySQL's `/*! … */`) and runs of white space made one space.
 /// Quoted text is kept as it is.
-pub fn uglify(text: &str) -> String {
+pub fn uglify(kind: DbKind, text: &str) -> String {
     let cs = chars(text);
     let mut out = String::new();
     let mut space = false;
     let mut i = 0;
-    let push_space = |out: &mut String, space: &mut bool| {
-        if *space && !out.is_empty() {
+    while i < cs.len() {
+        let start = i;
+        if cs[i].is_whitespace() {
+            space = true;
+            i += 1;
+            continue;
+        } else if sql::line_comment(kind, &cs, i) {
+            while i < cs.len() && cs[i] != '\n' {
+                i += 1;
+            }
+            space = true;
+            continue;
+        } else if cs[i] == '/' && cs.get(i + 1) == Some(&'*') {
+            i = sql::comment_end(kind, &cs, i);
+            if !matches!(cs.get(start + 2), Some('+') | Some('!')) {
+                space = true;
+                continue;
+            }
+        } else if params::opens_quote(kind, cs[i]) {
+            i = params::quote_end(kind, &cs, i);
+        } else if cs[i] == '$' && sql::dollar_quotes(kind) {
+            i = sql::dollar_quote_end(&cs, i).unwrap_or(i + 1);
+        } else {
+            i += 1;
+        }
+        if space && !out.is_empty() {
             out.push(' ');
         }
-        *space = false;
-    };
-    while i < cs.len() {
-        let c = cs[i];
-        let next = cs.get(i + 1).copied();
-        match c {
-            '\'' | '"' | '`' => {
-                push_space(&mut out, &mut space);
-                out.push(c);
-                i += 1;
-                while i < cs.len() {
-                    out.push(cs[i]);
-                    if cs[i] == '\\' && c == '\'' && i + 1 < cs.len() {
-                        out.push(cs[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-                    if cs[i] == c {
-                        if cs.get(i + 1) == Some(&c) {
-                            out.push(c);
-                            i += 2;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
-                i += 1;
-            }
-            '-' if next == Some('-') => {
-                while i < cs.len() && cs[i] != '\n' {
-                    i += 1;
-                }
-                space = true;
-            }
-            '/' if next == Some('*') => {
-                let hint = matches!(cs.get(i + 2), Some('+') | Some('!'));
-                let start = i;
-                i += 2;
-                while i + 1 < cs.len() && !(cs[i] == '*' && cs[i + 1] == '/') {
-                    i += 1;
-                }
-                i = (i + 2).min(cs.len());
-                if hint {
-                    push_space(&mut out, &mut space);
-                    out.extend(&cs[start..i]);
-                } else {
-                    space = true;
-                }
-            }
-            c if c.is_whitespace() => {
-                space = true;
-                i += 1;
-            }
-            _ => {
-                push_space(&mut out, &mut space);
-                out.push(c);
-                i += 1;
-            }
-        }
+        space = false;
+        out.extend(&cs[start..i]);
     }
     out
 }
@@ -321,9 +281,59 @@ mod tests {
         let sql =
             "SELECT /*+ INDEX(t) */ a,  -- the a\n   'x  -- y'\nFROM t /* note */\nWHERE b = 1;";
         assert_eq!(
-            uglify(sql),
+            uglify(PG, sql),
             "SELECT /*+ INDEX(t) */ a, 'x  -- y' FROM t WHERE b = 1;"
         );
+    }
+
+    #[test]
+    fn uglify_knows_what_each_database_quotes() {
+        // The rest of the line must not end up in the comment.
+        assert_eq!(
+            uglify(DbKind::MySql, "DELETE FROM t # old ones\nWHERE id = 5--1"),
+            "DELETE FROM t WHERE id = 5--1"
+        );
+        let pg = r"SELECT 'C:\', 'b  -- c', $$x  y$$, a # b";
+        assert_eq!(uglify(PG, pg), pg);
+        let ms = "SELECT [a  -- b]";
+        assert_eq!(uglify(DbKind::MsSql, ms), ms);
+    }
+
+    #[test]
+    fn statement_at_every_place_in_it() {
+        let at = |kind, sql: &str, i| statement_at(kind, sql, i).unwrap_or_default();
+        for (kind, first) in [
+            (
+                DbKind::Sqlite,
+                "CREATE TRIGGER a AFTER INSERT ON t BEGIN UPDATE t SET x=1; DELETE FROM u; END",
+            ),
+            (PG, "DO $$ BEGIN PERFORM 1; PERFORM 'a;b'; END $$"),
+            (PG, "DO $x$ BEGIN PERFORM 1; END $x$ -- a; b"),
+        ] {
+            let sql = format!("{first}\n;\nSELECT 2");
+            for i in 0..=first.len() {
+                assert_eq!(at(kind, &sql, i), first, "at {i}");
+            }
+            assert_eq!(at(kind, &sql, sql.len()), "SELECT 2");
+        }
+    }
+
+    #[test]
+    fn separators_are_not_part_of_a_statement() {
+        let sql = "DELETE FROM a\nGO\nDELETE FROM b\nGO";
+        let at = |i| statement_at(DbKind::MsSql, sql, i).unwrap();
+        for i in [0, 5, 13, 14, 15, 16] {
+            assert_eq!(at(i), "DELETE FROM a", "at {i}");
+        }
+        for i in [17, 20, 30, 31, 32, 33] {
+            assert_eq!(at(i), "DELETE FROM b", "at {i}");
+        }
+        let sql = "DELIMITER //\nSELECT 1; //\nDELIMITER ;\nSELECT 2;";
+        let at = |i| statement_at(DbKind::MySql, sql, i);
+        assert_eq!(at(3).as_deref(), Some("SELECT 1;"));
+        assert_eq!(at(15).as_deref(), Some("SELECT 1;"));
+        assert_eq!(at(30).as_deref(), Some("SELECT 1;"));
+        assert_eq!(at(sql.len()).as_deref(), Some("SELECT 2"));
     }
 
     #[test]

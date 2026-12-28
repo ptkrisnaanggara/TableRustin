@@ -755,7 +755,8 @@ impl QueryTab {
         use super::keymap::Action as K;
         use tablerustin::editing;
         if key(K::Uglify) {
-            self.transform(editing::uglify);
+            let kind = self.kind;
+            self.transform(|s| editing::uglify(kind, s));
         }
         let line = key(K::LineComment);
         let block = key(K::BlockComment);
