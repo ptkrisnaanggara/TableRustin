@@ -882,13 +882,13 @@ Licences in use: MIT OR Apache-2.0 (397), MIT (184), Apache-2.0 OR MIT (106), MI
 | [yoke](https://github.com/unicode-org/icu4x) | 0.8.4 | Unicode-3.0 |
 | [yoke-derive](https://github.com/unicode-org/icu4x) | 0.8.4 | Unicode-3.0 |
 | [zbus](https://github.com/dbus2/zbus/) | 4.4.0 | MIT |
-| [zbus](https://github.com/z-galaxy/zbus/) | 5.19.0 | MIT |
-| [zbus](https://github.com/z-galaxy/zbus/) | 6.7.0 | MIT |
+| [zbus](https://github.com/z-galaxy/zbus/) | 5.19.1 | MIT |
+| [zbus](https://github.com/z-galaxy/zbus/) | 6.9.0 | MIT |
 | [zbus-lockstep](https://github.com/luukvanderduim/zbus-lockstep) | 0.5.2 | MIT |
 | [zbus-lockstep-macros](https://github.com/luukvanderduim/zbus-lockstep) | 0.5.2 | MIT |
 | [zbus_macros](https://github.com/dbus2/zbus/) | 4.4.0 | MIT |
-| [zbus_macros](https://github.com/z-galaxy/zbus/) | 5.19.0 | MIT |
-| [zbus_macros](https://github.com/z-galaxy/zbus/) | 6.7.0 | MIT |
+| [zbus_macros](https://github.com/z-galaxy/zbus/) | 5.19.1 | MIT |
+| [zbus_macros](https://github.com/z-galaxy/zbus/) | 6.9.0 | MIT |
 | [zbus_names](https://github.com/dbus2/zbus/) | 3.0.0 | MIT |
 | [zbus_names](https://github.com/z-galaxy/zbus/) | 4.3.5 | MIT |
 | [zbus_utils](https://github.com/z-galaxy/zbus/) | 6.2.0 | MIT |
