@@ -924,12 +924,7 @@ impl Dialog {
                                     export::delimiter(&path, &text),
                                     empty_is_null,
                                 )?;
-                                let cols: Vec<String> = db
-                                    .columns(&table)
-                                    .await?
-                                    .into_iter()
-                                    .map(|c| c.name)
-                                    .collect();
+                                let cols = db.columns(&table).await?;
                                 let stmts =
                                     export::import_statements(db.kind, &table, &cols, &data)?;
                                 let n = data.rows.len();

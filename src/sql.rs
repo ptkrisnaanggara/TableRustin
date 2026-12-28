@@ -1094,16 +1094,22 @@ pub fn write_csv_row<'a>(
     out: &mut impl std::io::Write,
     fields: impl Iterator<Item = Option<&'a str>>,
 ) -> std::io::Result<()> {
+    let mut blank = false;
     for (i, field) in fields.enumerate() {
         if i > 0 {
             out.write_all(b",")?;
         }
         let s = field.unwrap_or_default();
+        blank = i == 0 && s.is_empty();
         if s.contains([',', '"', '\n', '\r']) {
             write!(out, "\"{}\"", s.replace('"', "\"\""))?;
         } else {
             out.write_all(s.as_bytes())?;
         }
+    }
+    if blank {
+        // One empty field: readers skip a line with nothing on it.
+        out.write_all(b"\"\"")?;
     }
     out.write_all(b"\n")
 }

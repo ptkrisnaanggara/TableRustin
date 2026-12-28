@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use crate::config::DbKind;
-use crate::db::Database;
+use crate::db::{ColumnInfo, Database};
 use crate::sql::{self, Cell, TableRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,13 +282,16 @@ const BATCH_BYTES: usize = 64 * 1024;
 pub fn import_statements(
     kind: DbKind,
     table: &TableRef,
-    table_columns: &[String],
+    table_columns: &[ColumnInfo],
     data: &CsvData,
 ) -> Result<Vec<String>> {
     let mut mapped = Vec::new();
     for c in &data.columns {
-        match table_columns.iter().find(|t| t.eq_ignore_ascii_case(c)) {
-            Some(t) => mapped.push(t.clone()),
+        match table_columns
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(c))
+        {
+            Some(t) => mapped.push(t),
             None => bail!("the table has no column named \"{c}\""),
         }
     }
@@ -297,7 +300,7 @@ pub fn import_statements(
         table.qualified(kind),
         mapped
             .iter()
-            .map(|c| sql::quote_ident(kind, c))
+            .map(|c| sql::quote_ident(kind, &c.name))
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -307,7 +310,15 @@ pub fn import_statements(
     for row in &data.rows {
         let values = row
             .iter()
-            .map(|v| sql::quote_literal(kind, v.as_deref()))
+            .zip(&mapped)
+            .map(|(v, c)| {
+                // An export shows bytes as 0x...
+                if sql::is_binary_type(&c.data_type) {
+                    sql::binary_literal(kind, v.as_deref())
+                } else {
+                    sql::quote_literal(kind, v.as_deref())
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         if count == BATCH_ROWS || (count > 0 && batch.len() + values.len() > BATCH_BYTES) {
@@ -358,6 +369,54 @@ mod tests {
         );
     }
 
+    fn table_columns(names: &[&str]) -> Vec<ColumnInfo> {
+        names
+            .iter()
+            .map(|n| ColumnInfo {
+                name: n.to_string(),
+                data_type: "TEXT".into(),
+                nullable: true,
+                default: None,
+                primary_key: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_empty_field_is_still_a_row() {
+        let cols = ["x".to_string()];
+        let rows = vec![vec![Some("a".to_string())], vec![None]];
+        let text = sql::to_csv(&cols, &rows);
+        assert_eq!(text, "x\na\n\"\"\n");
+        assert_eq!(parse_csv(&text, b',', true).unwrap().rows, rows);
+    }
+
+    #[tokio::test]
+    async fn bytes_come_back_from_csv() {
+        let mut cfg = crate::config::ConnectionConfig::new(DbKind::Sqlite);
+        cfg.database = ":memory:".into();
+        let db = Database::connect(&cfg).await.unwrap();
+        db.run("CREATE TABLE b (id INTEGER, d BLOB)").await.unwrap();
+        db.run("INSERT INTO b VALUES (1, X'89504E'), (2, X'4142'), (3, NULL)")
+            .await
+            .unwrap();
+        let t = TableRef::new(None, "b");
+        let select = "SELECT id, hex(d), typeof(d) FROM b ORDER BY id";
+        let before = db.run(select).await.unwrap().rows;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.csv");
+        export_query(&db, "SELECT * FROM b", &t, Format::Csv, &path)
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let data = parse_csv(&text, b',', true).unwrap();
+        let columns = db.columns(&t).await.unwrap();
+        let stmts = import_statements(DbKind::Sqlite, &t, &columns, &data).unwrap();
+        db.run("DELETE FROM b").await.unwrap();
+        db.run_transaction(stmts).await.unwrap();
+        assert_eq!(db.run(select).await.unwrap().rows, before);
+    }
+
     #[test]
     fn csv_round_trip_and_import() {
         let (cols, rows) = sample();
@@ -370,12 +429,13 @@ mod tests {
         assert_eq!(kept.rows[1][1].as_deref(), Some(""));
 
         let stmts =
-            import_statements(DbKind::Sqlite, &t, &["ID".into(), "Name".into()], &data).unwrap();
+            import_statements(DbKind::Sqlite, &t, &table_columns(&["ID", "Name"]), &data).unwrap();
         assert_eq!(
             stmts,
             ["INSERT INTO \"t\" (\"ID\", \"Name\") VALUES\n('1', 'a, \"b\"'),\n('2', NULL);"]
         );
-        let err = import_statements(DbKind::Sqlite, &t, &["id".into()], &data).unwrap_err();
+        let err =
+            import_statements(DbKind::Sqlite, &t, &table_columns(&["id"]), &data).unwrap_err();
         assert!(err.to_string().contains("name"));
         assert!(parse_csv("a,b\n1\n", b',', true).is_err());
     }
@@ -429,7 +489,8 @@ mod tests {
                 .map(|i| vec![Some(i.to_string()), Some(format!("it's {i}"))])
                 .collect(),
         };
-        let stmts = import_statements(DbKind::Sqlite, &t, &cols, &data).unwrap();
+        let stmts =
+            import_statements(DbKind::Sqlite, &t, &db.columns(&t).await.unwrap(), &data).unwrap();
         assert_eq!(stmts.len(), 3);
         assert_eq!(db.run_transaction(stmts).await.unwrap(), 1201);
         for f in Format::ALL {
@@ -457,7 +518,8 @@ mod tests {
             columns: cols.clone(),
             rows: vec![vec![Some("1".into()), Some("x".repeat(BATCH_BYTES))]; 3],
         };
-        let stmts = import_statements(DbKind::Sqlite, &t, &cols, &wide).unwrap();
+        let stmts =
+            import_statements(DbKind::Sqlite, &t, &db.columns(&t).await.unwrap(), &wide).unwrap();
         assert_eq!(stmts.len(), 3);
     }
 }
