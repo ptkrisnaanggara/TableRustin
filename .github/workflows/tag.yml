@@ -1,0 +1,31 @@
+# Tags main and starts the release when the version in Cargo.toml has gone up.
+# Runs after CI has passed on a push to main, for the commit CI tested.
+name: Tag
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write # create the tag
+  actions: write # start the Release workflow
+
+jobs:
+  tag:
+    name: Tag a new version
+    # Pull requests, also from a fork's main branch, never make a release.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+      - run: bash scripts/tag_release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}

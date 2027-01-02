@@ -1,9 +1,10 @@
 # Builds TableRustin for Linux, macOS and Windows when a version tag (v1.2.3)
-# is pushed, and publishes the packages as a GitHub release. Releases are only
-# made from commits on main. To test the packaging without a release, run this
-# workflow by hand from the Actions tab on main: the packages are kept as
-# workflow artifacts. To build again for an existing tag, pick the tag under
-# "Use workflow from".
+# is pushed, and publishes the packages as a GitHub release. The Tag workflow
+# (tag.yml) makes the tag and starts this when the version on main goes up.
+# Releases are only made from commits on main. To test the packaging without a
+# release, run this workflow by hand from the Actions tab on main: the packages
+# are kept as workflow artifacts. To build again for an existing tag, pick the
+# tag under "Use workflow from".
 name: Release
 
 on:
