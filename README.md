@@ -522,16 +522,20 @@ On Linux the window needs the usual desktop libraries (X11 or Wayland,
 
 Releases are built by GitHub Actions (`.github/workflows/release.yml`) for
 Linux (x86_64, arm64), macOS (one universal app) and Windows (x86_64). To
-make one, merge into `main`, set the version in `Cargo.toml`, then tag
-`main` with the same version:
+make one, raise the version in `Cargo.toml` (and `Cargo.lock`) and merge
+into `main`. Once CI has passed there, the *Tag* workflow
+(`.github/workflows/tag.yml`) tags that commit with the version and starts
+the release. A merge that leaves the version alone releases nothing.
+
+Tagging by hand also works:
 
 ```bash
 git checkout main && git pull
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
-The workflow refuses a tag that is not on `main` or that does not match
-`Cargo.toml`.
+The release workflow refuses a tag that is not on `main` or that does not
+match `Cargo.toml`.
 
 ### Website
 
